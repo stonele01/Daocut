@@ -1,5 +1,35 @@
 # Daocut 当前交接
 
+## 2026-11-24 发布 `0.2.89` 到公司 Windows 稳定更新通道（`fix/production-0.2.86`）
+
+### 发布基线与隔离检查
+
+- 工作树：`D:\CodexWork\Daocut\.fix286`，分支：`fix/production-0.2.86`，已发布代码提交：`f00870d`（`f00870d9f8f161b58e1ec5e1325b6ffccc3391c6`），打包前工作区 `git status --short` 为空。
+- 严格隔离：已验证解包后的 `app.asar` 应用及 `node_modules/daocut/` 目录无 `.test.*` 测试文件（`node_modules` 第三方依赖含 `239` 项，与 `0.2.88` 一致），且应用/源码层 0 命中 `0.2.83` 标识（`payment-required|includePendingStructures|waitingForBatch|retryMessage`），也不含模块 1A 包装/封面代码；`.fix278`、`.p29`、`.feat-packaging` 与外层 `D:\CodexWork\Daocut` 均保持未修改。
+
+### Windows NSIS 打包、解包核验与公司通道校验
+
+- **构建产物（`.tmp/release289/build.mjs` -> `F:\Daocut-Releases\0.2.89\out\`）**：
+  - 安装包：`F:\Daocut-Releases\0.2.89\out\Daocut-Setup-0.2.89-x64.exe`（未签名 NSIS；PE/ASAR 完整性已验证），大小 `275322610` 字节，SHA-256 `5f7c5cebe60a01f00ede8bd06c6e98315f66d1f69baa548355d280a75d67e7e7`，SHA-512（base64）`zKpQmNLltaXU9mvQ49bLMkFm8QaQfrL717BcTpq7sXJwOdAD4A9utnUMr6QwEZRq2o4+CvoF4iqzgp16OyeubQ==`，`releaseDate: '2026-11-23T23:29:12.923Z'`。
+  - 差量索引：`Daocut-Setup-0.2.89-x64.exe.blockmap`，大小 `288106` 字节。
+- **解包与 ASAR 核验（`.tmp/release289/verify.mjs` -> `.tmp/release289/verified.json`）**：
+  - 将安装包解压到 `F:\Daocut-Releases\0.2.89\acceptance`，共 `1089` 个文件与 `win-unpacked` 逐文件哈希一致；`app.asar` 与 `node_modules/daocut/package.json` 版本均核验为 `0.2.89`。
+  - 17 个已修改服务端模块、`prompts/03-compose-structure-v10.txt`、`studio/ui/dist/index.html`、`shell/dist/index.html` 与源码逐字节一致；`company-profile.json`、`app-update.yml` 与 `0.2.88` 哈希一致。注：较 `0.2.88`（`320,443,983` 字节）包体减小约 `45.1 MB`，系干净构建清除了 74 个历史残留 Vite `assets/index-*.js/.css` 及 4 个未引用的 `examples-index` 静态文件，运行时组件与依赖一致。
+- **公司更新通道发布与实时 HTTPS 核验**：
+  - 执行 `node apps/desktop/scripts/publish-lan-update.mjs --from=F:/Daocut-Releases/0.2.89/out --data-dir=D:/Daocut/CompanyData`（退出码 `0`，回执 `.tmp/release289/publish.json`），推送到 `D:\Daocut\CompanyData\updates\win\x64`（`Daocut-Setup-0.2.89-x64.exe`、`Daocut-Setup-0.2.89-x64.exe.blockmap` 与 `latest.yml`）。
+  - 执行 `.tmp/release289/feed.mjs` 请求 `https://192.168.10.32:4715/updates/win/x64`（回执 `.tmp/release289/feed-check.json`，退出码 `0`）：`GET latest.yml`（`0.2.89`）、`GET .blockmap`（`288106` 字节，`blockmapVerified: true`）、`GET .exe`（`275322610` 字节，`sha512Verified: true`）、`HEAD` 返回 `200`、`Range` 返回 `206`。
+- **隔离 `0.2.88 -> 0.2.89` Electron 更新器下载探针**：
+  - 打包并运行隔离探针 `F:\Daocut-Releases\0.2.89\packaged-probe\win-unpacked\UpdateVerification.exe`（伪装版本 `0.2.88`，隔离 `DAOCUT_HOME` / `TEMP` / `TMP` 至 `F:\Daocut-Releases\0.2.89\tmp`，仅下载不覆写安装），退出码 `0`。
+  - 回执 `.tmp/release289/electron-check.json`：`from: "0.2.88"`、`to: "0.2.89"`、`feedUrl: "https://192.168.10.32:4715/updates/win/x64"`、`downloadedFile: "Daocut-Setup-0.2.89-x64.exe"`、`downloadedBytes: 275322610`（落盘于 `F:\Daocut-Releases\0.2.89\update-client`）、`installerHashVerified: true`。
+- **发布快照归档（`.tmp/release289/checkpoint.py`）**：
+  - 在 `HEAD = f00870d` 且工作区洁净状态生成并校验 `D:\CodexWork\Daocut\.fix286\.release\checkpoints\0.2.89.zip`（`testzip()` 与全文件 SHA-256 通过），大小 `101537` 字节，SHA-256 `858602375869407bf6f595e82af50da3e88398628000e415ded56a9c258275da`，归档 `16` 个脚本/回执/日志与 `commit-30864d6-to-f00870d.patch`。
+
+### 仍待实机验收边界
+
+- 另一台员工 Windows 电脑实际经由公司更新从 `0.2.88` 执行安装器升级并启动 `0.2.89`；Windows 剪映客户端打开 `23.976 / 29.97 / 59.94 fps` 合并草稿并逐帧播放；真实直播 `v10` 生成与多员工实时 NAS 并发改卡交互（本次隔离探针验证到更新发现、完整下载与 SHA-512 校验，未执行实际安装覆写）。
+
+---
+
 ## 2026-11-24 合并 `0.2.86 ~ 0.2.88` 增量修复并对齐 `0.2.89`（`fix/production-0.2.86`）
 
 ### 工作树、起点与版本对齐
