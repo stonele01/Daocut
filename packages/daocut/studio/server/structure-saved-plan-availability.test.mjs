@@ -34,7 +34,7 @@ async function fixture(t, version = 'ai-structure-plans-v4') {
   return { state, project, batches, captured, edit, exportPlans };
 }
 
-for (const version of [4, 7, 8, 9]) test(`v${version} completed earlier rounds remain editable and exportable when a later batch fails or awaits publication`, async t => {
+for (const version of [4, 7, 8, 9, 10]) test(`v${version} completed earlier rounds remain editable and exportable when a later batch fails or awaits publication`, async t => {
   const f = await fixture(t, `ai-structure-plans-v${version}`);
   for (const status of ['failed', 'publish-pending']) {
     f.state.status = status;

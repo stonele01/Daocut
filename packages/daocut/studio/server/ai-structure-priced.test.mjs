@@ -40,6 +40,37 @@ const prices = [
 ];
 const validate = (input, plans, extra = {}, options) => validateAiStructureResponse(input, { schema: AI_STRUCTURE_VERSION, prices, plans, ...extra }, options);
 
+test('the current rule accepts three selling points within 30–40 seconds and keeps v9 strict', () => {
+  const input = fixture(), route = ['c0', 'c1', 'c6', 'c7', 'c4', 'c9'];
+  for (const list of [input.engineInput.cues, input.engineInput.candidates]) {
+    for (const [index, cue] of list.entries()) {
+      cue.startMs = index * 8500;
+      cue.endMs = cue.startMs + 6500;
+    }
+  }
+  const first = input.engineInput.candidates[0], firstCue = input.engineInput.cues[0];
+  const last = input.engineInput.candidates[9], lastCue = input.engineInput.cues[9];
+  const setSpan = (candidate, cue, duration) => { candidate.endMs = cue.endMs = cue.startMs + duration; };
+  assert.equal(validate(input, [route]).plans[0]?.durationMs, 30000);
+  const historical = 'ai-structure-plans-v9';
+  assert.equal(validateAiStructureResponse(input, { schema: historical, prices, plans: [route] }).plans.length, 0);
+  assert.equal(JSON.parse(createAiStructureRequest(input, { version: historical }).input).rules.maxCoreUnits, 2);
+  const request = createAiStructureRequest(input);
+  assert.equal(Object.hasOwn(JSON.parse(request.input).rules, 'maxCoreUnits'), false);
+  assert.match(request.system, /优先.{0,12}1～2/);
+  setSpan(first, firstCue, 6499);
+  assert.ok(validate(input, [route]).issues.some(i => i.code === 'AI_ORDER_DURATION'));
+  setSpan(first, firstCue, 6500);
+  setSpan(last, lastCue, 19500);
+  assert.equal(validate(input, [route]).plans[0]?.durationMs, 40000);
+  setSpan(last, lastCue, 19501);
+  assert.ok(validate(input, [route]).issues.some(i => i.code === 'AI_ORDER_DURATION'));
+  setSpan(last, lastCue, 6500);
+  assert.equal(validate(input, [['c0','c1','c6','c7','c2','c5']]).plans.length, 0, 'superseded quote only');
+  assert.equal(validate(input, [['c0','c1','c6','c7','c4','c8']]).plans.length, 0, 'missing required purchase close');
+  assert.equal(validate(input, [route, route]).plans.length, 1, 'one route per duplicate');
+});
+
 test('missing price retry sends precise feedback once, preserves raw history, and another computer imports it without a call', async t => {
   const base = resolve(import.meta.dirname, '../../../../.tmp/priced-retry'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(join(base, 'case-'));
@@ -94,7 +125,13 @@ test('old current labels do not override the contextual price review, and a pric
   assert.throws(() => validate(input, [], { prices: prices.slice(1) }), /全部价格/);
   assert.throws(() => validate(input, [], { prices: prices.map(p => p.id === 'c2' ? { ...p, replacedBy: ['c2'] } : p) }), /替代报价/);
   assert.throws(() => validate(input, [], { prices: prices.map(p => ({ ...p, evidence: [999] })) }), /真实/);
-  assert.throws(() => validate(input, [], { prices: prices.map(p => p.id === 'c2' ? { ...p, evidence: [122] } : p) }), /字幕依据/);
+  assert.throws(() => validate(input, [], { prices: prices.map(p => p.id === 'c2' ? { ...p, evidence: [122, 122], replacedBy: ['c3', 'c4', 'c3'] } : p) }), error => {
+    assert.match(error.message, /字幕依据/);
+    assert.equal(error.retryFeedback.code, 'AI_PRICE_REPLACEMENT_EVIDENCE');
+    assert.deepEqual(error.retryFeedback.items, [{ id: 'c2', cited: [122],
+      replacements: [{ id: 'c3', cueRange: [123, 123] }, { id: 'c4', cueRange: [124, 124] }] }]);
+    return true;
+  });
   const request = JSON.parse(createAiStructureRequest(input).input);
   assert.deepEqual(request.transcript[4], [124, input.engineInput.cues[4].text]);
   assert.equal(request.rules.maxVariantsPerOpening, 3);
@@ -145,7 +182,7 @@ test('a verified saved response is rechecked without changing the original resul
     rawText, rawTextSha256: digest(rawText), inputSha256: digest(JSON.stringify([request.system, request.input])) };
   const original = { ...checked, plans: [], sequences: [], issues: [{ code: 'AI_ORDER_CONDITIONS', message: '旧校验误判' }] };
   const key = sharedHash({ kind: AI_STRUCTURE_VERSION, prompt: aiStructurePrompt(AI_STRUCTURE_VERSION), analysis: input.analysisVersion,
-    semantic: input.semanticVersion, input: inspectAiPricedInput(flexibleInput(input).engineInput).inputHash, visibility: input.visibility });
+    semantic: input.semanticVersion, input: inspectAiPricedInput(flexibleInput(input, AI_STRUCTURE_VERSION).engineInput).inputHash, visibility: input.visibility });
   const dir = join(root, '.film/ai-structure-plans'); await mkdir(dir, { recursive: true });
   const file = join(dir, `${key}.json`), bytes = JSON.stringify({ version: AI_STRUCTURE_VERSION, key, sourceId: input.source.id,
     rounds: [{ status: 'complete', submitted: true, request, response, receipt, result: original }] });
@@ -286,4 +323,39 @@ test('read-only recovery uses a second verified audit of the same material', asy
   peer.receipt.rawTextSha256 = 'invalid';
   await writeFile(path, JSON.stringify(data));
   assert.equal((await service.status(root, input.scope)).plans.length, 0);
+});
+
+test('consecutive explicit retries replace prior price-audit feedback instead of stacking stale entries', async t => {
+  const base = resolve(import.meta.dirname, '../../../../.tmp/priced-retry-chain');
+  await mkdir(base, { recursive: true });
+  const root = await mkdtemp(join(base, 'case-'));
+  t.after(async () => { assert.ok(resolve(root).startsWith(base + sep)); await rm(root, { recursive: true, force: true }); });
+  const input = fixture();
+  let calls = 0;
+  const requests = [];
+  const service = createAiStructurePlans({
+    readInput: async () => input,
+    modelIdentity: { model: 'mock' },
+    modelClient: async args => {
+      calls += 1;
+      requests.push(JSON.parse(args.input));
+      if (calls === 1) return { schema: AI_STRUCTURE_VERSION, prices: prices.slice(1), plans: [] };
+      if (calls === 2) return { schema: AI_STRUCTURE_VERSION, prices: prices.map(p => p.id === 'c2' ? { ...p, evidence: [122] } : p), plans: [] };
+      return { schema: AI_STRUCTURE_VERSION, prices, plans: [['c0', 'c1', 'c2', 'c4', 'c5']] };
+    },
+  });
+  const init = await service.status(root, input.scope);
+  await service.generate(root, { ...input.scope, confirmed: true, confirmationId: init.confirmation.id });
+  await service.wait();
+  const r1Preview = await service.retry(root, { ...input.scope, taskKey: init.taskKey });
+  await service.retry(root, { ...input.scope, taskKey: init.taskKey, confirmed: true, confirmationId: r1Preview.confirmation.id });
+  await service.wait();
+  assert.deepEqual(requests[1].feedback.map(f => f.code), ['AI_PRICE_AUDIT_INCOMPLETE']);
+  const r2Preview = await service.retry(root, { ...input.scope, taskKey: init.taskKey });
+  await service.retry(root, { ...input.scope, taskKey: init.taskKey, confirmed: true, confirmationId: r2Preview.confirmation.id });
+  await service.wait();
+  assert.deepEqual(requests[2].feedback.map(f => f.code), ['AI_PRICE_REPLACEMENT_EVIDENCE']);
+  const done = await service.status(root, input.scope);
+  assert.equal(done.status, 'complete');
+  assert.equal(done.plans.length, 1);
 });

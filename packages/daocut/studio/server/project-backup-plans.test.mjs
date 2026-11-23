@@ -9,7 +9,7 @@ import { writeProductAnalysis } from './product-analysis.mjs';
 import { transcriptionLocation } from './product-transcription.mjs';
 import { createStructurePlanInputReader, createStructurePlans } from './structure-plans.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
-import { aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
+import { AI_STRUCTURE_VERSION, aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 import { inspectAiRequiredInput } from './ai-structure-required.mjs';
 import { sharedHash } from './shared-analysis.mjs';
 import { ensureStructureDraft, listStructureDrafts } from './structure-drafts.mjs';
@@ -44,7 +44,7 @@ test('backup restores current and historical AI rule versions, legacy plans and 
   const client = async ({ input }) => {
     calls++;
     const body = JSON.parse(input);
-    if (body.units) return { schema: 'ai-structure-plans-v9', plans: [body.units.map(u => u.id)], prices: [{ id: body.units[0].id, kind: 'current', evidence: [0] }] };
+    if (body.units) return { schema: AI_STRUCTURE_VERSION, plans: [body.units.map(u => u.id)], prices: [{ id: body.units[0].id, kind: 'current', evidence: [0] }] };
     return { schema: 'complete-speech-v1', candidates: rows.map(([, tags], n) => ({ firstCue: n, lastCue: n, tags,
       subject: { kind: 'self', evidence: [n] }, ...(n === 0 ? { price: { kind: 'current', evidence: [0] }, opening: { group: '饭盒介绍', followup: '说明保温卖点' } } : {}) })), issues: [] };
   };
@@ -61,10 +61,10 @@ test('backup restores current and historical AI rule versions, legacy plans and 
   await mkdir(join(root, '.film/ai-structure-plans'));
   await writeFile(join(root, '.film/ai-structure-plans', `${key}.json`), JSON.stringify({ version, key, sourceId: 's', rounds: [{ status: 'complete', request: oldRequest, response, result }] }));
   const plans = createAiStructurePlans({ readInput, modelIdentity, modelClient: client });
-  const versions = ['ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9'], saved = [];
+  const versions = ['ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9', AI_STRUCTURE_VERSION], saved = [];
   for (const rulesVersion of versions) {
     const req = { ...scope, rulesVersion }, ready = await plans.status(root, req);
-    if (rulesVersion === 'ai-structure-plans-v8') {
+    if (rulesVersion === 'ai-structure-plans-v8' || rulesVersion === 'ai-structure-plans-v9') {
       const request = createAiStructureRequest(material, { version: rulesVersion });
       const response = { schema: rulesVersion, plans: [material.engineInput.candidates.map(u => u.id)], prices: [{ id: material.engineInput.candidates[0].id, kind: 'current', evidence: [0] }] };
       const result = validateAiStructureResponse(material, response, { expectedVersion: rulesVersion });

@@ -30,7 +30,7 @@ async function readReview(location, m, suffix, schema) {
   const file = await realpath(join(location.directory, child));
   if (relative(await realpath(location.directory), file) !== child) return [];
   const doc = JSON.parse(await readFile(file, 'utf8'));
-  return doc.schema === schema && doc.key === m.key && doc.version === m.version &&
+  return doc && typeof doc === 'object' && !Array.isArray(doc) && doc.schema === schema && doc.key === m.key && doc.version === m.version &&
     doc.sourceIdentity === location.sourceIdentity && doc.analysisVersion === m.input.analysisVersion && Array.isArray(doc.edits) ? doc.edits : [];
 }
 
@@ -52,8 +52,8 @@ export async function withReviewedStructurePlans(m, state, shared, previous, ver
       let reply = verifiedReply(round);
       if (!reply && !round.submitted && round.descriptor.result?.sha256 && shared.historicalArtifact) {
         const artifact = await shared.historicalArtifact(m.root, m.input.source, round.descriptor.taskKey, round.descriptor.result.sha256);
-        const value = artifact.snapshot.payload;
-        if (artifact.snapshot.action === 'structure-plans' && value.schema === m.version && value.requestHash === sharedHash(round.request) &&
+        const value = artifact?.snapshot?.payload;
+        if (artifact?.snapshot?.action === 'structure-plans' && value?.schema === m.version && value.requestHash === sharedHash(round.request) &&
             sharedHash(value.response) === sharedHash(round.response)) reply = value.response;
       }
       replies.set(round, reply);

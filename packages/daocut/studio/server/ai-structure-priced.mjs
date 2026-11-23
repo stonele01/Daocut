@@ -8,8 +8,11 @@ export const AI_STRUCTURE_PRICED_VERSION = 'ai-structure-plans-v8';
 export const AI_STRUCTURE_PRICED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v8.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
 export const FLEXIBLE_VERSION = 'ai-structure-plans-v9';
 export const FLEXIBLE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v9.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
-export function flexibleInput(input) {
-  return { ...input, engineInput: { ...input.engineInput, flexibleClosing: true } };
+export const MULTI_CORE_VERSION = 'ai-structure-plans-v10';
+export const MULTI_CORE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v10.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
+export const isFlexibleVersion = version => version === FLEXIBLE_VERSION || version === MULTI_CORE_VERSION;
+export function flexibleInput(input, version = FLEXIBLE_VERSION) {
+  return { ...input, engineInput: { ...input.engineInput, flexibleClosing: true, allowAdditionalCores: version === MULTI_CORE_VERSION } };
 }
 export const MAX_OPENING_VARIANTS = 3;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -17,9 +20,14 @@ const invalid = message => { throw Object.assign(Error(message), { code: 'AI_STR
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isCurrent = item => item?.review?.price?.kind === 'current' && item.review.price.evidence?.length > 0;
 
+function pricedVersion(engineInput) {
+  if (engineInput.allowAdditionalCores) return MULTI_CORE_VERSION;
+  return engineInput.flexibleClosing ? FLEXIBLE_VERSION : AI_STRUCTURE_PRICED_VERSION;
+}
+
 export function inspectAiPricedInput(engineInput) {
   const base = inspectAiRequiredInput(engineInput);
-  const version = engineInput.flexibleClosing ? FLEXIBLE_VERSION : AI_STRUCTURE_PRICED_VERSION;
+  const version = pricedVersion(engineInput);
   return { ...base, version,
     inputHash: hash([version, base.inputHash, engineInput.cues, engineInput.cueIndices]) };
 }
@@ -29,6 +37,10 @@ export function createAiPricedRequest(input, options = {}) {
   const candidates = new Map(input.engineInput.candidates.map(item => [item.id, item]));
   body.rules = { ...body.rules, maxVariantsPerOpening: MAX_OPENING_VARIANTS, priceContextRequired: true };
   if (input.engineInput.flexibleClosing) Object.assign(body.rules, { requiredRoles: ['intro', 'core'], currentPriceRequired: false, purchaseLast: body.units.some(unit => unit.roles.includes('purchase')), closingPriority: [['purchase'], ['offer', 'currentPrice'], ['core']] });
+  if (input.engineInput.allowAdditionalCores) {
+    body.rules.preferredMaxCoreUnits = body.rules.maxCoreUnits;
+    delete body.rules.maxCoreUnits;
+  }
   body.units = body.units.map(unit => {
     const candidate = candidates.get(unit.id);
     const auditTaggedPrice = input.engineInput.flexibleClosing && candidate.tags?.includes('价格机制') && !unit.roles.includes('price');
@@ -48,7 +60,8 @@ export function createAiPricedRequest(input, options = {}) {
       if (original === unit.text) delete unit.text;
     }
   }
-  const request = { system: input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT, input: JSON.stringify({ rules, units, transcript, ...variable }) };
+  const system = input.engineInput.allowAdditionalCores ? MULTI_CORE_PROMPT : input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT;
+  const request = { system, input: JSON.stringify({ rules, units, transcript, ...variable }) };
   if (Buffer.byteLength(request.system + request.input, 'utf8') > 128000) throw Object.assign(Error('完整话术及报价上下文超过本轮输入预算，未截断素材或发送请求'), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });
   return request;
 }
@@ -57,6 +70,8 @@ function checkedPrices(input, prices, inspected) {
   const priceItems = inspected.reviewItems.filter(item => !item.issues.length && (item.review.roles.includes('price') || (input.engineInput.flexibleClosing && item.tags?.includes('价格机制'))));
   const byId = new Map(priceItems.map(item => [item.candidateId, item]));
   const indices = input.engineInput.cueIndices ?? input.engineInput.cues.map((_, index) => index);
+  const indexSet = new Set(indices);
+  const candidateById = new Map(input.engineInput.candidates.map(item => [item.id, item]));
   const decisions = new Map(), unconfirmed = new Set(), issues = [];
   if (!Array.isArray(prices)) invalid('缺少整段讲解的报价核对，未接受仅凭旧现价标签生成的方案');
   for (const decision of prices) {
@@ -64,10 +79,10 @@ function checkedPrices(input, prices, inspected) {
       || !byId.has(decision.id) || decisions.has(decision.id)
       || !['current', 'reference', 'future', 'superseded', 'uncertain'].includes(decision.kind)
       || !Array.isArray(decision.evidence) || !decision.evidence.length
-      || decision.evidence.some(index => !Number.isSafeInteger(index) || !indices.includes(index))) invalid('报价核对必须逐项引用本次讲解的真实话术和字幕编号，不得遗漏或重复');
+      || decision.evidence.some(index => !Number.isSafeInteger(index) || !indexSet.has(index))) invalid('报价核对必须逐项引用本次讲解的真实话术和字幕编号，不得遗漏或重复');
     if (decision.kind === 'current' && !isCurrent(byId.get(decision.id))
       && !(input.engineInput.flexibleClosing && !byId.get(decision.id).review.price?.kind)) unconfirmed.add(decision.id);
-    const range = input.engineInput.candidates.find(item => item.id === decision.id).cueRange;
+    const range = candidateById.get(decision.id).cueRange;
     if (!decision.evidence.some(cue => cue >= range[0] && cue <= range[1])) invalid('报价核对必须包含该话术自身的原字幕依据');
     if (decision.kind === 'superseded') {
       if (!Array.isArray(decision.replacedBy) || !decision.replacedBy.length || decision.replacedBy.some(id => id === decision.id || !byId.has(id))) invalid('已改价话术必须指向库中实际的替代报价');
@@ -82,12 +97,22 @@ function checkedPrices(input, prices, inspected) {
         message: `上次 prices 漏掉 ${missingIds.join('、')}。请重新核对全部 ${byId.size} 条价格话术，每条各返回一项，包括未用于 plans 的参考价；依据原字幕独立判断，不沿用遗漏。` },
     });
   }
+  const missingReplacementEvidence = [];
   for (const decision of decisions.values()) if (decision.kind === 'superseded') {
-    if (decision.replacedBy.some(id => decisions.get(id)?.kind !== 'current')) invalid('替代报价必须是已核对的当前成交价，不能循环引用旧价');
-    const ranges = decision.replacedBy.map(id => input.engineInput.candidates.find(item => item.id === id).cueRange);
-    if (!ranges.some(([start, end]) => decision.evidence.some(cue => cue >= start && cue <= end))) invalid('改价判断缺少替代报价原话的字幕依据');
-    if (decision.replacedBy.some(id => unconfirmed.has(id))) unconfirmed.add(decision.id);
+    const replacementIds = [...new Set(decision.replacedBy)];
+    if (replacementIds.some(id => decisions.get(id)?.kind !== 'current')) invalid('替代报价必须是已核对的当前成交价，不能循环引用旧价');
+    const ranges = replacementIds.map(id => candidateById.get(id).cueRange);
+    if (!ranges.some(([start, end]) => decision.evidence.some(cue => cue >= start && cue <= end))) {
+      missingReplacementEvidence.push({ id: decision.id, cited: [...new Set(decision.evidence)],
+        replacements: replacementIds.map((id, i) => ({ id, cueRange: ranges[i] })) });
+    }
+    if (replacementIds.some(id => unconfirmed.has(id))) unconfirmed.add(decision.id);
   }
+  if (missingReplacementEvidence.length) throw Object.assign(Error('改价判断缺少替代报价原话的字幕依据'), {
+    code: 'AI_STRUCTURE_INVALID_RESPONSE',
+    retryFeedback: { code: 'AI_PRICE_REPLACEMENT_EVIDENCE', items: missingReplacementEvidence,
+      message: '请逐项重读原字幕，核实旧报价与替代报价的先后、商品及成交条件。若维持 superseded，请在旧报价本项的 evidence 内同时引用旧价原话和至少一个真实替代报价的对应字幕编号。若列出的替代关系不成立，请按原话修正 kind 和 replacedBy。' },
+  });
   // One invalid price-role promotion must not erase independent valid routes.
   // Keep the model response intact and quarantine both that quote and any
   // replacement claim relying on it. Plans containing either remain unusable.
@@ -179,7 +204,7 @@ function checkedContent(input, sequences, inspected, options = {}) {
 }
 
 export function validateAiPricedResponse(input, value, options = {}) {
-  if (!record(value) || value.schema !== (input.engineInput.flexibleClosing ? FLEXIBLE_VERSION : AI_STRUCTURE_PRICED_VERSION) || !Array.isArray(value.plans)
+  if (!record(value) || value.schema !== pricedVersion(input.engineInput) || !Array.isArray(value.plans)
     || Object.keys(value).some(key => !['schema', 'prices', 'plans'].includes(key))) invalid('新版拼结构只返回schema、prices报价核对和plans编号数组');
   const inspected = inspectAiPricedInput(input.engineInput);
   const priceCheck = checkedPrices(input, value.prices, inspected), prices = priceCheck.decisions;

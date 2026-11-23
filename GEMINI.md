@@ -6,8 +6,8 @@
 
 - 外层 `D:\CodexWork\Daocut` 位于 `codex/daocut-0-2-9`，提交 `fa6b2ab`。保持原状，禁止在这里清理、重置、覆盖或批量暂存。
 - 历史发布工作树 `D:\CodexWork\Daocut\.p29` 位于 `codex/combined-export-0.2.77`（`242032a`），对应 `origin/main` 的 `4d4f9fd`；禁止在 `.p29` 上直接开发。
-- 并行工作树：`D:\CodexWork\Daocut\.fix-asr`（`fix/transcription-read-status`，`ac64798`）；`D:\CodexWork\Daocut\.feat-packaging`（模块 1A 包装开发线，基于 `2bc48f6`）；`D:\CodexWork\Daocut\.fix278`（`release/structure-input-0.2.79`，`30864d6` 本地未提交线上应急发布工作树，含 `0.2.82–0.2.87` 发布补丁与 `0.2.83` 开发草稿）。
-- **当前稳定性修复工作树**：`D:\CodexWork\Daocut\.fix286`，分支 `fix/production-0.2.86`，基于 `30864d6` 干净移植 `0.2.82/0.2.84/0.2.85/0.2.86` 已发布修复（剥离 `0.2.83` 付费重试草稿与模块 1A 包装/封面改动），并合并修复合并导出非整数帧率漂移、剪映缓存路径/并发扫描、改归属 `A → B → A` 与范围恢复、并发 `409` 自动刷新、大工程性能/坏文件隔离及只读恢复状态提示（详见 `docs/HANDOFF-CURRENT.md`）。
+- 并行工作树：`D:\CodexWork\Daocut\.fix-asr`（`fix/transcription-read-status`，`ac64798`）；`D:\CodexWork\Daocut\.feat-packaging`（模块 1A 包装开发线，基于 `2bc48f6`）；`D:\CodexWork\Daocut\.fix278`（`release/structure-input-0.2.79`，`30864d6` 本地未提交线上应急发布工作树，含 `0.2.82–0.2.88` 发布补丁与 `0.2.83` 开发草稿）。
+- **当前稳定性修复工作树**：`D:\CodexWork\Daocut\.fix286`，分支 `fix/production-0.2.86`，基于 `30864d6` -> `54dc2c3`（6 项线上/导出稳定性修复），并进一步审查合入 `.fix278` 的 `0.2.86 ~ 0.2.88` 增量修复（原方案多核心召回、`0.2.87` 报价重试纠错、`0.2.88` v10 30~40 秒多卖点规则）与对齐修复，包版本统一升至 `0.2.89`（彻底剥离 `0.2.83` 付费重试草稿与模块 1A 包装/封面改动，详见 `docs/HANDOFF-CURRENT.md`）。
 - 启用独立功能或发布工作树时，需同步确认根目录规则文件与 `docs/HANDOFF-CURRENT.md` 已随分支或提交带入；仅在本地 `.tmp/` 创建的隔离测试产物不纳入提交。
 
 ## 架构与开发入口
@@ -50,10 +50,10 @@
 4. Codex 核验针对本次风险的回归测试及结果。只读 MCP 可以执行适合只读环境的检查；需要写缓存、临时媒体或数据库的测试，由 Antigravity 或 Codex 桌面版在独立测试目录运行，再由审查方核对命令、退出状态和覆盖范围。审查发现须修复后复核，注明仍待确认的事项。
 5. 每阶段由有写权限的一方更新 `docs/HANDOFF-CURRENT.md`，记录分支、基线、修改清单、审查发现及处理结果、实测命令和结果、遗留边界。区分本阶段实测、历史发布记录和未验证项。
 
-## 0.2.86 稳定性修复线边界
+## 0.2.89 稳定性与 v10 合并修复线边界
 
-- `fix/production-0.2.86`（`D:\CodexWork\Daocut\.fix286`）保留 `0.2.85` 剪映草稿输出结构，仅修复 `0.2.86` 已确认的稳定性与导出边界问题；不包含模块 1A（封面模板 / 字体花字 / 5 轨扩展）与未发布的 `0.2.83` 跨机付费重试草稿。
-- 实测发布注意：`D:\CodexWork\Daocut\.fix278` 的交接记录显示公司稳定通道已另外发布过包含 `0.2.87`（`ai-structure-priced.mjs` 报价字幕重试纠错反馈）的构建；发包合流前需确认是否合入 `0.2.87` 报价纠错补丁并统一版本号。
+- `fix/production-0.2.86`（`D:\CodexWork\Daocut\.fix286`，包版本 `0.2.89`）已合入 `0.2.82 / 0.2.84 / 0.2.85 / 0.2.86 / 0.2.87 / 0.2.88` 线上修复以及 `54dc2c3` 稳定性与导出补丁（合并导出非整数帧率漂移、剪映缓存与并发去重、`A → B → A` 与范围恢复、并发 `409` 刷新、大工程性能/坏文件隔离、只读恢复提示）；继续保持 `0.2.85` 剪映草稿输出结构，不包含模块 1A（封面模板 / 字体花字 / 5 轨扩展）与未发布的 `0.2.83` 跨机付费重试草稿。
+- 已修复合入期审查出的 4 类代码隐患：`ai-structure-plans.mjs` `withReviewed` 改用 `isFlexibleVersion(m.version)` 并覆盖 `status/reuse/recover` 入口、`retryOne` 互斥替换 `AI_PRICE_AUDIT_INCOMPLETE` / `AI_PRICE_REPLACEMENT_EVIDENCE` 避免旧反馈残留、`checkedPrices` 对 `evidence` / `replacedBy` 去重及 `Set`/`Map` O(1) 查找、`reviewed-structure-plans.mjs` 对 `null`/数组 JSON 与空 `perOpening` 防护。
 
 ## 0.2.77 历史发布记录与当时边界
 

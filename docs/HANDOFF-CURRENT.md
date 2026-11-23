@@ -1,5 +1,45 @@
 # Daocut 当前交接
 
+## 2026-11-24 合并 `0.2.86 ~ 0.2.88` 增量修复并对齐 `0.2.89`（`fix/production-0.2.86`）
+
+### 工作树、起点与版本对齐
+
+- 工作树：`D:\CodexWork\Daocut\.fix286`，分支：`fix/production-0.2.86`，基于提交 `54dc2c3`。
+- 移植来源与隔离：对照 `.fix278/.tmp/release288/prepare.py` 移植清单，将 `0.2.86 ~ 0.2.88` 的增量改动合入 `.fix286`，彻底排除 `.fix278` 工作区中的 `0.2.83` 跨机付费重试草稿（`payment-required`、`includePendingStructures`、`waitingForBatch`、`retryMessage` 与 `createLedger` 用例均未带入）及模块 1A 包装/封面改动；同时保留 `54dc2c3` 已修复的全部 6 项稳定性/导出能力。
+- 版本对齐：`packages/daocut/package.json` 与 `apps/desktop/package.json` 统一调整为 `0.2.89`，避免与公司通道已发 `0.2.88` 冲突。`.fix278`、`.p29`、`.feat-packaging` 与外层工作树均保持未改动。
+
+### 代码审查发现与顺手修复点
+
+1. **High — `ai-structure-plans.mjs` 的 v10 共享修订接入与恢复入口漏口**：`0.2.88` 在 `status()` 第 453 行仍判断 `m.version === FLEXIBLE_VERSION`，导致 `v10` 下 `withReviewedStructurePlans` 静默失效，且 `generateOne`/`retryOne` 的 `reuse()` 分支及 `recover()` 未套用修订叠加。现改用 `withReviewed(m, state)` + `isFlexibleVersion(m.version)` 统一覆盖 `status()`、`reuse()` 返回路径及 `recover()`。
+2. **Medium — `ai-structure-plans.mjs` 连续重试切换报价反馈类型会残留过期反馈**：`retryOne()` 原仅按单一 `error.retryFeedback.code` 去重，若先触发 `AI_PRICE_AUDIT_INCOMPLETE`、再触发 `AI_PRICE_REPLACEMENT_EVIDENCE`，上一轮过时的漏项提示会残留在 `feedback[]`。现引入 `PRICE_AUDIT_FEEDBACK_CODES` 在切换时互斥替换两类报价审计反馈，同时保留其余非报价覆盖反馈。
+3. **Medium — `ai-structure-priced.mjs` 重复字幕/替代 ID 膨胀反馈载荷与内层 O(N) 扫描**：`checkedPrices()` 改用 `Set`/`Map` 做 O(1) 校验与范围查询，并在构建 `AI_PRICE_REPLACEMENT_EVIDENCE` 的 `retryFeedback.items` 前对 `decision.replacedBy` 与 `decision.evidence` 去重，防止模型重复输出撑爆 128 KB 预算。
+4. **Medium — `reviewed-structure-plans.mjs` 空 JSON 与空映射防护**：保留 `54dc2c3` 的 `(state.coverage.perOpening ?? [])` 防护；在 `readReview` 增加 `doc && typeof doc === 'object' && !Array.isArray(doc)` 防 `null`/数组 JSON 报错；在 `parentReply` 对 `artifact?.snapshot?.payload` 与 `value?.schema` 增加可选链保护。
+5. **合并防覆盖保护**：`structure-plans.mjs`（`createReadCache()` 与坏文件隔离）保持未退化；`StructureWorkspace.tsx` 仅在覆盖进度数组追加 `'ai-structure-plans-v10'`，完整保留 `54dc2c3` 的 `registerProductRefresh` / `handleSelectionChanged` `409` 自动刷新逻辑。
+
+### 修改与新增文件清单
+
+- 新增：`packages/daocut/studio/server/prompts/03-compose-structure-v10.txt`
+- 服务端与包配置：`apps/desktop/package.json`、`packages/daocut/package.json`、`packages/daocut/studio/server/ai-structure.mjs`、`ai-structure-order.mjs`、`ai-structure-priced.mjs`、`ai-structure-plans.mjs`、`reviewed-structure-plans.mjs`、`structure-plan-availability.mjs`
+- 前端组件：`packages/daocut/studio/ui/src/components/StructureWorkspace.tsx`
+- 测试更新与新增：`packages/daocut/studio/server/ai-structure-priced.test.mjs`、`ai-structure-curated.test.mjs`、`ai-structure-plans.test.mjs`、`project-backup-plans.test.mjs`、`structure-saved-plan-availability.test.mjs`、`production-0286-fixes.test.mjs`（`Bug 6b` 对齐历史 `v9` 轮次恢复 + 新增 `Bug 6d` 覆盖 `v10` 原生 3 卖点、`recover()` 叠加修订与 `null` JSON 防护）
+
+### 隔离全量验证与 Codex MCP 独立复核（最后一次代码/测试改动后实测）
+
+- 工具链：`npx pnpm@9.15.9 --version` -> `9.15.9`（exit `0`）
+- 全工作区类型检查：`npx pnpm@9.15.9 typecheck` -> exit `0`
+- 两端界面生产构建：`npx pnpm@9.15.9 build`（`daocut@0.2.89 build:ui` + `@daocut/desktop@0.2.89 build:shell`）-> exit `0`
+- `0.2.83` 清理检查：`rg -n "payment-required|includePendingStructures|waitingForBatch|retryMessage" packages apps` -> exit `1`（0 命中）
+- 专项回归：`node --test studio/server/production-0286-fixes.test.mjs` -> **13/13 通过，0 失败**
+- 公司服务测试：`npm --prefix apps/company-service test`（`DAOCUT_COMPANY_TEST_ROOT=D:\CodexWork\Daocut\.fix286\.tmp\test-env\company-tests`）-> **45/45 通过，0 失败**
+- `packages/daocut` 23 项服务端与 UI 工具回归套件 -> **279/279 通过，0 失败**（覆盖 `production-0286-fixes`、`jianying`、`native-draft`、`export-snapshot`、`shared-product-layout-reconcile`、`existing-analysis-publication`、`product-analysis`、`structure-batch-exports`、`structure-export-snapshot`、`structure-plans`、`structure-saved-plan-availability`、`structure-speed-export-integration`、`structure-version-workspace-exports`、`ai-structure-order`、`ai-structure-plans`、`ai-structure-variants`、`ai-structure-priced`、`ai-structure-curated`、`project-backup-plans`、`product-manual`、`saved-structure-range`、`structure-workspace`、`structure-plan-card`）
+- 独立 Codex MCP 只读复审（`model: gpt-5.6-terra`, `sandbox: read-only`, `cwd: D:\CodexWork\Daocut\.fix286`）：**Review complete: no blocking defects found**，确认 `v10` 逻辑一致、无 `0.2.83` / 模块 1A 混入、`54dc2c3` 防护完整保留、版本统一 `0.2.89`、未发现额外回归或测试缺口。
+
+### 仍待实机验收边界
+
+- Windows 目标剪映客户端对 `23.976 / 29.97 / 59.94 fps` 合并草稿的实际打开与逐帧播放；`v10` 提示词在真实直播样本上的模型生成效果、真实 NAS 高并发读取与多员工实时改卡浏览器交互；以及全仓未随本次合入列表重跑的 `locations` / `exports:120` / Playwright 浏览器套件。
+
+---
+
 ## 2026-11-23 稳定性与合并导出专项修复（`fix/production-0.2.86`）
 
 ### 工作树与干净基线

@@ -18,7 +18,7 @@ import { createStructureWorkspace } from './structure-workspace.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
 import { withReviewedStructurePlans } from './reviewed-structure-plans.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
-import { AI_STRUCTURE_VERSION } from './ai-structure.mjs';
+import { AI_STRUCTURE_VERSION, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 import { importSharedProductTranscript } from './product-transcription.mjs';
 import { applyProductEdit } from '../ui/src/lib/product-manual.ts';
 import { productRecoveryNotice, productResultCandidates, readProductAnalysis as readCardState, savedStructureRange } from '../ui/src/lib/product-analysis.ts';
@@ -630,7 +630,7 @@ test('Bug 6: recoveryNotices explains every unlinked state without mutating anal
   assert.equal(savedStructureRange(uiState.analysis, uiState.analysis.intervals[0]).id, 'card-a');
 });
 
-test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concurrently exportable across v7/v8/v9', async t => {
+test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concurrently exportable across v7/v8/v9/v10', async t => {
   const dir = await makeTempDir(t, 'bug6-conc-');
   const root = join(dir, 'project');
   const remote = join(dir, 'remote');
@@ -693,8 +693,10 @@ test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concu
     engineInput: { scope, sourceIdentity: shared.sourceIdentity, candidates, cues },
     issues: [],
   };
+  const v9Version = 'ai-structure-plans-v9';
+  const v9Scope = { ...scope, rulesVersion: v9Version };
   const modelReply = {
-    schema: AI_STRUCTURE_VERSION,
+    schema: v9Version,
     prices: [{ id: 'c2', kind: 'current', evidence: [3] }],
     plans: [['c0', 'c1', 'c2', 'c3'], ['c0', 'c1', 'c4', 'c2', 'c3']],
   };
@@ -703,50 +705,59 @@ test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concu
     sharedAnalysis: shared,
     readInput: async () => structuredClone(inputMaterial),
     modelIdentity: async () => ({ provider: 'mock', model: 'mock-ai', endpoint: 'https://mock.invalid' }),
-    modelClient: async args => {
-      const rawText = JSON.stringify(modelReply);
-      await args.onReceipt?.({
-        responseVersion: 'deepseek-text-receipt-v1',
-        provider: 'deepseek',
-        status: 'completed',
-        httpStatus: 200,
-        inputSha256: sha(JSON.stringify([args.system, args.input])),
-        rawText,
-        rawTextSha256: sha(rawText),
-      });
-      return modelReply;
-    },
+    modelClient: () => { throw Error('saved historical v9 record must read without model calls'); },
   });
-  const init = await service.status(root, scope);
-  assert.equal(init.status, 'idle', JSON.stringify(init.issues));
-  await service.generate(root, { ...scope, confirmed: true, confirmationId: init.confirmation.id });
-  await service.wait();
-  const generated = await service.status(root, scope);
-  assert.equal(generated.plans.length, 1, 'initial generation caps at 2-core plan');
+  const init = await service.status(root, v9Scope);
+  const v9Key = init.taskKey;
+  const v9Request = createAiStructureRequest(inputMaterial, { version: v9Version, openingIds: ['c0'] });
+  const v9Result = validateAiStructureResponse(inputMaterial, modelReply, { expectedVersion: v9Version, openingIds: ['c0'] });
+  assert.equal(v9Result.plans.length, 1, 'v9 caps initial validation at 2-core plan');
+  const rawText = JSON.stringify(modelReply);
+  const round = {
+    status: 'complete',
+    submitted: true,
+    openingIds: ['c0'],
+    passNumber: 1,
+    correction: false,
+    descriptor: { mode: 'publish', taskKey: 'v9-parent-task-01' },
+    request: v9Request,
+    response: modelReply,
+    receipt: {
+      responseVersion: 'deepseek-text-receipt-v1',
+      provider: 'deepseek',
+      status: 'completed',
+      httpStatus: 200,
+      inputSha256: sha(JSON.stringify([v9Request.system, v9Request.input])),
+      rawText,
+      rawTextSha256: sha(rawText),
+    },
+    result: v9Result,
+  };
+  const savedDoc = { version: v9Version, key: v9Key, sourceId: 's', rounds: [round], pass: { number: 1, openingIds: ['c0'], processedOpeningIds: ['c0'] } };
+  await mkdir(join(root, '.film/ai-structure-plans'), { recursive: true });
+  await writeFile(join(root, '.film/ai-structure-plans', `${v9Key}.json`), JSON.stringify(savedDoc));
+  const generated = await service.status(root, v9Scope);
+  assert.equal(generated.plans.length, 1, 'v9 saved generation caps at 2-core plan before reviewed restore');
 
   // Write reviewed trim (.json) and 3-core original restore (.originals.json).
-  const fileDir = join(root, '.film/ai-structure-plans');
-  const fileName = (await (await import('node:fs/promises')).readdir(fileDir)).find(n => n.endsWith('.json'));
-  const savedDoc = JSON.parse(await readFile(join(fileDir, fileName), 'utf8'));
-  const round = savedDoc.rounds.at(-1);
   const replyHash = sharedHash(round.response);
   await writeFile(join(remote, 'reviewed-structures', `${savedDoc.key}.json`), JSON.stringify({
     schema: 'reviewed-structure-trims-v1',
-    key: savedDoc.key, version: AI_STRUCTURE_VERSION, sourceIdentity: shared.sourceIdentity, analysisVersion: 'av1',
+    key: savedDoc.key, version: v9Version, sourceIdentity: shared.sourceIdentity, analysisVersion: 'av1',
     edits: [{ parentTask: round.descriptor.taskKey, responseHash: replyHash, row: 0, retained: ['c0', 'c2', 'c3'] }],
   }));
   await writeFile(join(remote, 'reviewed-structures', `${savedDoc.key}.originals.json`), JSON.stringify({
     schema: 'reviewed-structure-originals-v1',
-    key: savedDoc.key, version: AI_STRUCTURE_VERSION, sourceIdentity: shared.sourceIdentity, analysisVersion: 'av1',
+    key: savedDoc.key, version: v9Version, sourceIdentity: shared.sourceIdentity, analysisVersion: 'av1',
     edits: [{ parentTask: round.descriptor.taskKey, responseHash: replyHash, rows: [1] }],
   }));
 
-  const [s1, s2] = await Promise.all([service.status(root, scope), service.status(root, scope)]);
+  const [s1, s2] = await Promise.all([service.status(root, v9Scope), service.status(root, v9Scope)]);
   assert.equal(s1.plans.length, 3, 'original + reviewed trim + restored 3-core original all surfaced concurrently');
   assert.deepEqual(s1.plans.map(p => p.id), s2.plans.map(p => p.id));
   assert.equal(s1.plans[1].reviewedFrom, round.descriptor.taskKey);
   assert.equal(s1.plans[2].reviewedFrom, round.descriptor.taskKey);
-  for (const version of ['ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9']) {
+  for (const version of ['ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9', 'ai-structure-plans-v10']) {
     for (const plan of s1.plans) {
       assert.equal(isSavedStructurePlanUsable({ ...s1, version, status: 'running' }, plan.id), true, `usable in ${version} during running`);
     }
@@ -762,11 +773,92 @@ test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concu
   });
   t.after(() => batches.stop());
   const [draftRes, batchRes] = await Promise.all([
-    workspace.edit({ id: 'proj-conc', name: 'test', path: root }, { ...scope, taskKey: s1.taskKey, planId: s1.plans[2].id }),
-    batches.create({ id: 'proj-conc', name: 'test', path: root }, { ...scope, taskKey: s1.taskKey, requestId: 'conc-batch-01', planIds: s1.plans.map(p => p.id) }),
+    workspace.edit({ id: 'proj-conc', name: 'test', path: root }, { ...v9Scope, taskKey: s1.taskKey, planId: s1.plans[2].id }),
+    batches.create({ id: 'proj-conc', name: 'test', path: root }, { ...v9Scope, taskKey: s1.taskKey, requestId: 'conc-batch-01', planIds: s1.plans.map(p => p.id) }),
   ]);
   assert.equal(draftRes.meta.planId, s1.plans[2].id);
   assert.equal(batchRes.items.length, 3);
+});
+
+test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on status/recover, and survives null review JSON', async t => {
+  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v10');
+  const dir = await makeTempDir(t, 'bug6-v10-');
+  const root = join(dir, 'project');
+  const remote = join(dir, 'remote');
+  await mkdir(join(root, '.film'), { recursive: true });
+  await mkdir(join(remote, 'reviewed-structures'), { recursive: true });
+  const scope = { sourceId: 's', productId: 'p', intervalId: 'i', startMs: 0, endMs: 90000 };
+  const defs = [
+    { id: 'c0', roles: ['hook'], tags: ['钩子'], durationMs: 13000, text: '完整开场' },
+    { id: 'c1', roles: ['core'], tags: ['卖点'], coreId: 'core-1', durationMs: 6500, text: '第一个核心卖点' },
+    { id: 'c4', roles: ['core'], tags: ['卖点'], coreId: 'core-4', durationMs: 6500, text: '第三个核心卖点补强' },
+    { id: 'c2', roles: ['intro', 'core', 'price'], tags: ['产品介绍', '卖点', '价格机制'], coreId: 'core-2', durationMs: 13000, text: '产品介绍现价九十九', price: true },
+    { id: 'c3', roles: ['purchase'], tags: ['行动指令'], durationMs: 13000, text: '点击下方链接购买' },
+  ];
+  let tCursor = 0;
+  const cues = defs.map(d => { const startMs = tCursor; tCursor += d.durationMs; return { text: d.text, startMs, endMs: tCursor }; });
+  const candidates = defs.map((d, n) => ({
+    ...scope, ...cues[n], id: d.id, cueRange: [n, n], tags: d.tags,
+    details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: d.roles, coreIds: d.coreId ? [d.coreId] : [], openingPolicy: 'curated-openings-v1', ...(d.price ? { price: { kind: 'current', evidence: [n] } } : {}), ...(n === 0 ? { opening: { group: 'c0', followup: d.text } } : {}), requires: [], excludes: [], conditions: {} } },
+  }));
+  const shared = {
+    sourceIdentity: sharedHash('s'),
+    layoutLocation: async () => ({ directory: remote, sourceIdentity: sharedHash('s') }),
+    validateSource: async () => {},
+    prepareExisting: async (_r, _s, req) => ({ mode: 'publish', taskKey: sharedHash(req) }),
+    acquire: async () => ({ attemptId: 'att-v10' }),
+    complete: async () => {},
+  };
+  const inputMaterial = {
+    source: { id: 's', assetPath: 'assets/live.mp4', durationMs: 120000 },
+    context: scope, scope, visibility: 'shared',
+    baselineDescriptor: { sourceIdentity: shared.sourceIdentity },
+    analysisVersion: 'av1', semanticVersion: 'sv1',
+    engineInput: { scope, sourceIdentity: shared.sourceIdentity, candidates, cues },
+    issues: [],
+  };
+  const v10Reply = {
+    schema: 'ai-structure-plans-v10',
+    prices: [{ id: 'c2', kind: 'current', evidence: [3] }],
+    plans: [['c0', 'c1', 'c2', 'c3'], ['c0', 'c1', 'c4', 'c2', 'c3']],
+  };
+  const sha = text => createHash('sha256').update(text).digest('hex');
+  const service = createAiStructurePlans({
+    sharedAnalysis: shared,
+    readInput: async () => structuredClone(inputMaterial),
+    modelIdentity: async () => ({ provider: 'mock', model: 'mock-ai', endpoint: 'https://mock.invalid' }),
+    modelClient: async args => {
+      const rawText = JSON.stringify(v10Reply);
+      await args.onReceipt?.({
+        responseVersion: 'deepseek-text-receipt-v1', provider: 'deepseek', status: 'completed', httpStatus: 200,
+        inputSha256: sha(JSON.stringify([args.system, args.input])), rawText, rawTextSha256: sha(rawText),
+      });
+      throw Object.assign(Error('simulated network drop after receipt'), { code: 'MODEL_NETWORK' });
+    },
+  });
+  const init = await service.status(root, scope);
+  await service.generate(root, { ...scope, confirmed: true, confirmationId: init.confirmation.id });
+  await service.wait();
+
+  const fileDir = join(root, '.film/ai-structure-plans');
+  const fileName = (await (await import('node:fs/promises')).readdir(fileDir)).find(n => n.endsWith('.json'));
+  const savedDoc = JSON.parse(await readFile(join(fileDir, fileName), 'utf8'));
+  const round = savedDoc.rounds.at(-1);
+  await writeFile(join(remote, 'reviewed-structures', `${savedDoc.key}.json`), JSON.stringify({
+    schema: 'reviewed-structure-trims-v1',
+    key: savedDoc.key, version: 'ai-structure-plans-v10', sourceIdentity: shared.sourceIdentity, analysisVersion: 'av1',
+    edits: [{ parentTask: round.descriptor.taskKey, responseHash: sharedHash(v10Reply), row: 0, retained: ['c0', 'c2', 'c3'] }],
+  }));
+  // Null JSON in .originals.json must never crash withReview or drop trims.
+  await writeFile(join(remote, 'reviewed-structures', `${savedDoc.key}.originals.json`), 'null');
+
+  const recovered = await service.recover(root, scope);
+  assert.equal(recovered.status, 'complete');
+  assert.equal(recovered.version, 'ai-structure-plans-v10');
+  assert.equal(recovered.plans.length, 3, 'v10 natively accepts 2 plans (including 3-core) AND surfaces reviewed trim via recover()');
+  assert.equal(recovered.plans[2].reviewedFrom, round.descriptor.taskKey);
+  const reread = await service.status(root, scope);
+  assert.deepEqual(reread.plans.map(p => p.id), recovered.plans.map(p => p.id));
 });
 
 test('Bug 6c: recovered product card with 10 saved plans retains full concurrent export eligibility even after a later failed round', async t => {

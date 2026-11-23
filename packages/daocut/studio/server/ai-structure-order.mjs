@@ -141,10 +141,13 @@ function checkedSequences(input, sequences, inspected) {
     }
     const coreIds = unique(clips.flatMap(clip => clip.coreIds));
     const needsPurchase = !engine.flexibleClosing || inspected.reviewItems.some(item => !item.issues.length && item.review.roles.includes('purchase'));
-    const exceedsCoreLimit = coreIds.length > 2 && !input[reviewedCoreSequences]?.has(JSON.stringify(sequence));
+    const exceedsCoreLimit = !engine.allowAdditionalCores && coreIds.length > 2 && !input[reviewedCoreSequences]?.has(JSON.stringify(sequence));
     if ((needsPurchase && !clips.at(-1)?.roles.includes('purchase')) || coreIds.length < 1 || exceedsCoreLimit
       || chosen.some(item => !item.review.roles.length && !chosen.some(other => other.review.requires.includes(item.candidateId)))) {
-      reject('AI_ORDER_STRUCTURE', '需要1～2个完整卖点及最后的购买逼单；无作用的上下文只能供有明确依赖的后文使用。'); return;
+      const message = engine.allowAdditionalCores
+        ? '至少需要一个完整卖点；有购买逼单时须放在最后，无作用的上下文只能供有明确依赖的后文使用。'
+        : '需要1～2个完整卖点及最后的购买逼单；无作用的上下文只能供有明确依赖的后文使用。';
+      reject('AI_ORDER_STRUCTURE', message); return;
     }
     const sourceDurationMs = clips.reduce((sum, clip) => sum + clip.endMs - clip.startMs, 0), durationMs = sourceDurationMs / SPEED;
     if (sourceDurationMs < 39000 || sourceDurationMs > 52000) { reject('AI_ORDER_DURATION', `完整原话按1.3倍速为${(durationMs / 1000).toFixed(2)}秒，需要30～40秒；未截话、改时间或补空白。`); return; }

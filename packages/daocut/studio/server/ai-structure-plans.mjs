@@ -11,7 +11,7 @@ import { AI_STRUCTURE_ORDER_VERSION, inspectAiOrderInput, getAiOrderCoverage, va
 import { AI_STRUCTURE_VARIANTS_VERSION, inspectAiVariantsInput, getAiVariantsCoverage, planAiVariantBatches } from './ai-structure-variants.mjs';
 import { AI_STRUCTURE_CURATED_VERSION, inspectAiCuratedInput, getAiCuratedCoverage } from './ai-structure-curated.mjs';
 import { AI_STRUCTURE_REQUIRED_VERSION, inspectAiRequiredInput, getAiRequiredCoverage } from './ai-structure-required.mjs';
-import { FLEXIBLE_VERSION, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
+import { FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
 import { recoverDeepSeekTextResponse } from './text-structure.mjs';
 import { AI_STRUCTURE_VERSION, AI_STRUCTURE_VERSIONS, PREVIOUS_AI_STRUCTURE_VERSION, aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 
@@ -32,8 +32,9 @@ function canRecoverReply(round) {
   catch { return false; }
 }
 const OPENING_BATCH_ATTEMPTS = 2;
-const isPriced = version => version === FLEXIBLE_VERSION || version === AI_STRUCTURE_PRICED_VERSION;
-const isCurated = m => [AI_STRUCTURE_CURATED_VERSION, AI_STRUCTURE_REQUIRED_VERSION, AI_STRUCTURE_PRICED_VERSION, FLEXIBLE_VERSION].includes(m.version);
+const PRICE_AUDIT_FEEDBACK_CODES = new Set(['AI_PRICE_AUDIT_INCOMPLETE', 'AI_PRICE_REPLACEMENT_EVIDENCE']);
+const isPriced = version => isFlexibleVersion(version) || version === AI_STRUCTURE_PRICED_VERSION;
+const isCurated = m => isPriced(m.version) || [AI_STRUCTURE_CURATED_VERSION, AI_STRUCTURE_REQUIRED_VERSION].includes(m.version);
 const isVariants = m => m.version === AI_STRUCTURE_VARIANTS_VERSION || isCurated(m);
 const isOrdered = m => m.version === AI_STRUCTURE_ORDER_VERSION || isVariants(m);
 
@@ -45,7 +46,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   const identity = async m => typeof modelIdentity === 'function' ? modelIdentity(purposeFor(m)) : modelIdentity ?? await modelClient?.getCacheIdentity?.(purposeFor(m));
   const lockKey = (root, request) => JSON.stringify([root, request.sourceId, request.productId, request.intervalId]);
   async function versionedMaterial(root, input, version) {
-    if (version === FLEXIBLE_VERSION && input.engineInput) input = flexibleInput(input);
+    if (isFlexibleVersion(version) && input.engineInput) input = flexibleInput(input, version);
     const legacy = version === PREVIOUS_AI_STRUCTURE_VERSION;
     const inspected = input.engineInput && (isPriced(version) ? inspectAiPricedInput(input.engineInput)
       : version === AI_STRUCTURE_REQUIRED_VERSION ? inspectAiRequiredInput(input.engineInput)
@@ -176,7 +177,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     return materialHashes.get(request);
   }
   function otherAudits(m, request) {
-    if (m.version !== FLEXIBLE_VERSION) return [];
+    if (!isFlexibleVersion(m.version)) return [];
     return (m.saved?.rounds ?? []).flatMap(round => {
       const response = round.request !== request && verifiedReply(round);
       return response?.schema === m.version && priceMaterial(round.request) === priceMaterial(request) ? [response.prices] : [];
@@ -447,10 +448,13 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
       candidateCount: m.input.engineInput.candidates.length, transcriptSegments: m.input.engineInput.cues.length,
       continuation: !!(m.saved?.rounds.length || m.seed?.plans?.length), visibility: m.input.visibility };
   }
+  const withReviewed = (m, state) => isFlexibleVersion(m.version)
+    ? withReviewedStructurePlans(m, state, sharedAnalysis, previousFor, verifiedReply, validateRound)
+    : state;
   async function status(root, request) {
     const m = await material(root, request);
     const state = await currentStatus(root, request, m);
-    return m.version === FLEXIBLE_VERSION ? withReviewedStructurePlans(m, state, sharedAnalysis, previousFor, verifiedReply, validateRound) : state;
+    return withReviewed(m, state);
   }
   async function currentStatus(root, request, m) {
     if (m.blocked) return view(m, 'unavailable');
@@ -490,7 +494,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     if (await importPublishedVariants(m)) return status(root, request);
     if (m.publicReadError) throw new HttpError(409, m.publicReadError);
     const prepared = await nextRound(m);
-    if (prepared.descriptor?.mode === 'reuse') return reuse(m, prepared);
+    if (prepared.descriptor?.mode === 'reuse') return withReviewed(m, await reuse(m, prepared));
     if (prepared.descriptor && prepared.descriptor.mode !== 'publish') return view(m, 'busy');
     const model = await identity(m), plan = await confirmation(m, prepared, model);
     if (!plan.enabled || request.confirmed !== true || request.confirmationId !== plan.id) throw new HttpError(409, '请确认本次 AI 拼结构请求；素材、范围或模型可能已变化，未发送');
@@ -662,12 +666,16 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
       try { validateRound(m, existing, last.request); valid = true; }
       catch (error) {
         if (error.retryFeedback) {
-          retryFeedback = [...options.feedback.filter(item => item?.code !== error.retryFeedback.code), error.retryFeedback];
+          const replacePriceAudit = PRICE_AUDIT_FEEDBACK_CODES.has(error.retryFeedback.code);
+          retryFeedback = [
+            ...options.feedback.filter(item => item?.code !== error.retryFeedback.code && !(replacePriceAudit && PRICE_AUDIT_FEEDBACK_CODES.has(item?.code))),
+            error.retryFeedback,
+          ];
           prepared = await nextRound(m, { ...options, feedback: retryFeedback });
         }
       }
     }
-    if (prepared.descriptor?.mode === 'reuse') return reuse(m, prepared);
+    if (prepared.descriptor?.mode === 'reuse') return withReviewed(m, await reuse(m, prepared));
     if (prepared.descriptor && !['publish', 'retry-required'].includes(prepared.descriptor.mode)) return view(m, 'busy');
     const model = await identity(m);
     const plan = { enabled: !!model && typeof modelClient === 'function', retry: true, taskKey: m.key, rulesVersion: m.version,
@@ -712,11 +720,11 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     if (!round || m.blocked || jobs.has(lockKey(root, request)) || round.status === 'complete') return status(root, request);
     try {
       const response = round.response ?? recoverDeepSeekTextResponse(round.receipt, round.request);
-      if (response === undefined) return view(m, 'failed', { issues: [...m.issues, errorIssue('没有完整且匹配输入的已保存返回，请核查请求记录；不会重发模型')] });
+      if (response === undefined) return withReviewed(m, view(m, 'failed', { issues: [...m.issues, errorIssue('没有完整且匹配输入的已保存返回，请核查请求记录；不会重发模型')] }));
       await finish(m, round, response);
       storageErrors.delete(lockKey(root, request));
     } catch (e) { round.error = failureMessage(e); await persist(root, m.key, m.saved); }
-    return view(m, round.status === 'running' ? 'failed' : round.status);
+    return withReviewed(m, view(m, round.status === 'running' ? 'failed' : round.status));
   }
   async function publish(root, request) {
     if (request.confirmed !== true || !/^[a-f0-9]{64}$/.test(request.taskKey ?? '')) throw new HttpError(400, '请确认补存已有 AI 方案');
