@@ -6,7 +6,8 @@ export type ProductCandidate = ProductInterval & { intervalId: string; text: str
 export type UnassignedProductRange = { id: string; sourceId: string; startMs: number; endMs: number; reason: string; kind: 'mixed' | 'mention' | 'uncertain' | 'transition'; evidence?: ProductEvidence[]; review?: string[]; origin?: string };
 export type ProductManualEdit = { id: string; createdAt: string; action: string; sourceIds: string[]; before: { products: Product[]; intervals: ProductInterval[]; unassigned?: UnassignedProductRange[] }; after: { products: Product[]; intervals: ProductInterval[]; unassigned?: UnassignedProductRange[] } };
 export type ProductAnalysis = { version: 1; sources: ProductSource[]; products: Product[]; intervals: ProductInterval[]; candidates: ProductCandidate[]; scopes?: (ProductInterval & { kind: 'confirmed-inspection' | 'historical-analysis'; confirmed: true })[]; unassigned?: UnassignedProductRange[]; manualEdits?: ProductManualEdit[]; archivedCandidates?: ProductCandidate[]; discoveryApplied?: { sourceId: string; runId: string }[] };
-export type ProductAnalysisState = { sharingWarning?: string; analysis: ProductAnalysis; history: ProductAnalysis | null };
+export type ProductRecoveryNotice = { code: string; message: string };
+export type ProductAnalysisState = { sharingWarning?: string; analysis: ProductAnalysis; history: ProductAnalysis | null; recoveredResults?: Record<string, string>; recoveryNotices?: Record<string, ProductRecoveryNotice> };
 
 export const isRecoveredProduct = (product: Product) => /^已有话术（商品待核对） \d+–\d+秒$|^已有拼结构 \d+–\d+秒$/.test(product.name);
 
@@ -32,6 +33,8 @@ const candidateContent = (c: ProductCandidate) => JSON.stringify(canonicalConten
 
 /** Reuse the immutable analysis snapshot's joins across card counts, filters and selection. */
 const resultIndexes = new WeakMap<ProductAnalysis, ReturnType<typeof buildResultIndex>>();
+const recoveredResults = new WeakMap<ProductAnalysis, Record<string, string>>();
+const recoveryNotices = new WeakMap<ProductAnalysis, Record<string, ProductRecoveryNotice>>();
 function buildResultIndex(analysis: ProductAnalysis) {
   const all = [...analysis.intervals, ...(analysis.scopes ?? [])];
   const byId = new Map(all.map(r => [r.id, r]));
@@ -43,7 +46,8 @@ function buildResultIndex(analysis: ProductAnalysis) {
   }
   const saved = (r: ProductInterval) => {
     if (occupied.has(`${r.sourceId}\0${r.id}`)) return r;
-    const explicit = r.savedResultScopeId && byId.get(r.savedResultScopeId);
+    const id = r.savedResultScopeId ?? recoveredResults.get(analysis)?.[r.id];
+    const explicit = id && byId.get(id);
     if (explicit && key(explicit) === key(r)) return explicit;
     return r;
   };
@@ -79,8 +83,15 @@ function resultIndex(analysis: ProductAnalysis) {
   return index;
 }
 export function savedStructureRange(analysis: ProductAnalysis, range: ProductInterval): ProductInterval { return resultIndex(analysis).saved(range); }
+// Only a stored link pins a historical selection. Inferred cards are rechecked on each request.
+export function structureRequestRange(analysis: ProductAnalysis, range: ProductInterval): ProductInterval {
+  return range.savedResultScopeId ? savedStructureRange(analysis, range) : range;
+}
 export function productResultRanges(analysis: ProductAnalysis, productId: string): ProductInterval[] { return resultIndex(analysis).ranges.get(productId) ?? []; }
 export function productResultCandidates(analysis: ProductAnalysis, productId: string): ProductCandidate[] { return resultIndex(analysis).candidates.get(productId) ?? []; }
+export function productRecoveryNotice(analysis: ProductAnalysis, intervalId?: string): ProductRecoveryNotice | undefined {
+  return intervalId ? recoveryNotices.get(analysis)?.[intervalId] : undefined;
+}
 
 /** Viewing an original part does not replace the product's current complete lecture. */
 export function productAnalysisRange(analysis: ProductAnalysis, productId: string, viewing?: ProductInterval): ProductInterval | undefined {
@@ -89,7 +100,7 @@ export function productAnalysisRange(analysis: ProductAnalysis, productId: strin
   const selected = current.find(r => r.id === viewing?.id);
   if (selected) return selected;
   const viewedIds = new Set([viewing?.id, viewing?.originalScopeId]);
-  const linked = current.filter(r => [r.id, r.savedResultScopeId, ...(r.joinedScopeIds ?? []).flatMap(id => {
+  const linked = current.filter(r => [r.id, r.savedResultScopeId ?? recoveredResults.get(analysis)?.[r.id], ...(r.joinedScopeIds ?? []).flatMap(id => {
     const part = analysis.scopes?.find(p => p.id === id);
     return [id, part?.savedResultScopeId];
   })].some(id => !!id && viewedIds.has(id)));
@@ -105,6 +116,8 @@ async function request(projectId: string, analysis?: ProductAnalysis, expected?:
   const body = await response.json();
   if (response.status === 409) throw new ProductAnalysisConflict();
   if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+  if (body.recoveredResults) recoveredResults.set(body.analysis, body.recoveredResults);
+  if (body.recoveryNotices) recoveryNotices.set(body.analysis, body.recoveryNotices);
   return body as ProductAnalysisState;
 }
 export const readProductAnalysis = (id: string) => request(id);

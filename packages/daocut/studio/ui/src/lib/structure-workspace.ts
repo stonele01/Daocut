@@ -32,13 +32,7 @@ export function needsStructureGeneration(state: StructurePlansState | null): boo
     && (state.requestCount ?? 0) > 0 && state.coverage?.remainingIds.length);
 }
 
-export function isSavedStructurePlanUsable(state: StructurePlansState | null, planId: string): boolean {
-  if (!state?.plans.some(plan => plan.id === planId)) return false;
-  if (state.status === 'complete') return true;
-  return ['ai-structure-plans-v4', 'ai-structure-plans-v5', 'ai-structure-plans-v6', 'ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9'].includes(state.version ?? '')
-    && ['running', 'busy', 'failed', 'publish-pending'].includes(state.status)
-    && !!state.usablePlanIds?.includes(planId);
-}
+export { isSavedStructurePlanUsable } from '../../../server/structure-plan-availability.mjs';
 
 /** Group the same source opening across saved rule versions, without renumbering plans. */
 export function groupStructurePlansByOpening<T extends Pick<StructurePlan, 'id' | 'scope' | 'clips'>>(plans: readonly T[]): { key: string; openingId?: string; plans: T[] }[] {

@@ -277,7 +277,7 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
     catch (error) { return Promise.reject(new HttpError(400, error.message)); }
     const chosenName = request.name?.trim() || undefined;
     const id = hash([project.id, request.requestId]).slice(0, 24), key = keyOf(project, id);
-    const scope = Object.fromEntries(['sourceId', 'productId', 'intervalId', 'startMs', 'endMs'].map(k => [k, request[k]]));
+    const scope = Object.fromEntries(['sourceId', 'productId', 'intervalId', 'startMs', 'endMs'].filter(k => request[k] !== undefined).map(k => [k, request[k]]));
     // Preserve the signature of requests from older clients, so replaying them cannot create another batch.
     const inputs = [scope, request.taskKey, [...request.planIds].sort()];
     if (chosenName || chosenFolder || destination === 'jianying') inputs.push({ name: chosenName, folder: chosenFolder, ...(destination === 'jianying' ? { destination } : {}) });
@@ -296,7 +296,7 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
       }
       const state = await plans.status(project.path, { ...scope, taskKey: request.taskKey });
       if (!['shared', 'local'].includes(state.context?.visibility) || state.taskKey !== request.taskKey
-        || request.planIds.some(id => !isSavedStructurePlanUsable(state, id))) throw new HttpError(409, '所选方案不属于当前已保存版本，请重新读取方案列表');
+        || request.planIds.some(id => !isSavedStructurePlanUsable(state, id))) throw new HttpError(409, '所选方案不属于当前已保存版本，请重新读取方案列表', { code: 'STRUCTURE_SELECTION_CHANGED' });
       const selected = state.plans.map((plan, index) => ({ plan, ordinal: index + 1 })).filter(item => request.planIds.includes(item.plan.id));
       const outputBase = destination === 'jianying' ? await configuredDraftsFolder(true) : chosenFolder ?? await defaultFolder();
       if (destination === 'jianying' && chosenFolder && chosenFolder !== outputBase) throw new HttpError(409, '剪映草稿目录已变化，请重新打开导出核对保存位置');

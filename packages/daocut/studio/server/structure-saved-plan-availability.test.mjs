@@ -8,9 +8,8 @@ import { createStructureWorkspace } from './structure-workspace.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
 import { isSavedStructurePlanUsable } from './structure-plan-availability.mjs';
 
-const V4 = 'ai-structure-plans-v4';
 const base = resolve(import.meta.dirname, '../../../../.tmp/structure-saved-plan-availability');
-async function fixture(t) {
+async function fixture(t, version = 'ai-structure-plans-v4') {
   await mkdir(base, { recursive: true });
   const dir = await mkdtemp(join(base, 'case-')), root = join(dir, 'project');
   await mkdir(join(root, '.film'), { recursive: true }); await mkdir(join(root, 'assets'));
@@ -20,8 +19,8 @@ async function fixture(t) {
   await writeFile(join(root, 'film.html'), original);
   const scope = { sourceId: 's', productId: 'p', intervalId: 'i', startMs: 0, endMs: 60000 };
   await writeFile(join(root, '.film/product-analysis.json'), JSON.stringify({ version: 1, sources: [{ id: 's', assetPath: 'assets/live.mp4', durationMs: 60000 }], products: [{ id: 'p', name: '隔离商品', sourceIds: ['s'] }], intervals: [{ id: 'i', ...scope }], candidates: [] }));
-  const plan = id => ({ id, version: V4, scope, speed: 1.3, durationMs: 40000, coreIds: ['c'], clips: [{ sourceId: 's', assetPath: 'assets/live.mp4', startMs: 0, endMs: 52000, text: '已保存完整话术', roles: ['core'], coreIds: ['c'] }] });
-  const state = { version: V4, status: 'failed', taskKey: 'saved-task', context: { ...scope, visibility: 'shared' }, plans: [plan('saved-plan'), plan('unpublished-plan')], usablePlanIds: ['saved-plan'] };
+  const plan = id => ({ id, version, scope, speed: 1.3, durationMs: 40000, coreIds: ['c'], clips: [{ sourceId: 's', assetPath: 'assets/live.mp4', startMs: 0, endMs: 52000, text: '已保存完整话术', roles: ['core'], coreIds: ['c'] }] });
+  const state = { version, status: 'failed', taskKey: 'saved-task', context: { ...scope, visibility: 'shared' }, plans: [plan('saved-plan'), plan('unpublished-plan')], usablePlanIds: ['saved-plan'] };
   const project = { id: 'saved-plan-parent', name: '隔离商品', path: root }, plans = { status: async () => structuredClone(state) };
   const workspace = createStructureWorkspace({ plans, register: async path => ({ id: (await readFile(join(path, '.film/id'), 'utf8')).trim(), path }) });
   const captured = [], jobs = [];
@@ -35,8 +34,8 @@ async function fixture(t) {
   return { state, project, batches, captured, edit, exportPlans };
 }
 
-test('v4 completed earlier rounds remain editable and exportable when a later batch fails or awaits publication', async t => {
-  const f = await fixture(t);
+for (const version of [4, 7, 8, 9]) test(`v${version} completed earlier rounds remain editable and exportable when a later batch fails or awaits publication`, async t => {
+  const f = await fixture(t, `ai-structure-plans-v${version}`);
   for (const status of ['failed', 'publish-pending']) {
     f.state.status = status;
     assert.equal(isSavedStructurePlanUsable(f.state, 'saved-plan'), true);
@@ -45,6 +44,7 @@ test('v4 completed earlier rounds remain editable and exportable when a later ba
     assert.equal(batch.total, 1);
   }
   assert.deepEqual(f.captured, ['saved-plan', 'saved-plan']);
+  await assert.rejects(f.exportPlans(['saved-plan', 'unpublished-plan']), error => error.extra?.code === 'STRUCTURE_SELECTION_CHANGED');
 });
 
 test('v4 unpublished, unavailable and unknown plans cannot draft or export alongside an earlier saved plan', async t => {

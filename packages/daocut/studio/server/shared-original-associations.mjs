@@ -10,8 +10,14 @@ export async function readOriginalAnalysisReceipts(root, sourceId) {
   const directory = join(root, '.film/shared-analysis'), records = [];
   for (const name of await readdir(directory).catch(e => { if (e.code === 'ENOENT') return []; throw e; })) {
     if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-    const saved = JSON.parse(await readFile(join(directory, name), 'utf8'));
-    for (const r of [saved, ...(saved.previousVersions ?? []).map(version => ({ ...version, sourceId: saved.sourceId, status: 'complete' }))]) {
+    let saved;
+    try { saved = JSON.parse(await readFile(join(directory, name), 'utf8')); }
+    catch { continue; }
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) continue;
+    const versions = Array.isArray(saved.previousVersions)
+      ? saved.previousVersions.filter(v => v && typeof v === 'object').map(version => ({ ...version, sourceId: saved.sourceId, status: 'complete' }))
+      : [];
+    for (const r of [saved, ...versions]) {
       if (r.sourceId === sourceId && r.status === 'complete' && r.snapshot?.action === 'analysis'
         && sharedHash(r.snapshot) === r.result?.sha256 && r.snapshot.taskKey === r.descriptor?.taskKey
         && r.snapshot.sourceIdentity === r.descriptor?.sourceIdentity && !records.some(item => item.result.sha256 === r.result.sha256)) records.push(r);

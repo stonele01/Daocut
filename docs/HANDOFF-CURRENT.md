@@ -1,0 +1,140 @@
+# Daocut 当前交接
+
+## 2026-11-23 稳定性与合并导出专项修复（`fix/production-0.2.86`）
+
+### 工作树与干净基线
+
+- 修复工作树：`D:\CodexWork\Daocut\.fix286`，分支：`fix/production-0.2.86`，基于提交 `30864d6473e7ced2bb63f9a96b280eba207a06bd`（`30864d6`）。
+- 基线整理：从 `.fix278` / `.tmp/release286` 干净移植已发布的 `0.2.82 / 0.2.84 / 0.2.85 / 0.2.86` 修复，**彻底剥离** `.fix278` 中尚未发布的 `0.2.83` 跨机付费重试草稿（`rg -n "payment-required|includePendingStructures|waitingForBatch|retryMessage" packages apps` 为 0 命中），并**不包含**模块 1A 包装/封面改动。原 `.fix278`、`.p29`、`.feat-packaging` 与外层工作树均未修改。
+- 版本核对提醒：`.fix278` 交接记录显示公司稳定通道已另外发布含 `0.2.87`（`ai-structure-priced.mjs` 报价字幕纠错重试）的安装包；在推送/发包到公司更新源前，请确认是否合入 `0.2.87` 的 `ai-structure-priced` 改动并升级版本号（如 `0.2.88`）。
+
+### 修复清单与涉及文件
+
+1. **合并导出非整数帧率与倍速防串轨（P0）**
+   - 文件：`packages/daocut/studio/server/structure-export-combined.mjs`、`packages/daocut/studio/server/jianying.mjs`
+   - 改动：`materializeCombinedExport` 按浮点秒计算方案片段区间 `boundsSec: [planStartSec, planEndSec]` 与精确字幕起止浮点秒并裁剪词级时间戳；`jianyingDraft` 对带 `boundsSec` 的合并字幕以 `Math.ceil(bounds[0] * fps - 1e-9)` / `Math.floor(bounds[1] * fps + 1e-9)` 做帧级钳制，顺次消除边界重叠并跳过折叠碎片段，同时保持无 `boundsSec` 字幕原有兼容路径。实测 `23.976 / 29.97 / 59.94 fps × 1.3x` 及 `29.97 fps × 1x` 下 0 溢出 1 秒黑场间隔。
+2. **剪映缓存路径发现与并发目录扫描缓存（P0/P1）**
+   - 文件：`packages/daocut/studio/server/jianying.mjs`、`packages/daocut/studio/server/exports.mjs`
+   - 改动：保持 `0.2.85` 剪映草稿输出不变；新增并导出 `cacheRoot` / `installedCacheFolder`，解析 `User Data/Config/globalSetting` 的 `currentCachePath`（支持 UTF-8 BOM、引号与自定义盘符回退）；`readGlobalSetting` 使用 `statSync` mtime+size 缓存；`scanJianyingDir` 采用 mtime+TTL 异步缓存、并发去重（`dirScanInFlight`）与清理代数保护（`dirCacheEpochs`），对调用方返回浅拷贝数组。注：因 `0.2.86` 未合入模块 1A 字体/封面功能，`installedCacheFolder` 与 `scanJianyingDir` 作为基础缓存能力导出供后续消费，不改动现有草稿结构；`readGlobalSetting` 缓存已直接作用于生产 `draftsRoot` / `draftApps()`。
+3. **改归属撤销（`A → B → A`）与范围恢复防串卡**
+   - 文件：`packages/daocut/studio/server/structure-plans.mjs`、`packages/daocut/studio/server/shared-product-layout.mjs`、`packages/daocut/studio/ui/src/lib/product-manual.ts`
+   - 改动：`applyProductEdit` 在改归属、改时间范围或拆分时剥离过时 `savedResultScopeId`；`applyProductLayout`（`keepLocal`）校验空值并清除改属后的自动关联、恢复原归属后可重挂；`structure-plans.mjs` 增加 `manualEditBaseline` 与归属/范围校验，哪怕历史记录残留旧 `savedResultScopeId` 也不跨品泄露，且 `A → B → A` 或范围恢复后仍可准确找回原结果。
+4. **多人并发打开与过期 Scope 拦截（`409 STRUCTURE_SELECTION_CHANGED`）**
+   - 文件：`packages/daocut/studio/server/structure-plans.mjs`、`structure-workspace.mjs`、`structure-batch-exports.mjs`、`packages/daocut/studio/ui/src/components/ProjectView.tsx`、`StructureWorkspace.tsx`
+   - 改动：`readInput` 先于 `savedResultScopeId` 跟进核验 `startMs / endMs` 与当前归属，不一致统一返回 `409` `{ code: 'STRUCTURE_SELECTION_CHANGED' }`；工作区与批导联动对齐 `409`；UI 通过 `registerProductRefresh` 自动重拉商品分析与结构状态并提示用户，不重放导出或付费模型请求。
+5. **大工程性能（单次请求缓存）与坏记录隔离**
+   - 文件：`packages/daocut/studio/server/structure-plans.mjs`、`packages/daocut/studio/server/shared-original-associations.mjs`
+   - 改动：`structure-plans.mjs` 为单次读取建立 `createReadCache()` 请求级缓存（消除 N×M 扫盘），将损坏 JSON / 非数组 `previousVersions` / 损坏 `live-analysis` 隔离在对应单条记录，其余卡片正常读取；`shared-original-associations.mjs` 按文件 `try/catch` 隔离坏回执。
+6. **只读核对原因提示与 `v7/v8/v9` 修订/恢复方案导出资格**
+   - 文件：`packages/daocut/studio/server/structure-plans.mjs`、`product-analysis.mjs`、`server.mjs`、`reviewed-structure-plans.mjs`、`ai-structure-plans.mjs`、`structure-plan-availability.mjs`、`packages/daocut/studio/ui/src/lib/product-analysis.ts`、`ProductPanel.tsx`
+   - 改动：新增只读 `readProductRecoveryState` 返回 `recoveredResults` 与中文 `recoveryNotices`（覆盖未确认范围、手工改动、重复讲解、多历史、已被占用、拼接讲解、回执损坏、回执缺失、私有/改字等 9 类原因，不回写 `product-analysis.json`），面板在空方案选中态显示只读提示；保留 `0.2.86` `reviewed-structure-plans.mjs`（`.json` 精简修订与 `.originals.json` 多核心恢复）及 `isSavedStructurePlanUsable` 在 `v7/v8/v9` 和并发 `edit`/`batches.create` 下的稳定性。
+- 新增测试与对齐同步：`packages/daocut/studio/server/production-0286-fixes.test.mjs`、`shared-product-layout-reconcile.test.mjs`、更新原有回归测试断言及 `package.json` 版本至 `0.2.86`。
+
+### 独立 Codex 只读审查与复核结论
+
+- 审查环境：MCP 工具 `codex`（只读沙箱 `read-only`，`cwd: D:\CodexWork\Daocut\.fix286`，模型 `gpt-5.6-terra`，因本机 OAuth 账号不支持配置默认 `gpt-6.2-astra` 与 `gpt-5.4`）。
+- 初审发现（2 项 Medium）：
+  1. `scanJianyingDir` 仅在 `await readdir` 完成后写缓存，并发 `Promise.all` 会重复触发 `stat`/`readdir` -> **已修复**：新增 `dirScanInFlight` 并发 Promise 复用及 `dirCacheEpochs` 清理代数保护，并在 `production-0286-fixes.test.mjs` 补充并发 3 路复用与隔离断言。
+  2. `installedCacheFolder` / `scanJianyingDir` 当前无业务消费者 -> **已确认架构原因**：按本次需求边界保持 `0.2.85` 草稿逻辑不动且剥离模块 1A，字体/缓存消费将在后续合入模块 1A 时接入；现生产路径已通过 `readGlobalSetting` mtime+size 缓存受益。
+- 二次复核（Codex MCP）：确认 **Finding #1 已解决，未发现会阻塞合并的新增实现缺陷**，并提出 1 项非阻塞测试覆盖建议（清理期间保持目录 mtime 不变以直接证明不回填缓存）-> 已补充进 `production-0286-fixes.test.mjs` 并复跑全量验证通过。
+
+### 本阶段隔离实测记录（全部在 `.fix286\.tmp\test-env` 与 `DAOCUT_COMPANY_TEST_ROOT` 下完成）
+
+以下检查均在最后一次代码及测试改动后实测通过（0 失败）：
+
+- `npx pnpm@9.15.9 --version` -> `9.15.9`
+- `npx pnpm@9.15.9 typecheck` -> `exit 0`（`packages/shared`、`packages/daocut` server/ui、`apps/desktop` chat/shell）
+- `npx pnpm@9.15.9 build` -> `exit 0`（`daocut build:ui` + `@daocut/desktop build:shell`）
+- `rg -n "payment-required|includePendingStructures|waitingForBatch|retryMessage" packages apps` -> `exit 1`（0 命中，`0.2.83` 已剥离）
+- `node --test studio/server/production-0286-fixes.test.mjs` -> `12/12` 通过（Bug 1×4、Bug 2 含并发与 epoch、Bug 3/3b、Bug 4、Bug 5、Bug 6/6b/6c）
+- `npm --prefix apps/company-service test`（设置 `DAOCUT_COMPANY_TEST_ROOT=D:\CodexWork\Daocut\.fix286\.tmp\test-env\company-tests`）-> `45/45` 通过
+- `packages/daocut` 定向 19 项核心服务端与 UI 工具回归套件 -> `240/240` 通过（含 `production-0286-fixes`、`jianying`、`native-draft`、`export-snapshot`、`shared-product-layout-reconcile`、`existing-analysis-publication`、`product-analysis`、`structure-batch-exports`、`structure-export-snapshot`、`structure-plans`、`structure-saved-plan-availability`、`structure-speed-export-integration`、`structure-version-workspace-exports`、`ai-structure-order`、`ai-structure-plans`、`ai-structure-variants`、`ai-structure-priced`、`product-manual`、`saved-structure-range`）。
+
+### 历史基线已知失败与本阶段未验证边界
+
+- **未纳入本轮阻塞项的基线历史差异**：全仓 `pnpm test` 中（于早期 `.fix286` 基线核查时观察到），`structure-workspace-routes.test.mjs:120` 因 `0.2.79` (`1e583a1`) v9 压缩去除了重复 `unit.text` 而存在基线期失败；全局导出 `DAOCUT_EXPORTS`/`DAOCUT_STUDIO_HOME` 环境变量时，验证默认桌面导出路径的单元测试（如 `locations` / `exports:120`）以及 4 个 Playwright 浏览器套件未在本轮最后一次改动后重跑。
+- **仍待实体环境验证项**：目标 Windows 剪映客户端对 23.976/29.97/59.94 fps 合并草稿的实际打开与逐帧播放核验；真实生产 NAS 挂载与多员工同时改卡的浏览器交互联调。
+
+---
+
+## 2026-11-23 失败批次的报价字幕纠错（0.2.87，历史发布线 `.fix278` 记录）
+
+发布工作树是 `D:\CodexWork\Daocut\.fix278`，分支为 `release/structure-input-0.2.79`，HEAD 为 `30864d6473e7ced2bb63f9a96b280eba207a06bd`。本次没有创建 Git 提交。此时暂存区为空，26 个已跟踪文件有修改，6 个条目未跟踪。完整路径记录于 `.fix278/.tmp/release287/git-status.txt`。发布源码在 `.fix278/.tmp/release287/source`，基于已发布的 0.2.86。混合工作树的两个包文件仍为开发版 0.2.83。
+
+11.22 工程有一段羽绒服连续两次返回缺少替代报价原话的字幕依据。旧版会拒收该回复，重试时没有把这项错误的具体报价编号和字幕范围告知模型。`ai-structure-priced.mjs` 现在收集有问题的旧报价、已经引用的字幕及模型自己选定的替代报价范围，交给现有单批重试流程。模型需要重新核对成交条件和先后关系，报价验证、正常生成及历史方案编号沿用原规则。
+
+独立审查使用合成数据比对了正常请求与已通过方案，42 项报价及分批回归通过。用两份实际失败回执验证新请求只有纠错反馈发生变化；安装包内代码仍能读取小黑裤 29 条。解包对比 1126 个应用文件，公司 Windows 通道已从 0.2.86 升至 0.2.87，0.2.86 更新器发现并下载新包。安装包 SHA-256 为 `3bfe5451e26f1e351723c6a49062a0b65219fc104e3cf6459ca0dc359366c95c`。本机等分析和拼结构保存后正常退出并安装，在原工程的商品卡接口读回小黑裤 29 条。安装包保存在 `F:\Daocut-Releases\0.2.87\out`。当前工程的执行清单位于 `.fix278/.tmp/all-1122/`。
+
+报价反馈改动涉及 `packages/daocut/studio/server/ai-structure-priced.mjs` 和同目录的 `ai-structure-priced.test.mjs`。本机客户端启动后又发生过一次重启，三笔正在等待服务商的请求失去回执。没有服务商账单可核实首次请求的费用。羊毛打底衫和羽绒服的两份原拼结构记录在 `.fix278/.tmp/all-1122/stopped-backup/`，三笔单独获准的重试按原任务号记录在 `.fix278/.tmp/all-1122/events.jsonl`。边界核查应覆盖从提交到回执落盘之间重启，以及一处有回执、另一处尚未保存时的恢复。
+
+## 2026-11-23 小黑裤商品卡恢复与公司发布（0.2.86，历史发布线 `.fix278` 记录）
+
+11.22 工程「小黑裤」在 4:08:01.710 至 4:12:30.900 的商品卡已恢复四轮原始剪法，共 8 + 8 + 7 + 4 = 27 条。两条已有精简版继续使用原方案编号。验收时商品卡共 29 条、12 个开头，原版按 1.3 倍速为 30.43 至 38.62 秒。客户端更新至 0.2.86 后重新打开该商品卡即可查看，展开开头可看到每条的全局编号。此次顺序下 001、002 为原精简版，003 至 029 为恢复的原版。
+
+### 工作树与交付基线
+
+实际发布工作树为 `D:\CodexWork\Daocut\.fix278`，分支为 `release/structure-input-0.2.79`，HEAD 为 `30864d6473e7ced2bb63f9a96b280eba207a06bd`。没有新增 Git 提交。发布源码位于 `.fix278/.tmp/release286/source`，基于已发布的 0.2.85。工作树两个包文件仍记录开发中的 0.2.83，保有跨机付费重试等未随本轮发版的改动。当前有 25 个已跟踪文件修改、6 个未跟踪条目，暂存区为空。完整路径及状态记录于 `.fix278/.tmp/release286/git-status.txt`。进度备份位于 `.fix278/.release/checkpoints/0.2.86.zip`。
+
+### 问题、修复与验证
+
+| 问题 | 相关文件 | 处理与结果 |
+|---|---|---|
+| 法若诗商品卡显示未完成，已有话术保存在隐藏历史商品名下（0.2.85） | 服务端 `structure-plans.mjs`、`product-analysis.mjs`、`server.mjs`；界面 `product-analysis.ts`、`ProductPanel.tsx` | 对同源、同毫秒且历史唯一的讲解核对回执、字幕和候选，商品卡能读到原有 39 条话术。 |
+| 手工改归属或范围后可能继续引用旧商品结果（0.2.85） | `structure-plans.mjs`、`structure-plans.test.mjs`、`product-analysis.ts`、`ProductPanel.tsx`、`ProjectView.tsx` | 只读显示关联与可保存数据分开。商品卡请求带上当前范围，服务端重查手工编辑、当前商品和时间，避免把上一个商品的剪法带给新商品。 |
+| 法若诗原有 10 条方案从商品卡找不到或不能导出（0.2.82、0.2.85） | `structure-plans.mjs`、`structure-plan-availability.mjs`、`structure-batch-exports.mjs`、`structure-workspace.ts`、`StructureWorkspace.tsx` | 商品卡与历史入口读取同一组已保存方案。工作区和批导按任务及每条方案的保存状态核资格。0.2.85 验收逐项匹配全部 10 个原方案 ID，实际合并导出 43 个视频片段、313 条字幕及 9 个一秒间隔。 |
+| 小黑裤四轮返回了 27 条，卡上只能看到 2 条精简版（0.2.86） | `ai-structure-order.mjs`、`reviewed-structure-plans.mjs` | 四轮的每一条都超过原有的两段卖点上限。独立共享清单按来源、分析版本、任务、响应摘要和行号引用核准的原行。只对这些具体的原行放宽卖点段数，继续检查报价、依赖、结尾、时长和重复路线。现有两条精简版先读，原模型回执及新生成规则沿用原样。 |
+
+### 本次发布证据与待核查边界
+
+- 243 项工作树回归通过。使用安装包内代码核验了缺少清单、清单损坏、来源或版本不符、错响应摘要和重复行。两个具有不同本机编号的隔离客户端从公司记录读到完全相同的 29 个方案，按任务编号再读结果一致。核对全部 27 条的原始片段顺序，29 条均成功建立导出快照。共享服务只发生状态与目录查询，模型调用为零。
+- 安装包共 319123031 字节，SHA-256 为 `fba46056bbd5ec4999abc50dfe359eb3e25f7efe36aedd7ecc2776b7d1def2a3`。解包比对 1126 个应用文件，应用归档相对 0.2.85 的差异限于两个服务模块及两处包版本。公司 HTTPS 全包、blockmap、HEAD、区间下载，以及 0.2.85 更新器发现并下载 0.2.86 均已验证。数据与检查结果记录于 `.fix278/.tmp/release286/verified.json`、`reader-live.json` 与 `electron-check.json`。
+- 员工实体电脑安装后的卡片展示、29 条分别或合并渲染成剪映草稿及实际播放还待验收。小黑裤本轮逐条核到导出快照；法若诗 10 条的合并导出已在 0.2.85 实测。
+- 后续深查重点是多人同时改归属和范围、共享盘在读取清单中途断线后重连、同段出现多份历史或部分回执缺失时的刷新行为。已覆盖单次手工变更、错误清单与两个客户端本机编号不同的情况。0.2.83 的跨机付费重试改动需单独集成和验收。
+
+## 2026-11-23 法若诗牛仔裤商品卡与历史方案（0.2.85）
+
+公司 Windows x64 稳定通道已从 0.2.84 更新到 0.2.85。11.22 工程在 0.2.84 上报告“结构方案未完成”。上次保留的同工程副本可重现：已确认的商品卡和保存了话术的隐藏恢复商品分别使用不同编号，共享布局缺少显式关联。新版本在读取时核对源素材、准确时间、唯一历史版本、共享流程的原始任务标识、字幕和候选内容，把结果提供给商品卡。手工改归属、范围变化、私有候选、进行中的本卡分析及多个版本保留原有处理。显示关联与可编辑工程数据分别返回，写入商品时不会把推断关系发回团队布局。拼结构及对话从当前商品卡发起请求，显式查看旧结构仍保留历史身份。
+
+沿用本地工作树 `.fix278`，分支 `release/structure-input-0.2.79`，基线 `30864d6`。变更涉及 Studio 服务端的 `structure-plans.mjs`、`product-analysis.mjs`、`server.mjs` 和结构读取测试，以及界面的 `product-analysis.ts`、`ProductPanel.tsx`、`ProjectView.tsx`。发行包以 0.2.84 完整应用为基线。工作树中此前独立的 0.2.83 付费重试改动继续保留，未纳入这次发行。
+
+使用原工程副本及 NAS 原片，从商品卡服务接口读取到 39 条话术；新旧方案编号和任务编号逐项相同。用安装包内代码从该卡合并导出原有 10 条方案，生成 43 个视频片段、313 条字幕，9 个间隔均为 1 秒。安装包验证使用已保存的拼结构轮次和隔离的协调服务；工程副本中原有的分析与方案文件逐项校验哈希一致。独立审查发现并复核了打开卡片后改范围、手动转移商品和损坏历史记录三个边界。回归覆盖 14 个测试文件，142 项全部通过；Studio UI 类型检查和两端 UI 构建均通过。
+
+安装包 319122521 字节，SHA-256 为 `ae06b8c8628ef0f858eeccafe077c825d726b607bb7bf182b79c136032de5865`。解包比对 1126 个应用文件，核对旧版 ASAR 差异及公司更新配置。公司 HTTPS 清单、完整下载、blockmap、HEAD 和区间下载均通过。隔离的 Electron 更新器按 0.2.84 的更新配置发现并下载了 0.2.85，完整安装包 SHA-512 与发布清单一致。详细验证保存在 `.fix278/.tmp/release285/`。本地进度备份位于 `.fix278/.release/checkpoints/0.2.85.zip`。员工电脑上的安装与剪映播放仍需在该设备验证。
+
+## 2026-11-23 公共方案读取修复（0.2.84）
+
+已发布至公司 Windows 稳定更新通道。最终安装包 319117189 字节，SHA-256 为 `df4b62d1b38ad9a4b708ef6e650b69368035021ac5a880e585b41203f8846cdc`。验收核对解包后的 1126 个文件以及与旧版的代码差异。公司 HTTPS 完整下载、blockmap 和区间下载校验通过。隔离的 0.2.82 Electron 更新器已发现并下载 0.2.84，SHA-512 匹配。
+
+公司线上 0.2.82 的 11.22 工程出现同一商品有已保存话术、点商品卡却提示无法拼结构。商品卡引用拆品时的讲解编号，同范围的已读共享分析保存在另一个历史编号下。当前讲解没有自有候选、运行记录或显式关联时，读取端可以识别唯一的同源、同商品、同毫秒的已确认共享历史，随后再核对原回执、字幕和候选。真实工程中复核了五个商品入口。重跑、个人修改、多个历史版本及相邻返场不自动替换。
+
+小黑裤两条人工精简的方案作为独立共享记录保存。读取端按原拼结构任务、响应摘要和行号核对，只接受保留头尾的有序子序列，再走原版 v9 校验。读取旧导入记录可核对原共享回执。独立审查后把修订绑定到父请求当时的历史，后续拼结构不会因当期额度使已保存的修订消失。没有写入原模型返回或工程范围。
+
+本地工作树为 `.fix278`，源码提交基线为 `30864d6`。公司安装包基于线上 0.2.82 的完整安装文件构建，只增补上述三处服务端模块与两个包的版本号。工作树同时留有未发布的 0.2.83 跨机付费重试改动，合并和后续升版时需单独集成公司服务端。此次不向 GitHub 推送。
+
+从 `packages/daocut` 运行结构读取、共享历史、报价、方案可用性和批导等七个测试文件，170 项通过。两个隔离客户端从公司共享记录得到相同的方案 ID 和剪辑时长（31.31 秒和 31.12 秒），覆盖不同的本机商品及候选编号。两条真实方案能建立导出快照。员工实体电脑上的更新与播放须由实际安装端验证。
+
+更新于 2026-11-19。本阶段完成双工具配置与交接文档初始化。
+
+| 项目 | 当前记录 |
+|---|---|
+| 发布基线 | 0.2.77，发布分支 `codex/combined-export-0.2.77` 的 `242032a`，合入 `main` 后为 `4d4f9fd`。 |
+| 本次修改 | 创建同内容的 `AGENTS.md`、`GEMINI.md` 与本记录，配置本机 Antigravity 全局只读 Codex MCP。此阶段没有业务代码变更。 |
+| 审查范围 | 两个全局配置中的命令、参数及目录，规则文件一致性，发布工作树状态。配置验证不代表产品回归或模型审查已执行。 |
+| 产品回归依据 | 0.2.77 的 56 项导出测试和 12 条方案合并样例来自 [发布 PR](https://github.com/stonele01/Daocut/pull/12)。 |
+| 遗留边界 | Antigravity 进程内首个真实代码审查和另一台员工电脑上的剪映播放验收待验证。共享恢复的适用条件以及三项暂缓需求见根目录协作规范。 |
+
+下一阶段在本文件记录实际开发分支、基线、文件变更、独立审查发现、修复与复核、回归命令和结果，以及尚未验证的边界。
+0.2.78 在 fix/structure-json-0278（基线 4d4f9fd）修复旧工程的 JSON 格式错误阻塞重试。两个服务文件、一个工作流测试和两个版本文件已独立审查，结构及桌面测试 62+6 通过。使用模拟模型，实际工程等待用户确认重试。
+0.2.79，release/structure-input-0.2.79，基线 ac64798，提交 1e583a1。整合转写恢复、转写后手动分析以及 v9 收尾核价。新请求按 cueRange 引用字幕，重复原话省略，无法精确还原时保留 text；v8 保持原提示词。长素材只对 v9 最终输入检查字节上限。243 项回归通过。F 盘安装包解包 1123 个文件并比对，待公司通道发布确认。
+
+## 2026-11-23 商品关联读取和已保存方案导出
+
+在 release/structure-input-0.2.79 工作树的 30864d6（0.2.81）上修复。共享布局读取使用版本回执核对基线，读取独立工程时保留个人范围。商品编号、归属、结果摘要和时段对应后才能接回原话术。独立范围的本机保存不能覆盖团队的当前布局。结构工作区和批量导出共用已保存方案判断，真实版本冲突返回可识别的刷新错误。原始结果和个人草稿沿用原编号。
+
+审查补充了路径相同的跨机副本、额外的本机历史范围、缺少完整回执、二次发布和后续更新已关注结果的回归。Node 专项套件 64 项通过，浏览器旧选择自动刷新用例 1 项通过。UI 的 tsc 和 Vite 构建通过。实际工程已分别在副本连续刷新两次并通过本机 Studio 接口核对。操作备份和工程数据只存于本地忽略目录。本次修改尚未提交或发布。
+
+## 2026-11-23 公司通道发布 0.2.82
+
+在 30864d6 基线上，将本次商品关联同步及已保存方案导出修复打入公司版 Windows x64 客户端。发布器已把公司稳定通道从 0.2.81 切换为 0.2.82。安装包 319115162 字节，SHA-256 为 bcc6868b0f24efa441f56cc963c4bd7f42e27ba55ac23907c4d4236963c14f40。
+
+发布前复跑同步、各版方案导出及发布器测试，68 项通过。独立公司服务依赖在工作树中缺失，对应的一个本地集成用例被跳过。另用新构建界面通过浏览器导出刷新测试。解包逐文件核对了 1125 个应用文件、两端界面以及本次服务端改动。公司 HTTPS 更新源的清单、完整文件、blockmap、HEAD 和区间下载均已验证。使用隔离的 Electron 更新客户端按 0.2.81 配置成功发现并下载 0.2.82，安装包 SHA-512 相符。此次操作未启动员工安装，代码未推送。

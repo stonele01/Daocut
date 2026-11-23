@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { inspectAiCompositionInput } from './structure-composition.mjs';
 
 export const AI_STRUCTURE_ORDER_VERSION = 'ai-structure-plans-v4';
+// Only the reader of verified historical rows supplies this in-memory set.
+export const reviewedCoreSequences = Symbol('reviewedCoreSequences');
 export const AI_STRUCTURE_ORDER_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v4.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
 const SPEED = 1.3;
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -139,7 +141,8 @@ function checkedSequences(input, sequences, inspected) {
     }
     const coreIds = unique(clips.flatMap(clip => clip.coreIds));
     const needsPurchase = !engine.flexibleClosing || inspected.reviewItems.some(item => !item.issues.length && item.review.roles.includes('purchase'));
-    if ((needsPurchase && !clips.at(-1)?.roles.includes('purchase')) || coreIds.length < 1 || coreIds.length > 2
+    const exceedsCoreLimit = coreIds.length > 2 && !input[reviewedCoreSequences]?.has(JSON.stringify(sequence));
+    if ((needsPurchase && !clips.at(-1)?.roles.includes('purchase')) || coreIds.length < 1 || exceedsCoreLimit
       || chosen.some(item => !item.review.roles.length && !chosen.some(other => other.review.requires.includes(item.candidateId)))) {
       reject('AI_ORDER_STRUCTURE', '需要1～2个完整卖点及最后的购买逼单；无作用的上下文只能供有明确依赖的后文使用。'); return;
     }

@@ -46,6 +46,7 @@ export async function materializeCombinedExport(snapshot, { materialize, ...opti
     let canvas, offset = 0, serial = 0;
     for (const [index, part] of prepared.entries()) {
       if (index > 0) offset += snapshot.gapSeconds ?? 0;
+      const planStartSec = offset;
       const root = part.exportRoot ?? part.root;
       const film = readFilmFile(await fs.readFile(join(root, 'film.html'), 'utf8')).value;
       if (!film) throw Error('固定方案无法读取');
@@ -68,7 +69,7 @@ export async function materializeCombinedExport(snapshot, { materialize, ...opti
             sources.set(source, asset);
           }
           clip.id = `plan-${index + 1}-${clip.id}`; clip.src = asset;
-          clip.at = Math.round(((clip.at ?? 0) + offset) * 1e6) / 1e6;
+          clip.at = Math.round(((clip.at ?? 0) + planStartSec) * 1e6) / 1e6;
           if (kindOf(clip) !== 'sound' && (canvas.w !== film.stage.w || canvas.h !== film.stage.h)) {
             const scale = Math.min(canvas.w / film.stage.w, canvas.h / film.stage.h);
             const box = clip.box ?? { x: 0, y: 0, w: film.stage.w, h: film.stage.h };
@@ -79,10 +80,31 @@ export async function materializeCombinedExport(snapshot, { materialize, ...opti
         }
       }
       if (!(duration > 0)) throw Error('所选方案为空，未导出不完整的合并工程');
+      const planEndSec = planStartSec + duration;
       const captions = await subtitlesForExport(root);
-      cues.push(...filmSubtitleShown(captions.cues, captions.style).map(cue => ({ ...cue, startMs: cue.startMs + offset * 1000,
-        ...(cue.words ? { words: cue.words.map(word => ({ ...word, startMs: word.startMs + offset * 1000 })) } : {}) })));
-      offset += duration;
+      for (const cue of filmSubtitleShown(captions.cues, captions.style)) {
+        const localStartSec = Math.max(0, cue.startMs / 1000);
+        const localEndSec = Math.min(duration, (cue.startMs + cue.durMs) / 1000);
+        if (!(localEndSec > localStartSec)) continue;
+        const startSec = planStartSec + localStartSec;
+        const endSec = planStartSec + localEndSec;
+        cues.push({
+          ...cue,
+          startMs: startSec * 1000,
+          durMs: (endSec - startSec) * 1000,
+          startSec,
+          endSec,
+          boundsSec: [planStartSec, planEndSec],
+          ...(cue.words ? {
+            words: cue.words.map(word => {
+              const wStart = Math.max(localStartSec, Math.min(localEndSec, word.startMs / 1000));
+              const wEnd = Math.max(wStart, Math.min(localEndSec, (word.startMs + (word.durMs ?? 0)) / 1000));
+              return { ...word, startMs: (planStartSec + wStart) * 1000, ...(word.durMs !== undefined ? { durMs: (wEnd - wStart) * 1000 } : {}) };
+            }),
+          } : {}),
+        });
+      }
+      offset = planEndSec;
     }
     await fs.writeFile(join(stage, 'film.html'), filmHtml({ stage: canvas, tracks: tracks.sort((a, b) => a.trackIndex - b.trackIndex).map(({ key, trackIndex, ...track }) => track) }));
     const saved = JSON.stringify({ revision: snapshot.revision, cues });

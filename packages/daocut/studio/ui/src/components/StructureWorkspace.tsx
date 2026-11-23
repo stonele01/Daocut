@@ -17,6 +17,7 @@ export interface StructureEditorBridge {
   previewRequest: { clipIndex: number; requestId: number };
   onScope: (scope: StructureScope | null) => void; onCompose: (scope: StructureScope, generate?: boolean) => void;
   onClosePreview: () => void; onShowPlans: () => void; registerSave: (save: () => Promise<void>) => () => void;
+  registerProductRefresh?: (refresh: () => Promise<StructureScope | null>) => () => void;
   onReturnToProject: () => void;
   onAnalysisUpdated?: () => void;
   draftLabel?: string;
@@ -83,11 +84,17 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   // only explicitly opening plans switches away from it, without remounting the chat.
   const plansVisible = plansOpen && !host?.open;
   const save = React.useRef<() => Promise<void>>(async () => {});
+  const productRefresh = React.useRef<(() => Promise<StructureScope | null>) | null>(null);
   const active = workspace?.activeProjectId ?? projectId;
   const request = React.useRef(0), generation = React.useRef(0);
   const switchLock = React.useRef(false);
   const hostSet = React.useRef(host?.setOpen); hostSet.current = host?.setOpen;
   const registerSave = React.useCallback((next: () => Promise<void>) => { save.current = next; return () => { if (save.current === next) save.current = async () => {}; }; }, []);
+  const registerProductRefresh = React.useCallback((next: () => Promise<StructureScope | null>) => {
+    productRefresh.current = next;
+    return () => { if (productRefresh.current === next) productRefresh.current = null; };
+  }, []);
+  const isSelectionChanged = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 409 && e.body?.code === 'STRUCTURE_SELECTION_CHANGED';
   const showPlans = React.useCallback(() => { hostSet.current?.(false); setPlansOpen(true); }, []);
   React.useEffect(() => { setSelectedPlans(new Set()); pendingExport.current = null; }, [projectId, scopeKey(scope), plans?.taskKey]);
   React.useLayoutEffect(() => {
@@ -117,10 +124,34 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     if (scopeKey(currentScope.current) !== scopeKey(next)) { request.current += 1; generation.current += 1; currentScope.current = next; }
     setScope(previous => scopeKey(previous) === scopeKey(next) ? previous : next);
   }, []);
+  const handleSelectionChanged = async (fallbackScope: StructureScope, version?: string) => {
+    pendingExport.current = null;
+    setSelectedPlans(new Set());
+    setConfirmation(null);
+    const fresh = productRefresh.current ? await productRefresh.current() : fallbackScope;
+    if (!fresh) {
+      onScope(null);
+      setPlans(null);
+      return { message: '商品讲解范围或归属已变化，已刷新商品列表；未执行或重发原操作。', refreshedScope: null as StructureScope | null };
+    }
+    const changedScope = scopeKey(fresh) !== scopeKey(currentScope.current);
+    if (changedScope) onScope(fresh);
+    const next = await api.structurePlans(projectId, fresh, version);
+    if (!changedScope || scopeKey(currentScope.current) === scopeKey(fresh)) acceptPlans(next, version);
+    return { message: '方案保存位置、范围或版本已更新，已自动刷新最新数据；未执行或重发原操作。', refreshedScope: fresh };
+  };
   const refreshPlans = async (selected: StructureScope, version = currentRules.current) => {
     const token = ++request.current; setReadingPlans(true);
     try { const next = await api.structurePlans(projectId, selected, version); if (token === request.current && scopeKey(currentScope.current) === scopeKey(selected)) { acceptPlans(next, version); setError(''); } }
-    catch (e) { if (token === request.current) setError(e instanceof Error ? e.message : String(e)); }
+    catch (e) {
+      if (token !== request.current) return;
+      if (isSelectionChanged(e)) {
+        try { const { message } = await handleSelectionChanged(selected, version); if (token === request.current) setError(message); }
+        catch (readError) { if (token === request.current) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+        return;
+      }
+      setError(e instanceof Error ? e.message : String(e));
+    }
     finally { if (token === request.current) setReadingPlans(false); }
   };
   React.useEffect(() => {
@@ -128,7 +159,16 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     setReadingPlans(!!scope);
     if (!scope) return;
     const composeOnLoad = composeAfterSelection.current === scopeKey(scope); composeAfterSelection.current = '';
-    void api.structurePlans(projectId, scope).then(value => { if (request.current !== token) return; setReadingPlans(false); acceptPlans(value); if (composeOnLoad && value.confirmation && needsStructureGeneration(value)) setConfirmation({ scope, plan: value.confirmation }); }, e => { if (request.current === token) { setReadingPlans(false); setError(String(e.message ?? e)); } });
+    void api.structurePlans(projectId, scope).then(value => { if (request.current !== token) return; setReadingPlans(false); acceptPlans(value); if (composeOnLoad && value.confirmation && needsStructureGeneration(value)) setConfirmation({ scope, plan: value.confirmation }); }, async e => {
+      if (request.current !== token) return;
+      setReadingPlans(false);
+      if (isSelectionChanged(e)) {
+        try { const { message } = await handleSelectionChanged(scope); setError(message); }
+        catch (readError) { setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+        return;
+      }
+      setError(String(e.message ?? e));
+    });
   }, [projectId, scopeKey(scope)]);
   // Once submitted, polling and reopening only read progress; they never resubmit AI work.
   React.useEffect(() => {
@@ -136,7 +176,15 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     let alive = true, timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try { const next = await api.structurePlans(projectId, scope, rulesVersion); if (!alive || currentRules.current !== rulesVersion || scopeKey(currentScope.current) !== scopeKey(scope)) return; acceptPlans(next, rulesVersion); if (next.status === 'running') timer = setTimeout(poll, 1000); }
-      catch (e) { if (alive) setError(e instanceof Error ? e.message : String(e)); }
+      catch (e) {
+        if (!alive) return;
+        if (isSelectionChanged(e)) {
+          try { const { message } = await handleSelectionChanged(scope, rulesVersion); if (alive) setError(message); }
+          catch (readError) { if (alive) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+          return;
+        }
+        setError(e instanceof Error ? e.message : String(e));
+      }
     };
     timer = setTimeout(poll, 1000); return () => { alive = false; clearTimeout(timer); };
   }, [projectId, scopeKey(scope), plans?.status, rulesVersion]);
@@ -152,7 +200,15 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       // Read current analysis/results without submitting another generation.
       acceptPlans(next);
       if (needsConfirmation) setConfirmation({ scope: selected, plan: next.confirmation! });
-    } catch (e) { if (generation.current === token) setError(e instanceof Error ? e.message : String(e)); }
+    } catch (e) {
+      if (generation.current !== token) return;
+      if (isSelectionChanged(e)) {
+        try { const { message } = await handleSelectionChanged(selected); if (generation.current === token) setError(message); }
+        catch (readError) { if (generation.current === token) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
     finally { if (generation.current === token) { setWorking(false); setReadingPlans(false); } }
   };
   const confirmComposition = async () => {
@@ -161,7 +217,17 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     const selected = confirmation.scope, plan = confirmation.plan, version = plan.rulesVersion ?? currentRules.current, token = ++generation.current;
     setConfirmation(null); setWorking(true); setError('');
     try { const next = plan.retry && plan.taskKey ? await api.retryStructurePlans(projectId, selected, plan.taskKey, version, plan.id!) : await api.generateStructurePlans(projectId, selected, plan.id!, !!plan.continuation, version); if (generation.current === token) acceptPlans(next, version); }
-    catch (e) { if (generation.current === token) { await refreshPlans(selected, version); if (generation.current === token) setError(e instanceof Error ? e.message : String(e)); } }
+    catch (e) {
+      if (generation.current === token) {
+        if (isSelectionChanged(e)) {
+          try { const { message } = await handleSelectionChanged(selected, version); if (generation.current === token) setError(message); }
+          catch (readError) { if (generation.current === token) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+        } else {
+          await refreshPlans(selected, version);
+          if (generation.current === token) setError(e instanceof Error ? e.message : String(e));
+        }
+      }
+    }
     finally { submitLock.current = false; if (generation.current === token) setWorking(false); }
   };
   const switchTo = async (id: string | null) => {
@@ -177,7 +243,14 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       const draft = await api.editStructurePlan(projectId, scope, plans.taskKey, plan.id);
       const next = await api.selectStructureDraft(projectId, draft.project.id);
       setPreview(null); setWorkspace(next); setAddress(next.activeProjectId);
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    } catch (e) {
+      if (isSelectionChanged(e)) {
+        try { const { message } = await handleSelectionChanged(scope); setError(message); }
+        catch (readError) { setError(`方案版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
     finally { switchLock.current = false; setSwitching(false); }
   };
   const groups = React.useMemo(() => groupStructurePlansByOpening(plans?.plans ?? []), [plans?.plans]);
@@ -208,13 +281,12 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       await api.exportStructurePlans(projectId, selection.scope, selection.taskKey, selection.planIds, requestId, options);
       setSelectedPlans(new Set()); pendingExport.current = null;
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409 && e.body.code === 'STRUCTURE_SELECTION_CHANGED') {
+      if (isSelectionChanged(e)) {
         // The server rejected this request before creating a batch. Refresh only
         // the saved results; never replay an export or a paid generation request.
         pendingExport.current = null;
         try {
-          const next = await api.structurePlans(projectId, selection.scope);
-          acceptPlans(next); setSelectedPlans(new Set());
+          await handleSelectionChanged(selection.scope);
         } catch (readError) {
           const message = `方案版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}。本次未导出，请稍后重新打开方案。`;
           setError(message); throw new Error(message);
@@ -228,7 +300,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   };
   const activeDraft = workspace?.drafts.find(item => item.projectId === active);
   const draftLabel = activeDraft ? structureDraftLabel(activeDraft.planId, plans?.plans ?? []) : undefined;
-  const bridge: StructureEditorBridge = { ownerId: projectId, scope, rightWidth: plansVisible ? 350 : 0, preview, previewRequest, previewFolder: folder, onScope, onCompose: (selected, generate) => void compose(selected, generate), onClosePreview: closePreview, onShowPlans: showPlans, registerSave, onReturnToProject: () => void switchTo(null), onAnalysisUpdated: () => { const selected = currentScope.current; if (selected) void refreshPlans(selected); }, draftLabel,
+  const bridge: StructureEditorBridge = { ownerId: projectId, scope, rightWidth: plansVisible ? 350 : 0, preview, previewRequest, previewFolder: folder, onScope, onCompose: (selected, generate) => void compose(selected, generate), onClosePreview: closePreview, onShowPlans: showPlans, registerSave, registerProductRefresh, onReturnToProject: () => void switchTo(null), onAnalysisUpdated: () => { const selected = currentScope.current; if (selected) void refreshPlans(selected); }, draftLabel,
     batchExport: selectedIds.length ? { projectId, title: projectTitle, ordinals: (plans?.plans ?? []).flatMap((plan, index) => selectedIds.includes(plan.id) ? [index + 1] : []), onExport: exportSelected } : undefined };
   return <div data-active-structure-draft={active} inert={!!confirmation}>
     {workspace && <div inert={switching} aria-busy={switching}><ProjectView key={active} projectId={active} onProject={onProject} onLeave={onLeave} structure={bridge} /></div>}
@@ -247,8 +319,8 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           {plans?.status === 'busy' && <p className="mt-2">公共任务正在处理或等待恢复，未重复生成</p>}
           {plans?.status === 'running' && <p className="mt-2 text-[var(--text-muted)]">AI 正在拼结构，返回后自动保存；切换或重开只读取进度，不重复发送</p>}
           {plans?.status === 'failed' && <p role="alert" className="mt-2 text-[var(--warn)]">本次生成失败，已有方案已保留</p>}
-          {plans?.status === 'failed' && plans.recoverable && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.recoverStructurePlans(projectId, selected, version); if (token === generation.current) acceptPlans(next, version); } catch (e) { if (token === generation.current) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>恢复已保存返回</button>}
-          {plans?.status === 'failed' && plans.retryable && plans.taskKey && <button className={`${button} mt-2 ml-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.retryStructurePlans(projectId, selected, plans.taskKey!, version); if (token === generation.current) { acceptPlans(next, version); if (next.confirmation?.retry) setConfirmation({ scope: selected, plan: next.confirmation }); } } catch (e) { if (token === generation.current) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>重试失败批次</button>}
+          {plans?.status === 'failed' && plans.recoverable && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.recoverStructurePlans(projectId, selected, version); if (token === generation.current) acceptPlans(next, version); } catch (e) { if (token === generation.current) { if (isSelectionChanged(e)) { try { const { message } = await handleSelectionChanged(selected, version); if (token === generation.current) setError(message); } catch (err) { if (token === generation.current) setError(String(err)); } } else setError(String(e)); } } finally { if (token === generation.current) setWorking(false); } }}>恢复已保存返回</button>}
+          {plans?.status === 'failed' && plans.retryable && plans.taskKey && <button className={`${button} mt-2 ml-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.retryStructurePlans(projectId, selected, plans.taskKey!, version); if (token === generation.current) { acceptPlans(next, version); if (next.confirmation?.retry) setConfirmation({ scope: selected, plan: next.confirmation }); } } catch (e) { if (token === generation.current) { if (isSelectionChanged(e)) { try { const { message } = await handleSelectionChanged(selected, version); if (token === generation.current) setError(message); } catch (err) { if (token === generation.current) setError(String(err)); } } else setError(String(e)); } } finally { if (token === generation.current) setWorking(false); } }}>重试失败批次</button>}
           {plans?.status === 'publish-pending' && <p className="mt-2 text-[var(--warn)]">本机结果已保留，公共保存尚未完成；补存只保存已有结果</p>}
           {plans?.status === 'publish-pending' && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, token = ++generation.current; setWorking(true); try { await api.publishStructurePlans(projectId, selected.sourceId, plans.taskKey!); if (token === generation.current) await refreshPlans(selected); } catch (e) { if (token === generation.current) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>补存已有公共结果</button>}
         </>}

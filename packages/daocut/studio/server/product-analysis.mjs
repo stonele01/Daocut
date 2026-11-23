@@ -150,9 +150,21 @@ export async function updateProductAnalysis(root, update, probeSource = probe, {
   try { return await write; }
   finally { if (writes.get(root) === write) writes.delete(root); }
 }
-export async function productAnalysisRoute(req, res, root, rest, { afterSave } = {}) {
+export async function productAnalysisRoute(req, res, root, rest, { afterSave, readRecoveredResults, readRecoveryState } = {}) {
   if (rest !== 'product-analysis') return false;
-  if (req.method === 'GET') { json(res, 200, await readProductAnalysis(root)); return true; }
+  const respond = async state => {
+    const recovery = readRecoveryState
+      ? await readRecoveryState(root, state.analysis)
+      : { recoveredResults: await readRecoveredResults?.(root, state.analysis), recoveryNotices: undefined };
+    const recoveredResults = recovery?.recoveredResults;
+    const recoveryNotices = recovery?.recoveryNotices;
+    json(res, 200, {
+      ...state,
+      ...(recoveredResults && Object.keys(recoveredResults).length ? { recoveredResults } : {}),
+      ...(recoveryNotices && Object.keys(recoveryNotices).length ? { recoveryNotices } : {}),
+    });
+  };
+  if (req.method === 'GET') { await respond(await readProductAnalysis(root)); return true; }
   if (req.method === 'PUT') {
     // Manual saves include both the edited document and its expected snapshot.
     // Long recordings can exceed the general 4 MiB request limit.
@@ -168,7 +180,7 @@ export async function productAnalysisRoute(req, res, root, rest, { afterSave } =
       try { await afterSave(root, true); Object.assign(saved, await readProductAnalysis(root)); }
       catch (error) { saved.sharingWarning = `本机已保存，共享关联待补存：${error.message}`; }
     }
-    json(res, 200, saved);
+    await respond(saved);
     return true;
   }
   return false;

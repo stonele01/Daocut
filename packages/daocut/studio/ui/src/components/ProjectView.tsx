@@ -87,7 +87,7 @@ import { ProductPanel } from './ProductPanel';
 import { structureColor } from '@/lib/structure-colors';
 import { displayStructureTags } from '@/lib/product-structure-tags';
 import { SharedMediaAddPanel } from './SharedMediaAddPanel';
-import { readProductAnalysis, writeProductAnalysis, ProductAnalysisConflict, productId, sourceTime, visibleProducts, savedStructureRange, productAnalysisRange, productResultRanges, productResultCandidates, type ProductAnalysis, type ProductAnalysisState } from '@/lib/product-analysis';
+import { readProductAnalysis, writeProductAnalysis, ProductAnalysisConflict, productId, sourceTime, visibleProducts, structureRequestRange, productAnalysisRange, productResultRanges, productResultCandidates, type ProductAnalysis, type ProductAnalysisState } from '@/lib/product-analysis';
 import { applyProductEdit } from '@/lib/product-manual';
 import { ResourceInspector } from './ResourceInspector';
 import { FilmInspector } from './FilmInspector';
@@ -1505,7 +1505,7 @@ export function ProjectView({ projectId, onProject, onLeave, structure }: {
     const viewing = data && productResultRanges(data, selectedProductId ?? '').find(item => item.id === selectedProductRange.intervalId && item.sourceId === selectedProductRange.sourceId);
     const range = data && productAnalysisRange(data, selectedProductId ?? '', viewing);
     const product = data?.products.find(item => item.id === range?.productId);
-    const saved = range && data ? savedStructureRange(data, range) : range;
+    const saved = range && data ? structureRequestRange(data, range) : range;
     return saved && product ? { sourceId: saved.sourceId, productId: saved.productId, intervalId: saved.id, productName: product.name, startMs: saved.startMs, endMs: saved.endMs } : null;
   }, [assetsMode, productData, selectedProductId, selectedProductRange]);
   React.useEffect(() => { if (productData) structure?.onScope(chatProductRange); }, [productData, chatProductRange, structure?.onScope]);
@@ -1515,6 +1515,21 @@ export function ProjectView({ projectId, onProject, onLeave, structure }: {
     await film.settledForExport();
     await settleDraftWrites(projectId);
   }), [structure?.registerSave, pause, film.settledForExport, projectId]);
+  const latestProductView = React.useRef({ assetsMode, selectedProductId, selectedProductRange });
+  latestProductView.current = { assetsMode, selectedProductId, selectedProductRange };
+  React.useEffect(() => structure?.registerProductRefresh?.(async () => {
+    const latest = await readProductAnalysis(analysisProjectId);
+    productDataRef.current = latest;
+    setProductData(latest);
+    const view = latestProductView.current;
+    if (view.assetsMode !== 'products') return null;
+    const prodId = view.selectedProductId ?? '';
+    const viewing = productResultRanges(latest.analysis, prodId).find(item => item.id === view.selectedProductRange.intervalId && item.sourceId === view.selectedProductRange.sourceId);
+    const range = productAnalysisRange(latest.analysis, prodId, viewing);
+    const product = latest.analysis.products.find(item => item.id === range?.productId);
+    const saved = range ? structureRequestRange(latest.analysis, range) : range;
+    return saved && product ? { sourceId: saved.sourceId, productId: saved.productId, intervalId: saved.id, productName: product.name, startMs: saved.startMs, endMs: saved.endMs } : null;
+  }), [structure?.registerProductRefresh, analysisProjectId]);
   const selectSourceProductRange = React.useCallback((range: SourceProductRange) => {
     if (range.kind === 'interval') {
       setProductFocusTick(value => value + 1);

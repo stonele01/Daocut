@@ -1,3 +1,4 @@
+import { withReviewedStructurePlans } from './reviewed-structure-plans.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeAtomic } from './atomic.mjs';
@@ -448,6 +449,10 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   }
   async function status(root, request) {
     const m = await material(root, request);
+    const state = await currentStatus(root, request, m);
+    return m.version === FLEXIBLE_VERSION ? withReviewedStructurePlans(m, state, sharedAnalysis, previousFor, verifiedReply, validateRound) : state;
+  }
+  async function currentStatus(root, request, m) {
     if (m.blocked) return view(m, 'unavailable');
     if (isOrdered(m) && jobs.has(lockKey(root, request))) return view(m, 'running');
     const last = m.saved?.rounds.at(-1);

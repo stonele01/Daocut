@@ -60,7 +60,9 @@ export function applyProductEdit(data: ProductAnalysis, action: ProductEdit): Pr
     if (previous && previous.sourceId !== action.sourceId) throw new Error('已有范围不能替换来源视频');
     const startMs = Math.round(action.startMs), endMs = Math.round(action.endMs);
     if (startMs >= endMs) throw new Error('讲解范围无效，请检查原片起止时间');
+    const changedIdentity = Boolean(existing && (existing.productId !== action.productId || startMs !== existing.startMs || endMs !== existing.endMs));
     const range = withManualBounds<ProductInterval>({ ...(existing ?? { origin: 'manual' }), id: action.id, sourceId: action.sourceId, productId: action.productId, startMs: existing?.startMs ?? pending?.startMs ?? startMs, endMs: existing?.endMs ?? pending?.endMs ?? endMs, ...(pending ? { evidence: pending.evidence, review: pending.review } : {}) }, startMs, endMs);
+    if (changedIdentity) delete range.savedResultScopeId;
     range.scopeStatus = 'confirmed';
     next.intervals = existing ? next.intervals.map(i => i.id === action.id ? range : i) : [...next.intervals, range];
     next.unassigned = next.unassigned!.flatMap(item => {
@@ -122,7 +124,13 @@ export function applyProductEdit(data: ProductAnalysis, action: ProductEdit): Pr
     if (!action.intervalIds.length || new Set(action.intervalIds).size !== action.intervalIds.length || action.intervalIds.some(id => !next.intervals.some(i => i.id === id && i.productId === action.productId))) throw new Error('请选择当前商品的讲解范围');
     if (next.products.some(p => p.id === action.newProductId)) throw new Error('新商品身份重复');
     next.products.push({ id: action.newProductId, name: name(action.name), sourceIds: [], origin: 'manual' });
-    move(new Set(action.intervalIds), action.newProductId);
+    const splitIds = new Set(action.intervalIds);
+    move(splitIds, action.newProductId);
+    for (const range of next.intervals) {
+      if (splitIds.has(range.id) && range.savedResultScopeId && !splitIds.has(range.savedResultScopeId)) {
+        delete range.savedResultScopeId;
+      }
+    }
   }
   return next;
 }

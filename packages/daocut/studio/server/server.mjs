@@ -67,7 +67,7 @@ import { createProductDiscovery } from './product-discovery-route.mjs';
 import { createProductPreparation } from './product-preparation.mjs';
 import { createProductWorkflow } from './product-workflow.mjs';
 import { createSharedAnalysis } from './shared-analysis.mjs';
-import { createStructurePlanInputReader } from './structure-plans.mjs';
+import { createStructurePlanInputReader, readProductRecoveryState } from './structure-plans.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
 import { createStructureWorkspace } from './structure-workspace.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
@@ -630,7 +630,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
     /* ── end subtitles ── */
     /* the editor's settings of the project: its frame rate, its tracks' names (see project-settings.mjs) */
     if (await projectSettingsRoute(req, res, project.path, rest)) return;
-    if (await productAnalysisRoute(req, res, project.path, rest, { afterSave: productWorkflowRoute.syncProductLayout })) return;
+    if (await productAnalysisRoute(req, res, project.path, rest, { afterSave: productWorkflowRoute.syncProductLayout, readRecoveryState: readProductRecoveryState })) return;
     if (await sourceTakesRoute(req, res, project.path, rest)) return;
     if (await productChatContextRoute(req, res, project.path, rest)) return;
     if (await transcriptReviewRoute(req, res, project.path, rest)) return;

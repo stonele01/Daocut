@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { filmHtml, readFilmFile } from '../../src/film-doc.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
@@ -35,7 +36,8 @@ async function fixture(t, oldVersion = PREVIOUS_AI_STRUCTURE_VERSION) {
     engineInput: { scope, sourceIdentity: 'synthetic-source', candidates, cues }, issues: [] };
   const project = { id: 'version-parent', name: '双版本隔离工程', path: root };
   await writeFile(join(root, '.film/id'), project.id);
-  await writeFile(join(root, 'assets/synthetic.mp4'), 'isolated synthetic media bytes; this test does not decode or render');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=64x64:r=25', '-f', 'lavfi', '-i', 'anullsrc=r=48000',
+    '-t', '45', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', join(root, 'assets/synthetic.mp4')]);
   await writeFile(join(root, 'assets/synthetic.vtt'), 'WEBVTT\n\n00:00:00.000 --> 00:00:13.000\n完整的痛点开头\n\n00:00:15.000 --> 00:00:28.000\n完整的卖点和必要上下文\n\n00:00:30.000 --> 00:00:43.000\n需要的点击链接购买\n');
   await writeFile(join(root, 'film.html'), filmHtml({ stage: { w: 720, h: 1280 }, tracks: [{ clips: [{ id: 'existing-finished-film', src: source.assetPath, time: [0, 5], speed: 1 }] }] }));
   await writeFile(join(root, '.film/product-analysis.json'), JSON.stringify({ version: 1, sources: [source],
@@ -63,8 +65,11 @@ async function fixture(t, oldVersion = PREVIOUS_AI_STRUCTURE_VERSION) {
   const jobs = [], sent = []; let released = false;
   const exports = {
     startSnapshot(project, request) {
-      const snapshot = JSON.parse(readFileSync(join(project.path, '.film/structure-export-snapshot.json'), 'utf8'));
-      sent.push({ snapshot, request, film: readFileSync(join(project.path, 'film.html'), 'utf8'), captions: readFileSync(join(project.path, 'assets/synthetic.vtt'), 'utf8') });
+      const frozen = dirname(project.path);
+      const snapshot = JSON.parse(readFileSync(join(frozen, '.film/structure-export-snapshot.json'), 'utf8'));
+      const prepared = JSON.parse(readFileSync(join(project.path, '.film/selected-export.json'), 'utf8'));
+      assert.equal(prepared.revision, snapshot.revision);
+      sent.push({ snapshot, request, film: readFileSync(join(frozen, 'film.html'), 'utf8'), captions: readFileSync(join(frozen, 'assets/synthetic.vtt'), 'utf8') });
       const job = { id: randomUUID(), project: project.id, status: released ? 'done' : 'running', progress: released ? 1 : 0.1, outputs: [] };
       jobs.push(job); return { ...job };
     },

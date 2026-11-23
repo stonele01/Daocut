@@ -103,7 +103,9 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     const layoutState = await readFile(join(root, '.film', `shared-layout-${sourceHash(sourceId)}.json`), 'utf8').then(JSON.parse).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
     const preparation = await readProductPreparationState(root, sourceId);
     if (preparation?.status === 'running' && !preparing.has(`${root}\0${sourceId}`)) Object.assign(preparation, { status: 'failed', error: '转写拆品已中断，已完成的结果会复用，请点击继续。' });
-    return { ...(layoutState?.pending ? { sharingWarning: `商品关联待补存：${layoutState.error}。点击刷新共享分析和方案可免费重试保存` } : {}), source, ready, discoveryReady, needsReview, busy: starting.has(`${root}\0${sourceId}`) || running.has(`${root}\0${sourceId}`) || preparing.has(`${root}\0${sourceId}`), phase: discoveryReady ? 'ready' : live.transcription.status === 'complete' ? 'discovery' : 'transcription', transcription: live.transcription, discovery: split, ...(preparation ? { preparation } : {}), ...(binding ? { binding } : {}), ...(shared ? { shared } : {}) };
+    const sharingWarning = layoutState?.pending ? `商品关联待补存：${layoutState.error}。点击刷新共享分析和方案可免费重试保存`
+      : analysis.sharedLayouts?.[sourceId]?.keepLocalRanges ? '本机和共享的商品关联不同，当前使用本机范围，共享分析仍可读取。' : undefined;
+    return { ...(sharingWarning ? { sharingWarning } : {}), source, ready, discoveryReady, needsReview, busy: starting.has(`${root}\0${sourceId}`) || running.has(`${root}\0${sourceId}`) || preparing.has(`${root}\0${sourceId}`), phase: discoveryReady ? 'ready' : live.transcription.status === 'complete' ? 'discovery' : 'transcription', transcription: live.transcription, discovery: split, ...(preparation ? { preparation } : {}), ...(binding ? { binding } : {}), ...(shared ? { shared } : {}) };
   }
   const sharedPublic = descriptor => descriptor ? Object.fromEntries(['mode', 'taskKey', 'attemptId', 'status', 'reason', 'result', 'coordinationId', 'familyKey', 'newVersion', 'recoverCached'].filter(k => descriptor[k] !== undefined).map(k => [k, descriptor[k]])) : undefined;
   async function sharedFor(root, source, analysis, action, scope, rerun, newVersion = false) {

@@ -87,13 +87,18 @@ test('v2 public and edited private clips export their frozen 1.3x picture audio 
     assert.equal(info.duration, segmentUs * 3);
     assert.deepEqual(segments('video').map(clip => clip.target_timerange), expected);
     assert.deepEqual(segments('audio'), [], 'original audio stays on the video, with no duplicate audio track');
-    assert.deepEqual(info.canvas_config, { width: 90, height: 160, ratio: 'original' });
-    const sourceStarts = index ? [2600000, 1040000, 4160000] : [520000, 2080000, 3640000];
+    assert.deepEqual(info.canvas_config, { width: 1920, height: 1080, ratio: 'original' });
+    const snapshotRoot = join(finished.storageFolder, '_snapshots', item.id);
+    const selectedRoot = join(snapshotRoot, 'selected-export');
+    const selected = (await readProjectFilm(selectedRoot)).value.tracks[0].clips;
     for (const [i, clip] of segments('video').entries()) {
       assert.equal(clip.speed, 1.3);
       assert.equal(clip.volume, 1);
       assert.equal(clip.is_tone_modify, false);
-      assert.deepEqual(clip.source_timerange, { start: sourceStarts[i], duration: Math.round(segmentUs * 1.3) });
+      assert.deepEqual(clip.source_timerange, { start: 0, duration: Math.round(segmentUs * 1.3) });
+      const media = info.materials.videos.find(item => item.id === clip.material_id);
+      assert.ok(resolve(media.path).startsWith(resolve(finished.storageFolder) + sep));
+      assert.equal(digest(await readFile(media.path)), digest(await readFile(join(selectedRoot, selected[i].src))));
       assert.deepEqual(clip.clip.scale, { x: 1, y: 1 });
       assert.equal(info.materials.speeds.find(speed => clip.extra_material_refs.includes(speed.id)).speed, 1.3);
     }
@@ -101,13 +106,8 @@ test('v2 public and edited private clips export their frozen 1.3x picture audio 
     const words = info.materials.texts.map(material => JSON.parse(material.content).text).join(' ');
     assert.match(words, index ? /私人卖点.*私人钩子.*私人逼单/ : /公共钩子.*公共卖点.*公共逼单/);
     assert.doesNotMatch(words, /稍后修改/);
-    assert.equal(info.materials.videos.length, 1, 'all cuts share the frozen original');
+    assert.equal(info.materials.videos.length, selected.length, 'each selected cut uses its frozen video and audio');
     assert.equal(info.materials.audios.length, 0);
-    for (const material of [...info.materials.videos, ...info.materials.audios]) {
-      assert.ok(resolve(material.path).startsWith(resolve(finished.storageFolder) + sep));
-      assert.equal(digest(await readFile(material.path)), digest(await readFile(join(root, 'assets/live.mp4'))), 'no rendered intermediary replaces the original');
-    }
-    const snapshotRoot = join(finished.storageFolder, '_snapshots', item.id);
     const frozen = (await readProjectFilm(snapshotRoot)).value.tracks[0].clips;
     assert.ok(frozen.every(clip => clip.speed === 1.3));
     assert.deepEqual(frozen.map(clip => clip.time), index ? [[2.6, 3.12], [1.04, 1.56], [4.16, 4.68]] : [[0.52, 1.56], [2.08, 3.12], [3.64, 4.68]]);

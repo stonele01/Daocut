@@ -21,6 +21,315 @@ const save = async (root, key, value) => { await mkdir(join(root, '.film', 'stru
 const bounds = value => ({ startMs: value.startMs, endMs: value.endMs });
 const joinText = lines => lines.reduce((text, line) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(line.text) ? ' ' : '') + line.text, '');
 const canonicalCandidate = candidate => ({ cueRange: candidate.cueRange, tags: [...candidate.tags].sort(), details: candidate.details ?? {}, composition: candidate.composition });
+const lectureKey = (sourceId, startMs, endMs) => `${sourceId}\0${startMs}\0${endMs}`;
+const sameLectureOf = (a, b) => a?.sourceId === b?.sourceId && a?.startMs === b?.startMs && a?.endMs === b?.endMs;
+const recoveredOwnerPattern = /^已有话术（商品待核对）(?: \d+–\d+秒)?$/;
+
+function buildAnalysisIndex(analysis) {
+  const productsById = new Map((analysis.products ?? []).map(p => [p.id, p]));
+  const allRanges = [...(analysis.intervals ?? []), ...(analysis.scopes ?? [])];
+  const allRangesById = new Map();
+  for (const r of allRanges) if (!allRangesById.has(r.id)) allRangesById.set(r.id, r);
+  const visibleIntervalsByLecture = new Map();
+  for (const r of analysis.intervals ?? []) {
+    if (r.sharedLayoutHidden) continue;
+    const key = lectureKey(r.sourceId, r.startMs, r.endMs);
+    let list = visibleIntervalsByLecture.get(key);
+    if (!list) { list = []; visibleIntervalsByLecture.set(key, list); }
+    list.push(r);
+  }
+  const historiesByLecture = new Map();
+  for (const r of analysis.scopes ?? []) {
+    if (r.origin !== 'shared-historical') continue;
+    const key = lectureKey(r.sourceId, r.startMs, r.endMs);
+    let list = historiesByLecture.get(key);
+    if (!list) { list = []; historiesByLecture.set(key, list); }
+    list.push(r);
+  }
+  const claimedHistoryIds = new Map();
+  for (const r of allRanges) {
+    if (r.sharedLayoutHidden || !r.savedResultScopeId) continue;
+    let claimers = claimedHistoryIds.get(r.savedResultScopeId);
+    if (!claimers) { claimers = new Set(); claimedHistoryIds.set(r.savedResultScopeId, claimers); }
+    claimers.add(r.id);
+  }
+  const candidatesByInterval = new Map();
+  const candidatesByScope = new Map();
+  for (const c of analysis.candidates ?? []) {
+    const ik = `${c.sourceId}\0${c.intervalId}`;
+    let ilist = candidatesByInterval.get(ik);
+    if (!ilist) { ilist = []; candidatesByInterval.set(ik, ilist); }
+    ilist.push(c);
+    const sk = `${c.sourceId}\0${c.productId}\0${c.intervalId}`;
+    let slist = candidatesByScope.get(sk);
+    if (!slist) { slist = []; candidatesByScope.set(sk, slist); }
+    slist.push(c);
+  }
+  // Record the earliest pre-manual-save state per card ID so undo/restore (A -> B -> A or range restore) recovers cleanly.
+  const manualBaselines = new Map();
+  for (const edit of analysis.manualEdits ?? []) {
+    if (edit?.action !== 'manual-save') continue;
+    const beforeMap = new Map();
+    for (const r of edit.before?.intervals ?? []) if (r?.id) beforeMap.set(r.id, r);
+    const touchedIds = new Set(beforeMap.keys());
+    for (const r of edit.after?.intervals ?? []) if (r?.id) touchedIds.add(r.id);
+    for (const id of touchedIds) {
+      if (!manualBaselines.has(id)) manualBaselines.set(id, { edited: true, baseline: beforeMap.get(id) ?? null });
+    }
+  }
+  return { productsById, allRanges, allRangesById, visibleIntervalsByLecture, historiesByLecture, claimedHistoryIds, candidatesByInterval, candidatesByScope, manualBaselines };
+}
+
+function getAnalysisIndex(analysis, cache) {
+  let index = cache?.indexMap?.get(analysis);
+  if (!index) {
+    index = buildAnalysisIndex(analysis);
+    if (cache?.indexMap) cache.indexMap.set(analysis, index);
+  }
+  return index;
+}
+
+function manualEditBaseline(analysis, cardId, index) {
+  return index.manualBaselines.get(cardId) ?? { edited: false, baseline: null };
+}
+
+function createReadCache() {
+  return {
+    analysisPromise: null,
+    indexMap: new WeakMap(),
+    liveBySource: new Map(),
+    sharedByRoot: new Map(),
+    transcriptBySource: new Map(),
+  };
+}
+
+async function loadLiveAnalysis(root, sourceId, cache) {
+  let work = cache.liveBySource.get(sourceId);
+  if (!work) {
+    work = readFile(join(root, '.film', 'live-analysis', `${sharedHash(sourceId)}.json`), 'utf8')
+      .then(text => ({ data: JSON.parse(text), error: null }))
+      .catch(error => error?.code === 'ENOENT' ? { data: null, error: null } : { data: null, error });
+    cache.liveBySource.set(sourceId, work);
+  }
+  return work;
+}
+
+async function loadSharedReceipts(root, cache) {
+  let work = cache.sharedByRoot.get(root);
+  if (!work) {
+    work = (async () => {
+      const dir = join(root, '.film', 'shared-analysis');
+      const names = await readdir(dir).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+      const byLecture = new Map();
+      const corruptFiles = [];
+      for (const name of names.filter(n => /^[a-f0-9]{64}\.json$/.test(n))) {
+        let rawRecord;
+        try { rawRecord = JSON.parse(await readFile(join(dir, name), 'utf8')); }
+        catch (error) { corruptFiles.push({ name, error }); continue; }
+        if (!rawRecord || typeof rawRecord !== 'object' || Array.isArray(rawRecord)
+          || (rawRecord.previousVersions !== undefined && (!Array.isArray(rawRecord.previousVersions)
+            || rawRecord.previousVersions.some(v => !v || typeof v !== 'object' || Array.isArray(v))))) {
+          corruptFiles.push({ name, sourceId: rawRecord?.sourceId, sha256: rawRecord?.result?.sha256, error: new Error('结构方案历史记录格式无效') });
+          continue;
+        }
+        const entries = [
+          rawRecord,
+          ...(rawRecord.previousVersions ?? []).map(version => ({ ...version, sourceId: rawRecord.sourceId, status: 'complete' })),
+        ];
+        for (const saved of entries) {
+          const snapshot = saved?.snapshot;
+          if (!saved?.sourceId || saved.status !== 'complete' || snapshot?.action !== 'analysis'
+            || !Number.isFinite(snapshot.scope?.startMs) || !Number.isFinite(snapshot.scope?.endMs)) continue;
+          const sha = saved.result?.sha256;
+          const validIntegrity = Boolean(saved.result && typeof sha === 'string'
+            && sharedHash(snapshot) === sha
+            && snapshot.taskKey === saved.descriptor?.taskKey
+            && snapshot.sourceIdentity === saved.descriptor?.sourceIdentity);
+          const validDetachedSnapshot = Boolean(
+            !saved.descriptor?.localScope
+            && snapshot.sourceIdentity === sharedHash(snapshot.source ?? null)
+            && snapshot.taskKey === sharedHash({ source: snapshot.source, action: 'analysis', scope: bounds(snapshot.scope) })
+          );
+          const k = lectureKey(saved.sourceId, snapshot.scope.startMs, snapshot.scope.endMs);
+          let list = byLecture.get(k);
+          if (!list) { list = []; byLecture.set(k, list); }
+          list.push({ saved, sha, fileName: name, validIntegrity, validDetachedSnapshot });
+        }
+      }
+      return { byLecture, corruptFiles };
+    })();
+    cache.sharedByRoot.set(root, work);
+  }
+  return work;
+}
+
+// Older shared layouts omitted the result link when the import had a separate,
+// generated owner. The underlying workflow keys a lecture by source and exact range.
+function inspectDetachedHistory(analysis, card, index = buildAnalysisIndex(analysis)) {
+  const key = lectureKey(card.sourceId, card.startMs, card.endMs);
+  const histories = index.historiesByLecture.get(key) ?? [];
+  const sameIntervals = index.visibleIntervalsByLecture.get(key) ?? [];
+  const baseState = manualEditBaseline(analysis, card.id, index);
+  const manualChanged = baseState.edited && (!baseState.baseline || !sameLectureOf(baseState.baseline, card) || baseState.baseline.productId !== card.productId);
+  if (card.kind || card.joinedScopeIds?.length || card.savedResultScopeId || card.sharedLayoutHidden) return null;
+  if (card.scopeStatus !== 'confirmed') {
+    return histories.length > 0 ? { status: 'reason', code: 'UNCONFIRMED_SCOPE', message: '该讲解段商品归属尚未确认，已有历史话术已保留；确认归属后可关联查看。' } : null;
+  }
+  const layout = analysis.sharedLayouts?.[card.sourceId];
+  if (!card.sharedOriginalId || !layout?.rangeIds?.includes(card.id) || !layout.productIds?.includes(card.productId)) {
+    if (histories.length > 0 && manualChanged) {
+      return { status: 'reason', code: 'MANUAL_EDIT_CHANGED', message: '该讲解段已修改商品归属或时间范围，未自动套用其他商品的已有话术；恢复原归属与范围后可重新关联。' };
+    }
+    return null;
+  }
+  if (manualChanged) {
+    return histories.length > 0 ? { status: 'reason', code: 'MANUAL_EDIT_CHANGED', message: '该讲解段已修改商品归属或时间范围，未自动套用其他商品的已有话术；恢复原归属与范围后可重新关联。' } : null;
+  }
+  if (sameIntervals.length !== 1) {
+    return histories.length > 0 ? { status: 'reason', code: 'DUPLICATE_LECTURE_CARD', message: '当前视频同一时段存在多张商品讲解卡，为防串卡未自动关联历史话术；请在「待确认的已有分析」中核对。' } : null;
+  }
+  if (histories.length > 1) {
+    return { status: 'reason', code: 'MULTIPLE_HISTORIES', message: '同一时间段存在多份历史分析版本，无法唯一确定默认结果；请在「待确认的已有分析」中核对。' };
+  }
+  if (!histories.length) return null;
+  const history = histories[0], owner = index.productsById.get(history.productId);
+  if (history.originalScopeId && history.originalScopeId !== card.id) {
+    return { status: 'reason', code: 'ALREADY_CLAIMED', message: '该时段历史话术已对应另一张原始讲解卡，未自动关联到当前卡。' };
+  }
+  if (history.kind !== 'historical-analysis' || !history.confirmed || !history.sharedLayoutHidden || history.savedResultScopeId
+    || !owner?.sharedLayoutHidden || owner.joinedInto || !recoveredOwnerPattern.test(owner.name)) return null;
+  const claimers = index.claimedHistoryIds.get(history.id);
+  if (claimers && [...claimers].some(id => id !== card.id)) {
+    return { status: 'reason', code: 'ALREADY_CLAIMED', message: '该时段历史话术已被其他商品卡使用，未自动关联到当前卡。' };
+  }
+  return { status: 'matched', history };
+}
+
+function detachedHistory(analysis, card, index = buildAnalysisIndex(analysis)) {
+  const result = inspectDetachedHistory(analysis, card, index);
+  return result?.status === 'matched' ? result.history : undefined;
+}
+
+function noticeFromInput(input) {
+  const first = input?.issues?.[0];
+  if (!first) return null;
+  if (first.code === 'PUBLIC_BASELINE_CORRUPT' || first.code === 'LOCAL_ANALYSIS_CORRUPT') {
+    return { code: 'RECEIPT_CORRUPT', message: '对应的历史分析或回执文件损坏，暂未自动关联；请检查「待确认的已有分析」或刷新共享分析。' };
+  }
+  if (first.code === 'PUBLIC_BASELINE_REQUIRED' || first.code === 'PUBLIC_BASELINE_INVALID') {
+    return { code: 'RECEIPT_MISSING_OR_AMBIGUOUS', message: '找到对应时段的已有分析，但共享回执缺失或存在多个版本，需核对后启用。' };
+  }
+  if (['PRIVATE_TRANSCRIPT', 'PRIVATE_CANDIDATES', 'TRANSCRIPT_REQUIRED', 'CUE_PROVENANCE_REQUIRED', 'LOCAL_ANALYSIS_REQUIRED'].includes(first.code)) {
+    return { code: 'PRIVATE_OR_MODIFIED', message: '本机字幕、话术范围或分析状态与原记录不一致，为防覆盖个人修改未自动关联。' };
+  }
+  return null;
+}
+
+/** Read-only recovery links and non-persisted diagnostic notices for skipped auto-association. */
+export async function readProductRecoveryState(root, analysis, readTranscript = readProductTranscript) {
+  const recoveredResults = {};
+  const recoveryNotices = {};
+  if (!analysis || !Array.isArray(analysis.intervals)) return { recoveredResults, recoveryNotices };
+  const cache = createReadCache();
+  cache.analysisPromise = Promise.resolve({ analysis });
+  const index = getAnalysisIndex(analysis, cache);
+  const reader = createStructurePlanInputReader({
+    readAnalysis: () => ({ analysis }),
+    readTranscript: (dir, source) => {
+      if (!cache.transcriptBySource.has(source.id)) cache.transcriptBySource.set(source.id, readTranscript(dir, source));
+      return cache.transcriptBySource.get(source.id);
+    },
+  });
+  for (const card of analysis.intervals) {
+    if (card.sharedLayoutHidden) continue;
+    const ownCandidates = index.candidatesByScope.get(`${card.sourceId}\0${card.productId}\0${card.id}`);
+    if (ownCandidates?.length) continue;
+    const key = lectureKey(card.sourceId, card.startMs, card.endMs);
+    const sameIntervals = index.visibleIntervalsByLecture.get(key) ?? [];
+    const histories = index.historiesByLecture.get(key) ?? [];
+    const sameProductHistories = histories.filter(h => h.productId === card.productId && h.kind === 'historical-analysis' && h.confirmed);
+    const baseState = manualEditBaseline(analysis, card.id, index);
+    if (card.joinedScopeIds?.length) {
+      const partHasHistory = card.joinedScopeIds.some(id => {
+        const part = index.allRangesById.get(id);
+        return part && (Boolean(part.savedResultScopeId) || Boolean(detachedHistory(analysis, part, index)));
+      });
+      if (partHasHistory || histories.length > 0) {
+        try {
+          const input = await reader(root, { sourceId: card.sourceId, productId: card.productId, intervalId: card.id }, false, cache);
+          if (!['shared', 'local'].includes(input.visibility)) {
+            recoveryNotices[card.id] = { code: 'JOINED_LECTURE', message: input.issues?.[0]?.message ?? '连接后的讲解需先读取并核对各原范围的已保存分析，未自动合并套用旧结构。' };
+          }
+        } catch {
+          recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: '连接讲解的部分历史分析记录损坏或无法读取，未自动关联。' };
+        }
+      }
+      continue;
+    }
+    if (card.savedResultScopeId) {
+      if (baseState.edited && (!baseState.baseline || !sameLectureOf(baseState.baseline, card) || baseState.baseline.productId !== card.productId)) {
+        recoveryNotices[card.id] = { code: 'MANUAL_EDIT_CHANGED', message: '该讲解段已修改商品归属或时间范围，未继续沿用原商品的已有话术；恢复原归属与范围后可重新关联。' };
+      }
+      continue;
+    }
+    const restoredLinkId = baseState.edited && baseState.baseline?.savedResultScopeId
+      && sameLectureOf(baseState.baseline, card) && baseState.baseline.productId === card.productId && sameIntervals.length === 1
+      ? baseState.baseline.savedResultScopeId : null;
+    if (restoredLinkId) {
+      try {
+        const input = await reader(root, { sourceId: card.sourceId, productId: card.productId, intervalId: card.id }, false, cache);
+        if (input.visibility === 'shared' && input.context.intervalId === restoredLinkId) {
+          recoveredResults[card.id] = restoredLinkId;
+          continue;
+        }
+        const mapped = noticeFromInput(input);
+        if (mapped) { recoveryNotices[card.id] = mapped; continue; }
+      } catch {
+        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: '关联的原始分析记录无法读取或已损坏，暂未自动关联。' };
+        continue;
+      }
+    }
+    const detached = inspectDetachedHistory(analysis, card, index);
+    if (detached?.status === 'reason') {
+      recoveryNotices[card.id] = { code: detached.code, message: detached.message };
+      continue;
+    }
+    if (detached?.status === 'matched') {
+      try {
+        const input = await reader(root, { sourceId: card.sourceId, productId: card.productId, intervalId: card.id }, false, cache);
+        if (input.visibility === 'shared' && input.context.intervalId === detached.history.id) {
+          recoveredResults[card.id] = detached.history.id;
+        } else {
+          const mapped = noticeFromInput(input);
+          if (mapped) recoveryNotices[card.id] = mapped;
+        }
+      } catch {
+        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: '关联的原始分析记录无法读取或已损坏，暂未自动关联。' };
+      }
+      continue;
+    }
+    if (sameProductHistories.length > 1) {
+      recoveryNotices[card.id] = { code: 'MULTIPLE_HISTORIES', message: '当前商品同时间段存在多份历史分析，未自动覆盖，请核对使用哪一版。' };
+    } else if (sameProductHistories.length === 1) {
+      try {
+        const input = await reader(root, { sourceId: card.sourceId, productId: card.productId, intervalId: card.id }, false, cache);
+        if (input.visibility !== 'shared' && input.visibility !== 'local') {
+          const mapped = noticeFromInput(input);
+          if (mapped) recoveryNotices[card.id] = mapped;
+        }
+      } catch {
+        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: '该时段历史分析或回执文件无法读取，未自动关联。' };
+      }
+    }
+  }
+  return { recoveredResults, recoveryNotices };
+}
+
+/** Read-only display hints, kept outside the editable product document. */
+export async function readRecoveredProductResults(root, analysis, readTranscript = readProductTranscript) {
+  const { recoveredResults } = await readProductRecoveryState(root, analysis, readTranscript);
+  return recoveredResults;
+}
 
 /** Public inputs stay hash-pinned. A completed local result can compose locally, never authorize publication. */
 export function needsProductScopeConfirmation(product, interval) {
@@ -31,40 +340,88 @@ export function needsProductScopeConfirmation(product, interval) {
 }
 
 export function createStructurePlanInputReader({ readAnalysis = readProductAnalysis, readTranscript = readProductTranscript, liveAnalysis } = {}) {
-  return async function readInput(root, request) {
-    const { analysis } = await readAnalysis(root);
+  return async function readInput(root, request, detached = false, cache = createReadCache()) {
+    cache.analysisPromise ??= Promise.resolve(readAnalysis(root));
+    const { analysis } = await cache.analysisPromise;
+    const index = getAnalysisIndex(analysis, cache);
     const source = analysis.sources.find(item => item.id === request?.sourceId);
     if (!source) throw new HttpError(404, '找不到原片');
-    const parent = [...analysis.intervals, ...(analysis.scopes ?? [])].find(item => (!request.joinedParentId || item.id === request.joinedParentId) && item.joinedScopeIds?.includes(request.intervalId));
-    const interval = [...analysis.intervals, ...(analysis.scopes ?? []).filter(item => parent || item.kind === 'historical-analysis')].find(item => item.id === request.intervalId && item.sourceId === source.id && item.productId === request.productId);
-    const live = await read(join(root, '.film', 'live-analysis', `${sharedHash(source.id)}.json`));
-    if (interval?.savedResultScopeId && !live?.analyses?.[interval.id]) {
-      const saved = [...analysis.intervals, ...(analysis.scopes ?? [])].find(r => r.id === interval.savedResultScopeId && r.sourceId === source.id && r.startMs === interval.startMs && r.endMs === interval.endMs);
-      if (!saved || saved.savedResultScopeId) throw new HttpError(409, '原分析关联无效，已有结果保留');
-      return readInput(root, { ...request, intervalId: saved.id, productId: saved.productId });
+    const parent = index.allRanges.find(item => (!request.joinedParentId || item.id === request.joinedParentId) && item.joinedScopeIds?.includes(request.intervalId));
+    const interval = [...(analysis.intervals ?? []), ...(analysis.scopes ?? []).filter(item => parent || item.kind === 'historical-analysis')].find(item => item.id === request.intervalId && item.sourceId === source.id && item.productId === request.productId);
+    const hasStart = request?.startMs !== undefined;
+    const hasEnd = request?.endMs !== undefined;
+    if (hasStart || hasEnd) {
+      if (interval) {
+        const validBound = key => ['number', 'string'].includes(typeof request[key])
+          && String(request[key]).trim() !== '' && Number.isFinite(Number(request[key])) && Number(request[key]) === interval[key];
+        if (!hasStart || !hasEnd || !validBound('startMs') || !validBound('endMs')) {
+          throw new HttpError(409, '商品讲解范围已变化，请刷新当前段；未继续旧范围生成', { code: 'STRUCTURE_SELECTION_CHANGED' });
+        }
+      } else if (analysis.intervals?.some(item => item.id === request.intervalId && item.sourceId === source.id)) {
+        throw new HttpError(409, '商品归属或讲解范围已变化，请刷新当前段；未继续旧范围生成', { code: 'STRUCTURE_SELECTION_CHANGED' });
+      }
     }
-    const product = analysis.products.find(item => item.id === request.productId && item.sourceIds.includes(source.id));
+    const liveResult = await loadLiveAnalysis(root, source.id, cache);
+    const product = index.productsById.get(request.productId)?.sourceIds.includes(source.id) ? index.productsById.get(request.productId) : undefined;
     const context = { sourceId: source.id, productId: request.productId, intervalId: request.intervalId, ...(interval ? bounds(interval) : {}) };
     const unavailable = (code, message, visibility = 'unavailable') => ({ source, context, visibility, issues: [issue(code, message)] });
+    if (liveResult.error) return unavailable('LOCAL_ANALYSIS_CORRUPT', '当前视频的分析状态文件损坏或无法读取，请核对或刷新；原文件已保留');
+    const live = liveResult.data;
+    if (interval?.savedResultScopeId && !live?.analyses?.[interval.id]) {
+      const baseState = manualEditBaseline(analysis, interval.id, index);
+      if (baseState.edited && (!baseState.baseline || !sameLectureOf(baseState.baseline, interval) || baseState.baseline.productId !== interval.productId)) {
+        return unavailable('PUBLIC_BASELINE_REQUIRED', '此讲解曾修改商品归属或范围，不能沿用原商品的旧关联，请核对后重新选择');
+      }
+      const saved = index.allRanges.find(r => r.id === interval.savedResultScopeId && r.sourceId === source.id && r.startMs === interval.startMs && r.endMs === interval.endMs);
+      if (!saved || saved.savedResultScopeId) throw new HttpError(409, '原分析关联无效，已有结果保留');
+      return readInput(root, { ...request, intervalId: saved.id, productId: saved.productId }, detached, cache);
+    }
     if (!interval || !product) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', '请先选择一个已保存的商品讲解段');
     if (needsProductScopeConfirmation(product, interval)) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', '这段讲解的商品归属尚未确认，请核对商品范围；现有话术已保留。' + ((product.review ?? []).filter(note => !note.includes('仅依据转写')).join('；')));
-    if (['startMs', 'endMs'].some(key => Object.hasOwn(request, key) &&
-      (!['number', 'string'].includes(typeof request[key]) || String(request[key]).trim() === '' || !Number.isFinite(Number(request[key])) || Number(request[key]) !== interval[key]))) {
-      throw new HttpError(409, '商品讲解范围已变化，请刷新当前段；未继续旧范围生成');
-    }
     const scope = { ...context, ...bounds(interval) };
-    const hasWholeAnalysis = !!live?.analyses?.[interval.id] || analysis.candidates.some(c => c.sourceId === source.id && c.intervalId === interval.id);
+    const ownIntervalCandidates = index.candidatesByInterval.get(`${source.id}\0${interval.id}`) ?? [];
+    const hasWholeAnalysis = !!live?.analyses?.[interval.id] || ownIntervalCandidates.length > 0;
+    if (!hasWholeAnalysis && !interval.kind && !interval.joinedScopeIds?.length && !interval.savedResultScopeId) {
+      // Reading another machine's result can give it a history ID while the
+      // product card keeps its discovery ID. Only follow one exact, pinned copy.
+      const historical = (analysis.scopes ?? []).filter(s => s.kind === 'historical-analysis' && s.origin === 'shared-historical' && s.confirmed
+        && s.productId === product.id && s.sourceId === source.id && s.startMs === interval.startMs && s.endMs === interval.endMs);
+      const baseState = manualEditBaseline(analysis, interval.id, index);
+      const restoredSaved = !historical.length && baseState.edited && baseState.baseline?.savedResultScopeId
+        && sameLectureOf(baseState.baseline, interval) && baseState.baseline.productId === interval.productId
+        && (index.visibleIntervalsByLecture.get(lectureKey(source.id, interval.startMs, interval.endMs))?.length ?? 0) === 1
+        ? index.allRangesById.get(baseState.baseline.savedResultScopeId) : undefined;
+      const saved = historical.length ? (historical.length === 1 && historical[0])
+        : (restoredSaved && restoredSaved.sourceId === source.id && restoredSaved.startMs === interval.startMs && restoredSaved.endMs === interval.endMs
+          && !restoredSaved.savedResultScopeId && !([...(index.claimedHistoryIds.get(restoredSaved.id) ?? [])].some(id => id !== interval.id))
+          ? restoredSaved : detachedHistory(analysis, interval, index));
+      if (saved) {
+        const entry = live?.analyses?.[saved.id], otherOwner = saved.productId !== product.id;
+        const sha = entry?.sharedRef?.sha256;
+        const restoredFromExplicit = !historical.length && saved === restoredSaved;
+        if (!saved.savedResultScopeId && (restoredFromExplicit || entry?.status === 'complete' && (sha || entry.historicalRef?.sha256))
+          && (!otherOwner || restoredFromExplicit || hex.test(sha ?? '') && entry.currentRunId === `historical-${sha}` && entry.historicalRef?.sha256 === sha)
+          && (index.candidatesByScope.get(`${source.id}\0${saved.productId}\0${saved.id}`)?.length ?? 0) > 0) {
+          const original = await readInput(root, { ...request, intervalId: saved.id, productId: saved.productId }, otherOwner && !restoredFromExplicit, cache);
+          if (original.visibility === 'shared') return original;
+          if (!restoredFromExplicit && (original.visibility === 'private' || otherOwner)) return original;
+        }
+      }
+    }
     if (interval.joinedScopeIds?.length && !hasWholeAnalysis) {
       const parts = await Promise.all(interval.joinedScopeIds.map(intervalId => {
-        const part = [...analysis.intervals, ...(analysis.scopes ?? [])].find(item => item.id === intervalId);
-        return readInput(root, { sourceId: source.id, productId: part?.productId, intervalId, joinedParentId: interval.id });
+        const part = index.allRangesById.get(intervalId);
+        return readInput(root, { sourceId: source.id, productId: part?.productId, intervalId, joinedParentId: interval.id }, false, cache);
       }));
       const unavailablePart = parts.find(part => !['local', 'shared'].includes(part.visibility) || !part.engineInput);
       if (unavailablePart) return unavailable('JOINED_ANALYSIS_REQUIRED', `连接讲解中的原范围尚未完成或无法核验：${unavailablePart.issues?.map(item => item.message).join('；') || '请先核对'}；不会重新提交已有结果`);
       if (interval.analysisRevision && sharedHash(parts.map(part => part.analysisVersion)) !== interval.analysisRevision) return unavailable('PUBLIC_BASELINE_INVALID', '已有拼结构绑定的原分析版本已变化，请核对；没有重新生成');
       let selected, transcript;
-      try { transcript = await readTranscript(root, source); selected = productTranscriptRange(transcript, scope, source.durationMs); }
-      catch { return unavailable('TRANSCRIPT_REQUIRED', '连接讲解的字幕或来源待核对，不能确认完整原话'); }
+      try {
+        if (!cache.transcriptBySource.has(source.id)) cache.transcriptBySource.set(source.id, readTranscript(root, source));
+        transcript = await cache.transcriptBySource.get(source.id);
+        selected = productTranscriptRange(transcript, scope, source.durationMs);
+      } catch { return unavailable('TRANSCRIPT_REQUIRED', '连接讲解的字幕或来源待核对，不能确认完整原话'); }
       const allCandidates = parts.flatMap(part => part.engineInput.candidates);
       if (new Set(allCandidates.map(item => item.id)).size !== allCandidates.length) return unavailable('JOINED_CANDIDATE_CONFLICT', '连接讲解的原话身份重复，请先核对；已有结果未更改');
       const entries = parts.flatMap(part => part.engineInput.semanticReview?.entries ?? []);
@@ -87,27 +444,34 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
         engineInput: { sourceIdentity: sharedHash(parts.map(part => part.engineInput.sourceIdentity)), scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: allCandidates, cues: selected.segments, cueIndices: selected.cueIndices, semanticReview, ...(analysisIssues.length ? { analysisIssues } : {}) },
         localCandidateIds: Object.assign({}, ...parts.map(part => part.localCandidateIds)), issues: [] };
     }
-    const candidates = analysis.candidates.filter(item => item.sourceId === source.id && item.productId === product.id && item.intervalId === interval.id);
-    const liveRef = live?.analyses?.[interval.id]?.sharedRef?.sha256;
-    const dir = join(root, '.film', 'shared-analysis');
-    const names = await readdir(dir).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+    const candidates = index.candidatesByScope.get(`${source.id}\0${product.id}\0${interval.id}`) ?? [];
+    const entry = live?.analyses?.[interval.id];
+    const liveRef = entry?.sharedRef?.sha256 ?? (interval.kind === 'historical-analysis' ? entry?.historicalRef?.sha256 : undefined);
+    const { byLecture, corruptFiles } = await loadSharedReceipts(root, cache);
+    const lectureEntries = byLecture.get(lectureKey(source.id, scope.startMs, scope.endMs)) ?? [];
     const matches = [];
-    for (const name of names.filter(name => /^[a-f0-9]{64}\.json$/.test(name))) {
-      const record = await read(join(dir, name));
-      for (const saved of [record, ...(record?.previousVersions ?? []).map(version => ({ ...version, sourceId: record.sourceId, status: 'complete' }))]) {
-        const snapshot = saved?.snapshot;
-        if (saved?.sourceId !== source.id || saved.status !== 'complete' || snapshot?.action !== 'analysis' || snapshot.scope?.startMs !== scope.startMs || snapshot.scope?.endMs !== scope.endMs) continue;
-        const ownScope = saved.descriptor?.localScope;
-        if (!(liveRef === saved.result?.sha256 || ownScope?.intervalId === interval.id && ownScope?.productId === product.id)) continue;
-        if (!saved.result || sharedHash(snapshot) !== saved.result.sha256 || snapshot.taskKey !== saved.descriptor?.taskKey || snapshot.sourceIdentity !== saved.descriptor?.sourceIdentity) return unavailable('PUBLIC_BASELINE_INVALID', '公共话术底稿校验失败，不能生成或覆盖已有结果');
-        if (!matches.some(item => item.result.sha256 === saved.result.sha256)) matches.push(saved);
+    for (const item of lectureEntries) {
+      const saved = item.saved;
+      const ownScope = saved.descriptor?.localScope;
+      if (detached && (item.sha !== liveRef || ownScope || !item.validDetachedSnapshot)) {
+        return unavailable('PUBLIC_BASELINE_REQUIRED', '此讲解的原始结果归属或版本需要核对，请查看已有分析记录');
       }
+      if (!(liveRef === item.sha || ownScope?.intervalId === interval.id && ownScope?.productId === product.id)) continue;
+      if (!item.validIntegrity) return unavailable('PUBLIC_BASELINE_INVALID', '公共话术底稿校验失败，不能生成或覆盖已有结果');
+      if (!matches.some(existing => existing.result.sha256 === item.sha)) matches.push(saved);
     }
     const pinned = liveRef ? matches.filter(item => item.result.sha256 === liveRef) : matches;
-    if (pinned.length > 1 || liveRef && !pinned.length) return unavailable('PUBLIC_BASELINE_REQUIRED', pinned.length ? '此讲解段有多个公共版本，需先固定要使用的版本' : '此讲解段绑定的公共话术底稿暂不可读取，请恢复已有结果');
+    if (pinned.length > 1 || liveRef && !pinned.length) {
+      const corrupt = liveRef && !pinned.length && corruptFiles.some(c => c.sha256 === liveRef || c.sourceId === source.id || !c.sourceId);
+      if (corrupt) return unavailable('PUBLIC_BASELINE_CORRUPT', '此讲解段绑定的公共话术底稿文件损坏或无法读取，请检查回执文件');
+      return unavailable('PUBLIC_BASELINE_REQUIRED', pinned.length ? '此讲解段有多个公共版本，需先固定要使用的版本' : '此讲解段绑定的公共话术底稿暂不可读取，请恢复已有结果');
+    }
     let transcript, selected;
-    try { transcript = await readTranscript(root, source); selected = productTranscriptRange(transcript, scope, source.durationMs); }
-    catch { return unavailable('TRANSCRIPT_REQUIRED', '本段原始字幕或来源待核对，不能确认完整原话'); }
+    try {
+      if (!cache.transcriptBySource.has(source.id)) cache.transcriptBySource.set(source.id, readTranscript(root, source));
+      transcript = await cache.transcriptBySource.get(source.id);
+      selected = productTranscriptRange(transcript, scope, source.durationMs);
+    } catch { return unavailable('TRANSCRIPT_REQUIRED', '本段原始字幕或来源待核对，不能确认完整原话'); }
     let baseline = pinned[0];
     const visibility = baseline ? 'shared' : 'local';
     if (!baseline) {

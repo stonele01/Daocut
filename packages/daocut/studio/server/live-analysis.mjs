@@ -705,7 +705,8 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const committed = await updateProductAnalysis(root, data => {
         if (hash(canonical(data)) !== expectedHash) throw new HttpError(409, '本机商品在导入期间已修改，请重试；未覆盖修改');
         if (existing) return data;
-        const layoutCompatibility = data.sharedLayouts?.[sourceId] ? { sharedLayoutHidden: true } : {};
+        const layout = data.sharedLayouts?.[sourceId];
+        const layoutCompatibility = layout && !layout.keepLocalRanges ? { sharedLayoutHidden: true } : {};
         if (!productId) data.products.push({ id: localProductId, name: productName.trim(), sourceIds: [sourceId], ...layoutCompatibility });
         data.scopes ??= [];
         data.scopes.push({ id: scopeId, sourceId, productId: localProductId, ...scope, kind: 'historical-analysis', origin: 'shared-historical', confirmed: true, label: '历史话术原始分析范围', ...(!productId && original ? { originalScopeId: original.id } : {}), ...layoutCompatibility });

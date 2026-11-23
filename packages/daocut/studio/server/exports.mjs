@@ -73,7 +73,7 @@ import { FILM_FILE, clipFade, clipSpan, filmHtml, fittedFade, kindOf, pictureRec
 import { layerBlocks, rowBadges, trackKind } from './track-layout.mjs';
 import { fcpxmlDocument } from './fcpxml.mjs';
 import { NLE_FPS, nleFps, planNleTimeline, probeSource, soundStem, xmemlDocument } from './nle.mjs';
-import { draftsRoot, jianyingDraft } from './jianying.mjs';
+import { cacheRoot, draftsRoot, jianyingDraft } from './jianying.mjs';
 import { slidesPdf, writePptx } from './slides.mjs';
 import { subtitlesForExport } from './captions.mjs';
 import { filmSubtitleCuesInRange, filmSubtitleShown, filmSubtitleSrt, filmSubtitleTranscript, filmSubtitleVtt } from './film-subtitle.mjs';
@@ -145,7 +145,9 @@ export async function exportCapabilities() {
 
 /** 剪映's or CapCut's drafts folder on this computer, or null. @param {'jianying' | 'capcut'} app */
 const defaultDrafts = (app) => draftsRoot(app, { home: homedir(), localAppData: process.env.LOCALAPPDATA, exists: existsSync });
-export { defaultDrafts as installedDraftsFolder };
+/** 剪映's or CapCut's cache folder on this computer, or null. @param {'jianying' | 'capcut'} app */
+const defaultCache = (app) => cacheRoot(app, { home: homedir(), localAppData: process.env.LOCALAPPDATA, exists: existsSync });
+export { defaultDrafts as installedDraftsFolder, defaultCache as installedCacheFolder };
 /** Which of 剪映 and CapCut are on this computer (their drafts folders are there): an editing project goes into its drafts. */
 export const draftApps = () => ({ jianying: Boolean(defaultDrafts('jianying')), capcut: Boolean(defaultDrafts('capcut')) });
 

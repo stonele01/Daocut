@@ -25,20 +25,80 @@
  *     lists none of them and finds a video by nothing but its path.
  */
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { readdir as fsReaddir, stat as fsStat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 
 /**
  * @typedef {import('./nle.mjs').NleTimeline} NleTimeline
  * @typedef {import('./nle.mjs').NleClip} NleClip
  * @typedef {import('./nle.mjs').NleFile} NleFile
- * @typedef {{ text: string, startMs: number, durMs: number }} JianyingCue
+ * @typedef {{ text: string, startMs: number, durMs: number, startSec?: number, endSec?: number, boundsSec?: readonly [number, number] }} JianyingCue
  */
 
 /** @typedef {'jianying' | 'capcut'} DraftApp */
 
 /** Each app's folder, in Movies on a Mac and in the local app data on Windows. */
 const APP_FOLDER = /** @type {Record<DraftApp, string>} */ ({ jianying: 'JianyingPro', capcut: 'CapCut' });
+
+/** @type {Map<string, { mtimeMs: number, size: number, values: Record<string, string> }>} */
+const globalSettingCache = new Map();
+/** @type {Map<string, { mtimeMs: number, cachedAt: number, entries: { name: string, path: string, isDirectory: boolean, isFile: boolean }[] }>} */
+const dirScanCache = new Map();
+/** @type {WeakMap<typeof dirScanCache, number>} */
+const dirCacheEpochs = new WeakMap();
+/** @type {WeakMap<typeof dirScanCache, Map<string, Promise<{ name: string, path: string, isDirectory: boolean, isFile: boolean }[]>>>} */
+const dirScanInFlight = new WeakMap();
+
+export function clearJianyingCache() {
+  globalSettingCache.clear();
+  dirScanCache.clear();
+  dirScanInFlight.delete(dirScanCache);
+  dirCacheEpochs.set(dirScanCache, (dirCacheEpochs.get(dirScanCache) ?? 0) + 1);
+}
+
+/** @param {DraftApp} app @param {{ platform?: NodeJS.Platform, home: string, localAppData?: string }} where */
+function userDataRoot(app, { platform = process.platform, home, localAppData }) {
+  const base = platform === 'darwin' ? join(home, 'Movies') : platform === 'win32' ? localAppData ?? join(home, 'AppData', 'Local') : null;
+  if (!base || !APP_FOLDER[app]) return null;
+  return join(base, APP_FOLDER[app], 'User Data');
+}
+
+/** @param {string} raw @returns {Record<string, string>} */
+function parseGlobalSettings(raw) {
+  /** @type {Record<string, string>} */
+  const values = {};
+  for (const line of raw.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+      val = val.slice(1, -1).trim();
+    }
+    if (key && val) values[key] = val;
+  }
+  return values;
+}
+
+/** @param {string} userDir @param {string} key @param {(path: string) => string} [read] */
+function readGlobalSetting(userDir, key, read) {
+  const settingsPath = join(userDir, 'Config', 'globalSetting');
+  try {
+    if (read) return parseGlobalSettings(read(settingsPath))[key] ?? null;
+    const info = statSync(settingsPath);
+    const cached = globalSettingCache.get(settingsPath);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      return cached.values[key] ?? null;
+    }
+    const values = parseGlobalSettings(readFileSync(settingsPath, 'utf8'));
+    globalSettingCache.set(settingsPath, { mtimeMs: info.mtimeMs, size: info.size, values });
+    return values[key] ?? null;
+  } catch {
+    if (!read) globalSettingCache.delete(settingsPath);
+    return null;
+  }
+}
 
 /**
  * Where 剪映 or CapCut keeps its drafts: the folder its Settings › Drafts location names (`currentCustomDraftPath` in
@@ -47,16 +107,79 @@ const APP_FOLDER = /** @type {Record<DraftApp, string>} */ ({ jianying: 'Jianyin
  * @param {DraftApp} app
  * @param {{ platform?: NodeJS.Platform, home: string, localAppData?: string, exists: (path: string) => boolean, read?: (path: string) => string }} where
  */
-export function draftsRoot(app, { platform = process.platform, home, localAppData, exists, read = (path) => readFileSync(path, 'utf8') }) {
-  const base = platform === 'darwin' ? join(home, 'Movies') : platform === 'win32' ? localAppData ?? join(home, 'AppData', 'Local') : null;
-  if (!base) return null;
-  const user = join(base, APP_FOLDER[app], 'User Data');
-  let chosen = null;
-  try {
-    chosen = /^currentCustomDraftPath=(.+)$/m.exec(read(join(user, 'Config', 'globalSetting')))?.[1].trim() || null;
-  } catch { /* the app has saved no settings yet */ }
+export function draftsRoot(app, { platform = process.platform, home, localAppData, exists, read }) {
+  const user = userDataRoot(app, { platform, home, localAppData });
+  if (!user) return null;
+  const chosen = readGlobalSetting(user, 'currentCustomDraftPath', read);
   for (const dir of [chosen, join(user, 'Projects', 'com.lveditor.draft')]) if (dir && exists(dir)) return dir;
   return null;
+}
+
+/**
+ * Where 剪映 or CapCut keeps its cache (`currentCachePath` in `User Data/Config/globalSetting`, supporting custom
+ * drive letters, else `User Data/Cache`). Returns the first existing directory, else null.
+ * @param {DraftApp} app
+ * @param {{ platform?: NodeJS.Platform, home: string, localAppData?: string, exists: (path: string) => boolean, read?: (path: string) => string }} where
+ */
+export function cacheRoot(app, { platform = process.platform, home, localAppData, exists, read }) {
+  const user = userDataRoot(app, { platform, home, localAppData });
+  if (!user) return null;
+  const chosen = readGlobalSetting(user, 'currentCachePath', read);
+  for (const dir of [chosen, join(user, 'Cache')]) if (dir && exists(dir)) return dir;
+  return null;
+}
+
+/**
+ * Asynchronous directory scan with mtime + TTL memoization so repeated resource lookups never stall the main thread.
+ * @param {string} dir
+ * @param {{ ttlMs?: number, readdir?: typeof fsReaddir, stat?: typeof fsStat, now?: () => number, cache?: typeof dirScanCache }} [options]
+ */
+export async function scanJianyingDir(dir, { ttlMs = 15_000, readdir = fsReaddir, stat = fsStat, now = Date.now, cache = dirScanCache } = {}) {
+  const resolved = resolve(dir);
+  let inFlight = dirScanInFlight.get(cache);
+  if (!inFlight) { inFlight = new Map(); dirScanInFlight.set(cache, inFlight); }
+  const pending = inFlight.get(resolved);
+  if (pending) return [...(await pending)];
+  const startEpoch = dirCacheEpochs.get(cache) ?? 0;
+  const isCurrentEpoch = () => (dirCacheEpochs.get(cache) ?? 0) === startEpoch;
+  const task = (async () => {
+    let info;
+    try {
+      info = await stat(resolved);
+      if (!info.isDirectory()) {
+        if (isCurrentEpoch()) cache.delete(resolved);
+        return [];
+      }
+    } catch {
+      if (isCurrentEpoch()) cache.delete(resolved);
+      return [];
+    }
+    const currentTime = now();
+    const cached = isCurrentEpoch() ? cache.get(resolved) : undefined;
+    if (cached && cached.mtimeMs === info.mtimeMs && (currentTime - cached.cachedAt) < ttlMs) {
+      return cached.entries;
+    }
+    try {
+      const raw = await readdir(resolved, { withFileTypes: true });
+      const entries = raw.map((entry) => ({
+        name: entry.name,
+        path: join(resolved, entry.name),
+        isDirectory: entry.isDirectory(),
+        isFile: entry.isFile(),
+      }));
+      if (isCurrentEpoch()) cache.set(resolved, { mtimeMs: info.mtimeMs, cachedAt: currentTime, entries });
+      return entries;
+    } catch {
+      if (isCurrentEpoch()) cache.delete(resolved);
+      return [];
+    }
+  })();
+  inFlight.set(resolved, task);
+  try {
+    return [...(await task)];
+  } finally {
+    if (inFlight.get(resolved) === task) inFlight.delete(resolved);
+  }
 }
 
 /** 剪映 ids: 32 hex digits for materials and clips, an upper-case UUID for the draft. */
@@ -233,34 +356,56 @@ export function jianyingDraft(timeline, opts) {
   }
 
   /* subtitles: a text track over everything */
-  const cues = (opts.cues ?? []).filter((c) => c.text.trim() && c.durMs > 0);
-  if (cues.length) {
+  const rawCues = (opts.cues ?? []).filter((c) => c.text.trim()
+    && (Number.isFinite(c.startSec) && Number.isFinite(c.endSec) ? /** @type {number} */ (c.endSec) > /** @type {number} */ (c.startSec) : c.durMs > 0));
+  if (rawCues.length) {
     const index = renderIndex++;
-    const frame = (/** @type {number} */ ms) => Math.round((ms / 1000) * fps);
-    tracks.push({
-      attribute: 0, flag: 0, id: hex(), is_default_name: false, name: 'Subtitles', type: 'text',
-      segments: cues.map((cue) => {
-        const id = hex();
-        const text = cue.text.trim();
-        materials.texts.push({
-          id, type: 'text', typesetting: 0, alignment: 1, letter_spacing: 0, line_spacing: 0.02, line_feed: 1,
-          line_max_width: 0.82, force_apply_line_max_width: false, check_flag: 15, global_alpha: 1,
-          content: JSON.stringify({
-            styles: [{
-              fill: { alpha: 1, content: { render_type: 'solid', solid: { alpha: 1, color: [1, 1, 1] } } },
-              range: [0, [...text].length], size: 6, bold: false, italic: false, underline: false,
-              strokes: [{ content: { render_type: 'solid', solid: { alpha: 1, color: [0, 0, 0] } }, width: 0.08 }],
-            }],
-            text,
-          }),
-        });
-        const from = frame(cue.startMs), to = Math.max(from + 1, frame(cue.startMs + cue.durMs));
-        return segment({
-          material_id: id, target_timerange: span(from, to), source_timerange: null, extra_material_refs: [],
-          clip: clipSettings(1, 0, -0.8), uniform_scale: { on: true, value: 1 }, render_index: index,
-        });
-      }),
-    });
+    const segments = [];
+    let prevTo = 0;
+    for (const cue of rawCues) {
+      const startSec = Number.isFinite(cue.startSec) ? /** @type {number} */ (cue.startSec) : cue.startMs / 1000;
+      const endSec = Number.isFinite(cue.endSec) ? /** @type {number} */ (cue.endSec) : (cue.startMs + cue.durMs) / 1000;
+      const bounds = Array.isArray(cue.boundsSec) && cue.boundsSec.length === 2
+        && Number.isFinite(cue.boundsSec[0]) && Number.isFinite(cue.boundsSec[1])
+        ? cue.boundsSec : null;
+      const minFrame = bounds ? Math.max(0, Math.ceil(bounds[0] * fps - 1e-9)) : 0;
+      const maxFrame = bounds
+        ? Math.min(timeline.durationFrames, Math.floor(bounds[1] * fps + 1e-9))
+        : Infinity;
+      if (bounds && maxFrame <= minFrame) continue;
+      const from = Math.max(minFrame, bounds ? prevTo : 0, Math.round(startSec * fps));
+      let to = Math.min(maxFrame, Math.round(endSec * fps));
+      if (to <= from) {
+        if (bounds && from < maxFrame) to = from + 1;
+        else if (!bounds) to = from + 1;
+        else continue;
+      }
+      if (bounds) prevTo = to;
+      const id = hex();
+      const text = cue.text.trim();
+      materials.texts.push({
+        id, type: 'text', typesetting: 0, alignment: 1, letter_spacing: 0, line_spacing: 0.02, line_feed: 1,
+        line_max_width: 0.82, force_apply_line_max_width: false, check_flag: 15, global_alpha: 1,
+        content: JSON.stringify({
+          styles: [{
+            fill: { alpha: 1, content: { render_type: 'solid', solid: { alpha: 1, color: [1, 1, 1] } } },
+            range: [0, [...text].length], size: 6, bold: false, italic: false, underline: false,
+            strokes: [{ content: { render_type: 'solid', solid: { alpha: 1, color: [0, 0, 0] } }, width: 0.08 }],
+          }],
+          text,
+        }),
+      });
+      segments.push(segment({
+        material_id: id, target_timerange: span(from, to), source_timerange: null, extra_material_refs: [],
+        clip: clipSettings(1, 0, -0.8), uniform_scale: { on: true, value: 1 }, render_index: index,
+      }));
+    }
+    if (segments.length) {
+      tracks.push({
+        attribute: 0, flag: 0, id: hex(), is_default_name: false, name: 'Subtitles', type: 'text',
+        segments,
+      });
+    }
   }
 
   const duration = us(timeline.durationFrames);

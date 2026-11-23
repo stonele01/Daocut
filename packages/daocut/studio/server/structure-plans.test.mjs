@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSharedAnalysis, sharedHash } from './shared-analysis.mjs';
-import { createStructurePlans, createStructurePlanInputReader } from './structure-plans.mjs';
+import { createStructurePlans, createStructurePlanInputReader, readRecoveredProductResults } from './structure-plans.mjs';
+import { readProductAnalysis as readCard, productResultCandidates, savedStructureRange, structureRequestRange, visibleProducts } from '../ui/src/lib/product-analysis.ts';
 import { importSharedProductTranscript } from './product-transcription.mjs';
 import { analyzeTextStructure } from './text-structure.mjs';
 import { ensureStructureDraft } from './structure-drafts.mjs';
@@ -68,6 +69,89 @@ async function fixture(t, { publicSemantics = true, confirmedDependencies = true
   const make = (index, extra = {}) => createStructurePlans({ sharedAnalysis: stores[index], readInput, inspectInput, compose, rulesVersion: 'test-rules-v1', ...extra });
   return { roots, source, scope, analysis, cues, semanticReview, original, stores, options, coord, make, readInput, calls: () => calls, failPublication: value => { failPublication = value; }, request: { sourceId: source.id, productId: scope.productId, intervalId: scope.intervalId } };
 }
+
+test('a named product reads its unique exact shared historical analysis with no model request', async t => {
+  const f = await fixture(t), root = f.roots[1];
+  const record = JSON.parse(await readFile(join(root, '.film/shared-analysis', f.original.taskKey + '.json'), 'utf8'));
+  const original = f.analysis.intervals[0], history = { ...original, id: 'saved-history', kind: 'historical-analysis', origin: 'shared-historical', confirmed: true };
+  const current = { ...original, id: 'named-card' }, request = { ...f.request, intervalId: current.id };
+  const data = { ...f.analysis, intervals: [current], scopes: [history], candidates: f.analysis.candidates.map(c => ({ ...c, intervalId: history.id })) };
+  const live = join(root, '.film/live-analysis');
+  await mkdir(live, { recursive: true });
+  await writeFile(join(live, sharedHash(f.source.id) + '.json'), JSON.stringify({ analyses: { [history.id]: { status: 'complete', historicalRef: record.result } } }));
+  const read = createStructurePlanInputReader({ readAnalysis: () => ({ analysis: data }) });
+  const normal = await read(root, request), old = await read(root, { ...request, intervalId: history.id });
+  assert.equal(normal.visibility, 'shared');
+  assert.equal(normal.analysisVersion, old.analysisVersion);
+  assert.deepEqual(normal.engineInput, old.engineInput);
+  const changed = async change => {
+    const clone = structuredClone(data); change(clone);
+    return createStructurePlanInputReader({ readAnalysis: () => ({ analysis: clone }) })(root, request);
+  };
+  for (const change of [
+    a => { a.intervals[0].endMs--; },
+    a => { a.scopes.push({ ...history, id: 'second-history' }); },
+    a => { a.scopes[0].productId = 'other'; },
+    a => { a.candidates.push({ ...a.candidates[0], id: 'private', intervalId: current.id }); },
+  ]) assert.notEqual((await changed(change)).visibility, 'shared');
+  assert.equal(f.calls(), 0);
+});
+
+test('a shared-layout card reads an unassigned workflow result without changing the project or its plan identity', async t => {
+  const f = await fixture(t), root = f.roots[1];
+  const file = join(root, '.film/shared-analysis', f.original.taskKey + '.json');
+  const record = JSON.parse(await readFile(file));
+  delete record.descriptor.localScope; // Catalog import on a second computer.
+  await writeFile(file, JSON.stringify(record));
+  const card = { ...f.analysis.intervals[0], id: 'layout-card', sharedOriginalId: 'original-card', scopeStatus: 'confirmed' };
+  const history = { ...f.analysis.intervals[0], id: 'saved', productId: 'pending', kind: 'historical-analysis', origin: 'shared-historical', confirmed: true, sharedLayoutHidden: true };
+  const data = { ...f.analysis, intervals: [card], scopes: [history], sharedLayouts: { source: { rangeIds: [card.id], productIds: [card.productId] } },
+    products: [...f.analysis.products, { id: 'pending', sourceIds: ['source'], name: '已有话术（商品待核对） 0–120秒', sharedLayoutHidden: true }],
+    candidates: f.analysis.candidates.map(c => ({ ...c, intervalId: history.id, productId: history.productId })) };
+  const journal = { analyses: { saved: { status: 'complete', historicalRef: record.result, sharedRef: record.result, currentRunId: 'historical-' + record.result.sha256 } } };
+  const live = join(root, '.film/live-analysis');
+  await mkdir(live, { recursive: true });
+  const saveJournal = value => writeFile(join(live, sharedHash('source') + '.json'), JSON.stringify(value));
+  await saveJournal(journal);
+  const request = { ...f.request, intervalId: card.id };
+  const planInput = a => createStructurePlanInputReader({ readAnalysis: () => ({ analysis: a }) })(root, request);
+  const original = await createStructurePlanInputReader({ readAnalysis: () => ({ analysis: data }) })(root, { ...request, productId: history.productId, intervalId: history.id });
+  assert.equal(original.visibility, 'shared');
+  assert.deepEqual(await planInput(data), original);
+  const recoveredResults = await readRecoveredProductResults(root, data);
+  assert.deepEqual(recoveredResults, { [card.id]: history.id });
+  globalThis.fetch.mock.mockImplementation(() => Response.json({ analysis: data, history: null, recoveredResults }));
+  const { analysis } = await readCard('project');
+  assert.deepEqual(visibleProducts(analysis).map(p => p.id), [card.productId]);
+  assert.deepEqual(productResultCandidates(analysis, card.productId), data.candidates);
+  assert.equal(savedStructureRange(analysis, analysis.intervals[0]).id, history.id);
+  assert.equal(structureRequestRange(analysis, analysis.intervals[0]).id, card.id, 'the server must recheck the current card when the panel stays open');
+  assert.deepEqual(JSON.parse(JSON.stringify(analysis)), data, 'derived links must not enter manual saves or the shared layout');
+  for (const change of [
+    a => { a.intervals[0].startMs++; },
+    a => { a.intervals[0].scopeStatus = 'uncertain'; },
+    a => { a.intervals.push({ ...card, id: 'other-display' }); },
+    a => { a.sharedLayouts.source.rangeIds = []; },
+    a => { a.sharedLayouts.source.productIds = []; },
+    a => { a.manualEdits = [{ action: 'manual-save', before: { intervals: [{ ...card, productId: 'previous-owner' }] } }]; },
+    a => { a.scopes.push({ ...history, id: 'second' }); },
+    a => { a.scopes[0].originalScopeId = 'other'; },
+    a => { a.products[1].name = '另一个商品'; },
+    a => { a.candidates[0].text = '个人修正'; },
+    a => { a.candidates.push({ ...a.candidates[0], id: 'new', intervalId: card.id, productId: card.productId }); },
+  ]) {
+    const changed = structuredClone(data); change(changed);
+    assert.deepEqual(await readRecoveredProductResults(root, changed), {});
+    assert.notEqual((await planInput(changed)).visibility, 'shared');
+  }
+  await saveJournal({ analyses: { ...journal.analyses, [card.id]: { status: 'running' } } });
+  assert.deepEqual(await readRecoveredProductResults(root, data), {});
+  await saveJournal(journal);
+  await writeFile(file, JSON.stringify({ ...record, previousVersions: [{ ...record, result: { sha256: 'f'.repeat(64) } }] }));
+  assert.deepEqual(await readRecoveredProductResults(root, data), {}, 'a second receipt must not select a version by time alone');
+  await writeFile(file, JSON.stringify({ ...record, previousVersions: {} }));
+  assert.deepEqual(await readRecoveredProductResults(root, data), {}, 'damaged optional history leaves the product editor accessible');
+});
 
 test('public input reader verifies fixed analysis input and refuses private edits without publishing them', async t => {
   const f = await fixture(t);

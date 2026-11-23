@@ -42,18 +42,55 @@ export async function exportProductLayout(root, sourceId, analysis) {
   return { layout, links };
 }
 
-export function applyProductLayout(analysis, sourceId, document, live) {
+function resultTargets(analysis, sourceId, document, live) {
+  const all = ranges(analysis);
+  const target = new Map();
+  for (const [id, sha] of Object.entries(document.links)) {
+    const original = ranges(document.layout).find(r => r.id === id);
+    const matched = all.filter(r => {
+      const result = live?.analyses?.[r.id];
+      return original && r.sourceId === sourceId && r.startMs === original.startMs && r.endMs === original.endMs
+        && typeof sha === 'string' && (result?.sharedRef?.sha256 ?? result?.historicalRef?.sha256) === sha;
+    });
+    const matches = matched.filter(r => !r.originalScopeId || !matched.some(o => o.id === r.originalScopeId));
+    if (matches.length !== 1) throw failure(`原分析 ${id} 尚未完整读取`);
+    target.set(id, matches[0].id);
+  }
+  return target;
+}
+
+export function applyProductLayout(analysis, sourceId, document, live, { keepLocal = false } = {}) {
   validateProductAnalysis(document.layout);
   const next = structuredClone(analysis);
   const prefix = id => `layout-${sharedHash([sourceId, document.revision, id])}`;
   const all = ranges(next);
-  const target = new Map();
-  for (const [id, sha] of Object.entries(document.links)) {
-    const matched = all.filter(r => r.sourceId === sourceId && [live?.analyses?.[r.id]?.sharedRef?.sha256, live?.analyses?.[r.id]?.historicalRef?.sha256].includes(sha));
-    const matches = matched.filter(r => !r.originalScopeId || !matched.some(o => o.id === r.originalScopeId));
-    const original = ranges(document.layout).find(r => r.id === id);
-    if (matches.length !== 1 || !original || matches[0].startMs !== original.startMs || matches[0].endMs !== original.endMs) throw failure(`原分析 ${id} 尚未完整读取`);
-    target.set(id, matches[0].id);
+  const target = resultTargets(next, sourceId, document, live);
+  if (keepLocal) {
+    const followed = {};
+    const previouslyFollowed = analysis.sharedLayouts?.[sourceId]?.followed ?? {};
+    const localRanges = all.filter(r => r.sourceId === sourceId && !r.sharedLayoutHidden && !r.originalScopeId);
+    for (const display of localRanges) {
+      const id = display.sharedOriginalId ?? display.id;
+      const saved = target.get(id);
+      const wasFollowed = Boolean(display.savedResultScopeId && display.savedResultScopeId === previouslyFollowed[display.id]);
+      if (display.savedResultScopeId && !wasFollowed) continue;
+      if (!saved || saved === display.id || live?.analyses?.[display.id] || next.candidates.some(c => c.intervalId === display.id)) {
+        if (wasFollowed) delete display.savedResultScopeId;
+        continue;
+      }
+      const incoming = ranges(document.layout).find(r => r.id === id);
+      const product = next.products.find(p => p.id === display.productId);
+      if (incoming && product && incoming.productId === (product.sharedOriginalId ?? product.id)
+        && incoming.startMs === display.startMs && incoming.endMs === display.endMs) {
+        display.savedResultScopeId = saved;
+        followed[display.id] = saved;
+      } else if (wasFollowed) {
+        delete display.savedResultScopeId;
+      }
+    }
+    // A separate personal cut can read shared results, but cannot replace the team's default on refresh/save.
+    next.sharedLayouts = { ...next.sharedLayouts, [sourceId]: { revision: document.revision, followed } };
+    return next;
   }
   // Retain every old scope and its owner; private drafts continue referencing them.
   // Keep earlier display IDs too: a private composed draft can reference a
@@ -96,11 +133,12 @@ export function applyProductLayout(analysis, sourceId, document, live) {
 
 export function createSharedProductLayout({ shared, probeSource } = {}) {
   const active = new Map();
-  async function operation(root, sourceId, { publish = false } = {}) {
+  async function operation(root, sourceId, { publish, receipt }) {
     let { analysis } = await readProductAnalysis(root);
     const source = analysis.sources.find(s => s.id === sourceId);
     const journal = await read(join(root, '.film/live-analysis', `${sharedHash(sourceId)}.json`));
-    const associated = associateOriginalAnalyses(analysis, sourceId, journal, await readOriginalAnalysisReceipts(root, sourceId));
+    const records = await readOriginalAnalysisReceipts(root, sourceId);
+    const associated = associateOriginalAnalyses(analysis, sourceId, journal, records);
     if (sharedHash(associated) !== sharedHash(analysis)) {
       const saved = await updateProductAnalysis(root, current => {
         if (sharedHash(current) !== sharedHash(analysis)) throw failure('读取期间工程已修改');
@@ -113,16 +151,18 @@ export function createSharedProductLayout({ shared, probeSource } = {}) {
     if (!location) return { analysis };
     const file = join(location.directory, 'current.json'), current = await read(file);
     if (current && (current.version !== 1 || current.sourceIdentity !== location.sourceIdentity || current.revision !== sharedHash({ layout: current.layout, links: current.links }))) throw failure('共享关联校验失败');
-    if (publish) {
+    const base = analysis.sharedLayouts?.[sourceId];
+    const localRevision = base?.revision ?? receipt?.revision;
+    if (current && base?.keepLocalRanges && base.revision === current.revision) return { analysis, revision: current.revision };
+    if (publish && (!current || localRevision === current.revision)) {
       if (!analysis.products.some(p => p.sourceIds.includes(sourceId))) return { analysis };
       const payload = await exportProductLayout(root, sourceId, analysis), revision = sharedHash(payload);
       if (revision === current?.revision) return { analysis, revision };
-      const localRevision = analysis.sharedLayouts?.[sourceId]?.revision;
-      if (current && current.author !== identity(root, sourceId) && localRevision !== current.revision) throw failure('共享关联已有更新，请先读取最新工程');
       await mkdir(location.directory, { recursive: true });
       const lock = join(location.directory, 'write-lock');
       try { await mkdir(lock); } catch (e) { if (e.code === 'EEXIST') throw failure('另一台正在保存关联，请稍后补存'); throw e; }
       try {
+        if (sharedHash((await readProductAnalysis(root)).analysis) !== sharedHash(analysis)) throw failure('保存期间本机工程发生变化');
         if ((await read(file))?.revision !== current?.revision) throw failure('共享关联在保存期间已更新');
         const document = { version: 1, sourceIdentity: location.sourceIdentity, author: identity(root, sourceId), revision, ...payload };
         await writeAtomic(join(location.directory, `${revision}.json`), JSON.stringify(document));
@@ -138,23 +178,41 @@ export function createSharedProductLayout({ shared, probeSource } = {}) {
       }
       return { analysis, revision };
     }
-    if (!current || current.author === identity(root, sourceId) || analysis.sharedLayouts?.[sourceId]?.revision === current.revision) return { analysis, revision: current?.revision };
-    const receipt = await read(join(root, '.film', `shared-layout-${sharedHash(sourceId)}.json`));
-    const previousRevision = analysis.sharedLayouts?.[sourceId]?.revision ?? receipt?.revision;
-    if (previousRevision && sharedHash(await exportProductLayout(root, sourceId, analysis)) !== previousRevision) throw failure('本机有关联修改尚未共享，保留当前修改');
-    const live = await read(join(root, '.film/live-analysis', `${sharedHash(sourceId)}.json`)) ?? { analyses: {} };
+    if (!current || localRevision === current.revision) return { analysis, revision: current?.revision };
+    const live = journal ?? { analyses: {} };
     // Original publishers have local-scope receipts rather than imported live refs.
     const own = await exportProductLayout(root, sourceId, analysis);
+    const hasLocalResults = analysis.intervals.some(r => {
+      const entry = journal?.analyses?.[r.id];
+      return r.sourceId === sourceId && entry?.attemptId && !entry.sharedRef && !entry.historicalRef
+        && analysis.candidates.some(c => c.intervalId === r.id);
+    });
+    if (!base && current.author === identity(root, sourceId) && sharedHash(own) === current.revision) return { analysis, revision: current.revision };
+    const keepLocal = Boolean(base?.keepLocalRanges || publish || (localRevision ? sharedHash(own) !== localRevision
+      : hasLocalResults || analysis.manualEdits?.some(edit => edit.action === 'manual-save' && edit.sourceIds.includes(sourceId))));
+    if (keepLocal) {
+      for (const [id, sha] of Object.entries(current.links)) {
+        const range = ranges(current.layout).find(r => r.id === id);
+        if (!records.some(r => r.result.sha256 === sha && r.snapshot.scope?.startMs === range?.startMs
+          && r.snapshot.scope?.endMs === range?.endMs)) throw failure(`原分析 ${id} 尚未完整读取`);
+      }
+    }
     for (const r of ranges(analysis).filter(r => r.sourceId === sourceId)) {
       const sha = own.links[r.sharedOriginalId ?? r.id];
-      if (sha && !r.savedResultScopeId && !live.analyses?.[r.id]?.sharedRef && !live.analyses?.[r.id]?.historicalRef) {
+      const entry = live.analyses?.[r.id];
+      if (sha && !r.savedResultScopeId && !entry?.sharedRef && !entry?.historicalRef
+        && (entry?.status === 'complete' || analysis.candidates.some(c => c.intervalId === r.id))) {
         live.analyses ??= {}; live.analyses[r.id] = { ...live.analyses[r.id], sharedRef: { sha256: sha } };
       }
     }
-    return updateProductAnalysis(root, a => {
+    const saved = await updateProductAnalysis(root, async a => {
       if (sharedHash(a) !== sharedHash(analysis)) throw failure('读取期间工程已修改');
-      return applyProductLayout(a, sourceId, current, live);
+      const next = applyProductLayout(a, sourceId, current, live, { keepLocal });
+      if (keepLocal) next.sharedLayouts[sourceId].keepLocalRanges = sharedHash(await exportProductLayout(root, sourceId, next)) !== current.revision;
+      if ((await read(file))?.revision !== current.revision) throw failure('读取期间共享关联已更新');
+      return next;
     }, probeSource, { preserveHistory: true });
+    return { ...saved, revision: current.revision };
   }
   function sync(root, sourceId, options) {
     const key = `${root}\0${sourceId}`, previous = active.get(key) ?? Promise.resolve();
@@ -162,11 +220,13 @@ export function createSharedProductLayout({ shared, probeSource } = {}) {
     const work = previous.catch(() => {}).then(async () => {
       const pending = await read(statusFile), publish = options?.publish || pending?.pending === true;
       try {
-        const result = await operation(root, sourceId, { publish });
-        if (publish) await writeAtomic(statusFile, JSON.stringify({ pending: false, revision: result.revision }));
+        const result = await operation(root, sourceId, { publish, receipt: pending });
+        if (result.revision && (pending?.revision !== result.revision || pending.pending)) {
+          await writeAtomic(statusFile, JSON.stringify({ pending: false, revision: result.revision }));
+        }
         return result;
       } catch (error) {
-        if (publish) await writeAtomic(statusFile, JSON.stringify({ pending: true, error: error.message }));
+        if (publish) await writeAtomic(statusFile, JSON.stringify({ ...pending, pending: true, error: error.message }));
         throw error;
       }
     }).finally(() => { if (active.get(key) === work) active.delete(key); });

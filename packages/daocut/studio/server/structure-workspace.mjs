@@ -32,7 +32,7 @@ export function createStructureWorkspace({ plans, batches, register = openProjec
     await assertOwner(project);
     const state = await plans.status(project.path, request);
     const plan = isSavedStructurePlanUsable(state, request.planId) && state.taskKey === request.taskKey && ['shared', 'local'].includes(state.context?.visibility) && state.plans?.find(plan => plan.id === request.planId);
-    if (!plan) throw new HttpError(409, '找不到此讲解段已保存的方案，请重新读取方案列表');
+    if (!plan) throw new HttpError(409, '找不到此讲解段已保存的方案，请重新读取方案列表', { code: 'STRUCTURE_SELECTION_CHANGED' });
     const draft = await ensureStructureDraft(project.path, { parentProjectId: project.id, plan });
     return { project: await register(draft.root), meta: draft.meta };
   }
