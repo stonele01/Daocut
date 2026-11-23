@@ -149,20 +149,67 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   }
   const allPlans = saved => (saved?.rounds ?? []).flatMap(r => r.result?.plans ?? []);
   const previous = saved => (saved?.rounds ?? []).flatMap(r => r.result?.sequences ?? []);
-  // Recheck completed replies only when the old validator rejected condition
-  // metadata. This is read-only: the paid receipt and published result remain
-  // unchanged, and no model request is made.
+  const receiptCache = new WeakMap();
+  function verifiedReply(round) {
+    if (round.status !== 'complete' || !round.request || !round.response) return undefined;
+    if (receiptCache.has(round)) return receiptCache.get(round);
+    let response;
+    try {
+      if (!round.submitted && round.verifiedImportHash && round.verifiedImportHash === sharedHash([round.request, round.response])) {
+        response = round.response;
+      }
+      const recovered = !response && round.receipt && recoverDeepSeekTextResponse(round.receipt, round.request);
+      if (recovered && sharedHash(recovered) === sharedHash(round.response)) response = recovered;
+    } catch { /* An unreadable receipt is never evidence. */ }
+    receiptCache.set(round, response);
+    return response;
+  }
+  // Only compare audits of identical speech units and transcript. Batches can
+  // target different openings while reviewing exactly the same price evidence.
+  const materialHashes = new WeakMap();
+  function priceMaterial(request) {
+    if (!materialHashes.has(request)) {
+      const { units, transcript } = JSON.parse(request.input);
+      materialHashes.set(request, sharedHash([request.system, units, transcript]));
+    }
+    return materialHashes.get(request);
+  }
+  function otherAudits(m, request) {
+    if (m.version !== FLEXIBLE_VERSION) return [];
+    return (m.saved?.rounds ?? []).flatMap(round => {
+      const response = round.request !== request && verifiedReply(round);
+      return response?.schema === m.version && priceMaterial(round.request) === priceMaterial(request) ? [response.prices] : [];
+    });
+  }
+  const resultCache = new WeakMap();
   function effectiveResult(m, round) {
     const original = round?.result;
-    if (!isPriced(m.version) || round?.status !== 'complete' || !round.request || !round.response || !round.receipt || !original?.issues?.some(item => item.code === 'AI_ORDER_CONDITIONS')) return original;
-    try {
-      const response = recoverDeepSeekTextResponse(round.receipt, round.request);
-      if (response === undefined || sharedHash(response) !== sharedHash(round.response)) return original;
-      const checked = validateRound(m, response, round.request);
-      const ids = new Set(checked.plans.map(plan => plan.id));
-      if ((original.plans ?? []).some(plan => !ids.has(plan.id))) return original;
-      return checked;
-    } catch { return original; }
+    if (!isPriced(m.version) || !original?.issues?.some(issue => issue.code === 'AI_ORDER_CONDITIONS' || issue.code === 'AI_PRICE_SUPERSEDED')) return original;
+    const response = verifiedReply(round);
+    if (!response) return original;
+    const rounds = m.saved.rounds;
+    let cache = resultCache.get(m);
+    if (!cache || cache.results.length !== rounds.length || rounds.some((r,i) => r.result !== cache.results[i])) {
+      cache = { results: rounds.map(r => r.result), effective: new Map() };
+      resultCache.set(m, cache);
+      // Reserve every already-saved route before recovering additional ones.
+      const history = [...(m.seed?.sequences ?? []), ...previous(m.saved)];
+      for (const r of rounds) {
+        if (!r.result?.issues?.some(issue => issue.code === 'AI_ORDER_CONDITIONS' || issue.code === 'AI_PRICE_SUPERSEDED')) continue;
+        const reply = verifiedReply(r);
+        if (!reply) continue;
+        try {
+          const checked = validateRound(m, reply, r.request, history);
+          if (!checked.plans.length) continue;
+          const recoveredOpenings = new Set(checked.sequences.map(seq => seq[0]));
+          cache.effective.set(r, { ...r.result, plans: [...r.result.plans, ...checked.plans],
+            sequences: [...r.result.sequences, ...checked.sequences],
+            issues: r.result.issues.filter(issue => !recoveredOpenings.has(issue.openingId) || !['AI_ORDER_CONDITIONS','AI_PRICE_SUPERSEDED'].includes(issue.code)) });
+          history.push(...checked.sequences);
+        } catch { /* Keep the original validated plans. */ }
+      }
+    }
+    return cache.effective.get(round) ?? original;
   }
   const plansFor = m => [...(isVariants(m) ? m.seed?.plans ?? [] : []), ...(m.saved?.rounds ?? []).flatMap(round => effectiveResult(m, round)?.plans ?? [])];
   const previousFor = m => [...(isVariants(m) ? m.seed?.sequences ?? [] : []), ...(m.saved?.rounds ?? []).flatMap(round => effectiveResult(m, round)?.sequences ?? [])];
@@ -215,10 +262,10 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const planned = planAiVariantBatches(coverage, { maxTargetVariantsPerRequest });
     return { ...planned, maxTargetVariantsPerRequest, basis: perPlan ? 'observed-output' : 'first-opening', observedTokensPerOpening: perPlan };
   }
-  function validateRound(m, response, request) {
+  function validateRound(m, response, request, history) {
     const options = isVariants(m) ? JSON.parse(request.input) : {};
     return validateAiStructureResponse(m.input, response, { expectedVersion: m.version,
-      openingIds: options.openingIds, previous: options.previous, targetVariants: options.targetVariants, targetCounts: options.targetCounts });
+      openingIds: options.openingIds, previous: history ?? options.previous, priceAudits: otherAudits(m, request), targetVariants: options.targetVariants, targetCounts: options.targetCounts });
   }
   const roundIdentity = (m, request, passNumber, correction = false) => ({ kind: m.version, key: m.key, requestHash: sharedHash(request),
     ...(isVariants(m) ? { passNumber, correction } : {}) });
@@ -293,6 +340,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
       if (m.saved.pass.number === prepared.passNumber) markProcessed(m, JSON.parse(prepared.request.input).openingIds);
     }
     const round = { status: 'complete', request: prepared.request, descriptor: prepared.descriptor, response, result,
+      verifiedImportHash: sharedHash([prepared.request, response]),
       ...(budgetSample?.outputTokens > 0 ? { model: budgetSample.model, receipt: { usage: { output_tokens: budgetSample.outputTokens } } } : {}),
       ...(isVariants(m) ? { passNumber: prepared.passNumber, correction: prepared.correction === true, openingIds: JSON.parse(prepared.request.input).openingIds } : {}) };
     m.saved.rounds.splice(prepared.insertAfter === undefined ? m.saved.rounds.length : prepared.insertAfter + 1, 0, round);

@@ -100,6 +100,69 @@ function checkedPrices(input, prices, inspected) {
   return { decisions, issues };
 }
 
+// Only a standalone, explicit CNY quote can corroborate a simple restatement
+// without a second contextual audit. Mixed prices, quantities and qualifiers
+// require the old-to-final relationship to be evidenced in an actual audit.
+function simpleQuote(text) {
+  const match = /^(?:对[，,]\s*)?(?:(就在此时此刻|此时此刻|今天|现在|我今天)[，, ]*)?(?:我们|我)?(改价|成交价|到手价|只要|卖|收你)?(\d+(?:\.\d{1,2})?|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])(块钱|块|元)?[。！! ]*$/u.exec(text.trim());
+  if (!match || !match[4] && !match[1] && !match[2]) return undefined;
+  const amount = match[3];
+  if (/^\d/u.test(amount)) return Number(amount);
+  const digits = '零一二三四五六七八九';
+  if (!amount.includes('十')) return digits.indexOf(amount);
+  const [tens, units] = amount.split('十');
+  return (tens ? digits.indexOf(tens) : 1) * 10 + (units ? digits.indexOf(units) : 0);
+}
+
+function offerConditions(unit) {
+  return Object.entries(unit.details?.composition?.conditions ?? {}).filter(([key, value]) => {
+    // Shopping advice can accompany a price without restricting eligibility.
+    if (/仅限|必须|才(?:能|是|有)|起购|专享/u.test(unit.text)) return true;
+    if (key === '尺码' && typeof value === 'string' && /^卡码买[大小]$/u.test(value) && unit.text.includes(value)) return false;
+    if (key === '颜色' && typeof value === 'string' && unit.text.includes('不知道买什么就买' + value.replace(/色$/u, ''))) return false;
+    if (key === '建议数量' && /建议/u.test(unit.text)) return false;
+    return true;
+  }).sort(([a], [b]) => a.localeCompare(b));
+}
+
+// For corroborated offers read only the candidate's own quoted evidence.
+function currentAmount(unit, decision, cueText) {
+  const amounts = new Set();
+  for (const index of decision.evidence) {
+    if (index < unit.cueRange[0] || index > unit.cueRange[1]) continue;
+    const line = cueText.get(index);
+    if (!line) continue;
+    const amount = simpleQuote(line.split('是因为')[0]);
+    if (amount !== undefined) amounts.add(amount);
+  }
+  return amounts.size === 1 ? [...amounts][0] : undefined;
+}
+
+function equivalentFinal(old, finalId, units, prices, audits, cueText) {
+  if (prices.get(finalId)?.kind !== 'current') return false;
+  const final = units.get(finalId);
+  const finalTerms = Object.fromEntries(offerConditions(final));
+  if (offerConditions(units.get(old.id)).some(([key, value]) => finalTerms[key] !== value)) return false;
+  const terms = JSON.stringify(offerConditions(final));
+  const eligible = old.replacedBy.map(id => units.get(id)).filter(unit => JSON.stringify(offerConditions(unit)) === terms);
+  if (!eligible.length) return false;
+  const quote = simpleQuote(final.text);
+  // If the entire audited lecture has just one unambiguous offer, alternate
+  // standalone statements of that offer need no further receipt.
+  if (quote !== undefined && [...prices.values()].filter(price => price.kind === 'current').every(price => {
+    const unit = units.get(price.id);
+    return simpleQuote(unit.text) === quote && JSON.stringify(offerConditions(unit)) === terms;
+  })) return true;
+  const amount = currentAmount(final, prices.get(finalId), cueText);
+  if (amount === undefined) return false;
+  return audits.some(audit => {
+    const other = audit.get(old.id);
+    return other?.kind === 'superseded' && other.replacedBy.includes(finalId) && audit.get(finalId)?.kind === 'current'
+      && eligible.some(unit => audit.get(unit.id)?.kind === 'current' && currentAmount(unit, prices.get(unit.id), cueText) === amount)
+      && other.evidence.some(index => index >= final.cueRange[0] && index <= final.cueRange[1]);
+  });
+}
+
 function checkedContent(input, sequences, inspected, options = {}) {
   const targets = options.openingIds ?? inspected.openingIds;
   if (!Array.isArray(targets) || targets.some(id => !inspected.openingIds.includes(id))) invalid('请求开头不属于本次优选结果');
@@ -128,13 +191,31 @@ export function validateAiPricedResponse(input, value, options = {}) {
   const eligible = inspected.reviewItems.filter(item => !item.issues.length);
   const hasPurchase = eligible.some(item => item.review.roles.includes('purchase'));
   const offerIds = new Set(eligible.filter(item => item.review.roles.includes('offer') && (!prices.has(item.candidateId) || prices.get(item.candidateId).kind === 'current')).map(item => item.candidateId));
+  const units = new Map(input.engineInput.candidates.map(item => [item.id, item]));
+  const cueText = new Map(input.engineInput.cues.map((cue, i) => [input.engineInput.cueIndices?.[i] ?? i, cue.text]));
+  const audits = [];
+  for (const audit of options.priceAudits ?? []) {
+    try { audits.push(checkedPrices(input, audit, inspected).decisions); }
+    catch { /* An incomplete audit cannot support another plan. */ }
+  }
   for (const [index, sequence] of checked.sequences.entries()) {
     const reject = (code, message) => issues.push({ code, openingId: sequence[0], message });
     const selected = sequence.filter(id => prices.has(id));
     if ((!flexible || hasCurrent || selected.length) && !selected.some(id => prices.get(id).kind === 'current')) { reject('AI_PRICE_NOT_CURRENT', '方案没有经整段上下文核对的当前成交报价，已改价、参考价及拟改价不能代替。'); continue; }
     if (selected.some(id => ['future', 'uncertain'].includes(prices.get(id).kind))) { reject('AI_PRICE_UNRESOLVED', '方案包含尚未确定或尚未生效的报价。'); continue; }
-    if (selected.some(id => prices.get(id).kind === 'superseded' && !prices.get(id).replacedBy.some(next => sequence.indexOf(next) > sequence.indexOf(id)))) {
-      reject('AI_PRICE_SUPERSEDED', '选用了降价前的报价，却没有在后面完整交代同条件的最终成交价。'); continue;
+    const evidence = new Map();
+    const missingFinal = selected.some((id, i) => {
+      const old = prices.get(id);
+      if (old.kind !== 'superseded') return false;
+      const later = selected.slice(i + 1);
+      if (later.some(next => old.replacedBy.includes(next))) return false;
+      const alternative = flexible && later.find(next => equivalentFinal(old, next, units, prices, audits, cueText));
+      if (!alternative) return true;
+      evidence.set(id, { ...old, equivalentFinalId: alternative });
+      return false;
+    });
+    if (missingFinal) {
+      reject('AI_PRICE_SUPERSEDED', '旧报价后缺少已核实的最终报价。请核对后续原话，同商品、规格、数量、名额和用券条件下的等价成交报价都可列入 replacedBy，各自引用字幕；也可直接选最终报价。'); continue;
     }
     if (flexible && !hasPurchase) {
       const last = sequence.at(-1), roles = checked.reviews.get(last).review.roles;
@@ -145,7 +226,7 @@ export function validateAiPricedResponse(input, value, options = {}) {
     if (count >= MAX_OPENING_VARIANTS) { reject('AI_OPENING_VARIANT_LIMIT', '同一个开头累计最多保留3条有实质区别的方案。'); continue; }
     counts.set(sequence[0], count + 1);
     plans.push({ ...checked.plans[index], id: `ai-${hash([inspected.version, checked.plans[index].id, selected.map(id => prices.get(id))])}`,
-      version: inspected.version, inputHash: inspected.inputHash, priceReview: selected.map(id => prices.get(id)) });
+      version: inspected.version, inputHash: inspected.inputHash, priceReview: selected.map(id => evidence.get(id) ?? prices.get(id)) });
     sequences.push(sequence);
   }
   if (priceCheck.issues.length && !plans.length) invalid('参考价或拟改价被当成现价，且本批没有可独立保留的有效方案；原回复保留，不自动重发');

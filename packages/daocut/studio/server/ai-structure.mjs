@@ -63,9 +63,9 @@ export function createAiStructureRequest(input, { previous = [], version = AI_ST
   return request;
 }
 
-export function validateAiStructureResponse(input, value, { expectedVersion, openingIds, previous, targetVariants, targetCounts } = {}) {
+export function validateAiStructureResponse(input, value, { expectedVersion, openingIds, previous, targetVariants, targetCounts, priceAudits } = {}) {
   if (expectedVersion && value?.schema !== expectedVersion) throw Object.assign(Error('AI 拼结构返回版本不匹配：原返回已保留'), { code: 'AI_STRUCTURE_INVALID_RESPONSE' });
-  if (value?.schema === FLEXIBLE_VERSION) return validateAiPricedResponse(flexibleInput(input), value, { openingIds, previous });
+  if (value?.schema === FLEXIBLE_VERSION) return validateAiPricedResponse(flexibleInput(input), value, { openingIds, previous, priceAudits });
   if (value?.schema === AI_STRUCTURE_PRICED_VERSION) return validateAiPricedResponse(input, value, { openingIds, previous });
   if (value?.schema === AI_STRUCTURE_REQUIRED_VERSION) return validateAiRequiredResponse(input, value, { openingIds, previous });
   if (value?.schema === AI_STRUCTURE_CURATED_VERSION) return validateAiCuratedResponse(input, value, { openingIds, previous });

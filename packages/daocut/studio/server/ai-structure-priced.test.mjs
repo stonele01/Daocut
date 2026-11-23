@@ -227,3 +227,63 @@ test('v9 applies the input limit to the compact request including the full trans
   first.text = engine.cues[0].text = '衣'.repeat(45000);
   assert.throws(() => createAiStructureRequest(input), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });
 });
+
+test('v9 accepts an equivalent final offer after the old price, preserving amount, terms and order', () => {
+  const input = fixture(), { candidates, cues } = input.engineInput;
+  const plan = ['c0', 'c1', 'c2', 'c4', 'c5'];
+  const one = [{ ...prices[0], replacedBy: ['c3'], evidence: [122,123] }, ...prices.slice(1)];
+  const quote = (idx, text) => { candidates[idx].text = cues[idx].text = text; };
+  quote(3, '现在改价九十九块钱。'); quote(4, '我今天卖99元。');
+  const check = (plans, audits = []) => validate(input, plans, { prices: one }, { priceAudits: audits });
+  assert.equal(check([plan]).plans.length, 1);
+  assert.equal(check([['c0','c1','c4','c2','c5']]).plans.length, 0);
+  candidates[3].details.composition.conditions = { 名额: '前1000人' };
+  assert.equal(check([plan], [prices]).plans.length, 0);
+  candidates[4].details.composition.conditions = { 名额: '前2000人' };
+  assert.equal(check([plan], [prices]).plans.length, 0);
+  candidates[4].details.composition.conditions = { 名额: '前1000人' };
+  quote(4, '我今天卖89元。');
+  assert.equal(check([plan], [prices]).plans.length, 0);
+  quote(4, '我今天99是因为今天有活动。');
+  assert.equal(check([plan]).plans.length, 0);
+  const accepted = check([plan], [prices]).plans;
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].priceReview[0].equivalentFinalId, 'c4');
+  assert.equal(check([plan], [[{ ...one[0], replacedBy: ['c4'], evidence: [122,123] }, ...one.slice(1)]]).plans.length, 0);
+});
+test('read-only recovery uses a second verified audit of the same material', async t => {
+  const base = resolve('.tmp/price-equivalence');
+  await mkdir(base, { recursive: true });
+  const root = await mkdtemp(join(base, 'case-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = fixture();
+  input.engineInput.candidates[3].text = input.engineInput.cues[3].text = '现在改价九十九块钱。';
+  input.engineInput.candidates[4].text = input.engineInput.cues[4].text = '我今天99是因为做活动。';
+  const makeRound = (replacement, sequences) => {
+    const request = createAiStructureRequest(input);
+    const response = { schema: AI_STRUCTURE_VERSION, prices: [
+      { ...prices[0], replacedBy: [replacement], evidence: [122, replacement === 'c3' ? 123 : 124] }, ...prices.slice(1)
+    ], plans: sequences };
+    const result = validateAiStructureResponse(input, response);
+    const rawText = JSON.stringify(response);
+    const digest = value => createHash('sha256').update(value).digest('hex');
+    return { status: 'complete', request, submitted: true, response, result,
+      receipt: { responseVersion: 'deepseek-text-receipt-v1', provider: 'deepseek', status: 'completed', httpStatus: 200,
+        rawText, rawTextSha256: digest(rawText), inputSha256: digest(JSON.stringify([request.system, request.input])) } };
+  };
+  const original = makeRound('c3', [['c0','c1','c2','c4','c5']]);
+  assert.equal(original.result.plans.length, 0);
+  const peer = makeRound('c4', []);
+  const service = createAiStructurePlans({ readInput: async () => input, modelClient: () => assert.fail('no paid call') });
+  const {taskKey} = await service.status(root, input.scope);
+  const dir = join(root, '.film/ai-structure-plans'); await mkdir(dir, { recursive: true });
+  const path = join(dir, taskKey + '.json');
+  const data = { version: AI_STRUCTURE_VERSION, key: taskKey, sourceId: input.source.id, rounds: [original, peer] };
+  const bytes = JSON.stringify(data); await writeFile(path, bytes);
+  const recovered = await service.status(root, input.scope);
+  assert.equal(recovered.plans.length, 1);
+  assert.equal(await readFile(path, 'utf8'), bytes);
+  peer.receipt.rawTextSha256 = 'invalid';
+  await writeFile(path, JSON.stringify(data));
+  assert.equal((await service.status(root, input.scope)).plans.length, 0);
+});
