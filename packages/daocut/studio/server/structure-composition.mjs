@@ -29,14 +29,17 @@ function prepare(input = {}, { aiComposition = false } = {}) {
     if (!issues.some(old => old.code === code && old.candidateId === value.candidateId && old.message === message)) issues.push(value);
     return value;
   };
+  const scopesList = Array.isArray(input.scopes) && input.scopes.length ? input.scopes : [scope];
   const validScope = [scope.sourceId, scope.productId, scope.intervalId].every(string) && ms(scope.startMs) && ms(scope.endMs) && scope.endMs > scope.startMs;
+  const inScopes = target => scopesList.some(s => contains(s, target));
   if (!validScope) issue('SCOPE_INVALID', '请选择并保存一个有效的商品讲解段，生成范围不能跨返场。');
   const sourceIdentity = string(input.sourceIdentity) ? input.sourceIdentity : scope.sourceId ?? 'unidentified-source';
   const candidates = Array.isArray(input.candidates) ? input.candidates : [];
   const analysisIssues = Array.isArray(input.analysisIssues) ? input.analysisIssues.filter(string) : [];
   for (const message of analysisIssues) issue('ANALYSIS_INCOMPLETE', message);
   const allById = new Map(candidates.filter(candidate => record(candidate) && string(candidate.id)).map(candidate => [candidate.id, candidate]));
-  const inScope = candidate => record(candidate) && candidate.sourceId === scope.sourceId && candidate.productId === scope.productId && candidate.intervalId === scope.intervalId;
+  const inScope = candidate => record(candidate) && candidate.sourceId === scope.sourceId && candidate.productId === scope.productId
+    && (candidate.intervalId === scope.intervalId || (Array.isArray(input.scopes) && input.scopes.some(s => s.intervalId === candidate.intervalId)));
   const selected = candidates.filter(inScope);
   const cues = Array.isArray(input.cues) ? input.cues : [];
   const cueIndices = Array.isArray(input.cueIndices) ? input.cueIndices : cues.map((_, index) => index);
@@ -68,7 +71,7 @@ function prepare(input = {}, { aiComposition = false } = {}) {
       ...(record(review) ? { review: structuredClone(review) } : {}), issues: [] };
     reviewItems.push(clue);
     if (!string(candidate.id)) issue('CANDIDATE_ID_INVALID', '话术缺少可靠的片段编号。', candidate);
-    if (!validScope || !ms(candidate.startMs) || !ms(candidate.endMs) || candidate.endMs <= candidate.startMs || !contains(scope, candidate)) {
+    if (!validScope || !ms(candidate.startMs) || !ms(candidate.endMs) || candidate.endMs <= candidate.startMs || !inScopes(candidate)) {
       issue('CANDIDATE_OUTSIDE_SCOPE', '话术超出当前商品讲解段，不能扩大范围或借用返场素材。', candidate);
     }
     let first = -1, last = -1;
@@ -80,7 +83,7 @@ function prepare(input = {}, { aiComposition = false } = {}) {
       if (first >= 0) last = cues.findIndex((cue, index) => index >= first && cue?.endMs === candidate.endMs);
     }
     const lines = first >= 0 && last >= first ? cues.slice(first, last + 1) : [];
-    if (!lines.length || lines.some((cue, index) => !record(cue) || !string(cue.text) || !ms(cue.startMs) || !ms(cue.endMs) || cue.endMs <= cue.startMs || !contains(scope, cue) || (index > 0 && cue.startMs < lines[index - 1].startMs)) || Math.min(...lines.map(cue => cue.startMs)) !== candidate.startMs || Math.max(...lines.map(cue => cue.endMs)) !== candidate.endMs) {
+    if (!lines.length || lines.some((cue, index) => !record(cue) || !string(cue.text) || !ms(cue.startMs) || !ms(cue.endMs) || cue.endMs <= cue.startMs || !inScopes(cue) || (index > 0 && cue.startMs < lines[index - 1].startMs)) || Math.min(...lines.map(cue => cue.startMs)) !== candidate.startMs || Math.max(...lines.map(cue => cue.endMs)) !== candidate.endMs) {
       issue('BOUNDARY_UNVERIFIED', '原话边界无法对应本段完整字幕或已确认逐词边界，请先核对。', candidate);
     } else if (candidate.text !== joinQuotes(lines)) {
       issue('QUOTE_MISMATCH', '片段文字与所引用原话不一致，不能补写、改写或截断原话。', candidate);
@@ -129,7 +132,7 @@ function prepare(input = {}, { aiComposition = false } = {}) {
       const target = candidateToGroup.get(id), original = allById.get(id);
       if (!target) {
         group.invalid = true;
-        issue(original && (!inScope(original) || !contains(scope, original)) ? 'DEPENDENCY_OUTSIDE_SCOPE' : 'DEPENDENCY_UNAVAILABLE', original && (!inScope(original) || !contains(scope, original)) ? '必要前文位于当前商品讲解段外，不能跨返场或越界补齐。' : '必要前文缺失或尚未核对完整，当前话术不能独立拼入。', group.candidate, { dependencyId: id });
+        issue(original && (!inScope(original) || !inScopes(original)) ? 'DEPENDENCY_OUTSIDE_SCOPE' : 'DEPENDENCY_UNAVAILABLE', original && (!inScope(original) || !inScopes(original)) ? '必要前文位于当前商品讲解段外，不能跨返场或越界补齐。' : '必要前文缺失或尚未核对完整，当前话术不能独立拼入。', group.candidate, { dependencyId: id });
       } else group.requires.push(target);
     }
     for (const id of group.excludeIds) {

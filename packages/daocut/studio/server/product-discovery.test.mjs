@@ -106,7 +106,8 @@ test('same product across idle chat remains one lecture without deleting the cha
   const output = combineDiscoveryWindows({ sourceId: 's', runId: 'r', durationMs: 6000, cues: input, windows, results });
   assert.equal(output.products.length, 1);
   assert.deepEqual(output.intervals.map(item => [item.firstCue, item.lastCue]), [[0, 5]]);
-  assert.ok(output.unassigned.some(item => item.firstCue === 2 && item.lastCue === 3), 'the original chat remains separately identifiable');
+  assert.ok(output.chitchat?.some(item => item.firstCue === 2 && item.lastCue === 3), 'the original chat remains separately identifiable');
+  assert.equal(output.unassigned.length, 0, 'pure chitchat never enters the pending confirmation queue');
   assert.equal(output.products[0].variantObservations[0].variant, '衣长75公分');
   results[0].ranges[1] = { key: null, firstCue: 2, lastCue: 3, kind: 'mixed', reason: '商品归属不明', evidence: [2] };
   const unclear = combineDiscoveryWindows({ sourceId: 's', runId: 'r', durationMs: 6000, cues: input, windows, results });
@@ -255,7 +256,7 @@ test('mixed evidence in the incoming window blocks chat continuation', () => {
     {products:[product('a','羽绒服',0,{identityUncertain:true})],ranges:[{...lecture('a',0,1),scopeStatus:'confirmed'}],issues:[]},
     {products:[product('a','羽绒服',4,{identityUncertain:true})],ranges:[{key:null,firstCue:2,lastCue:3,kind:'mixed',reason:'商品归属不明',evidence:[2]},{...lecture('a',4,5),scopeStatus:'confirmed'}],issues:[]},
   ]});
-  assert.equal(output.products.length,2);
+  assert.equal(output.products.length,1);
   assert.equal(output.intervals.length,2);
 });
 
@@ -274,7 +275,8 @@ test('same-window idle chat can retain one confirmed lecture', () => {
     {products:[product('a','羽绒服',0)],ranges:[{...lecture('a',0,1),scopeStatus:'confirmed'},{key:null,firstCue:2,lastCue:3,kind:'transition',reason:'闲聊',evidence:[2]},{...lecture('a',4,5),scopeStatus:'confirmed'}],issues:[]},
   ]});
   assert.deepEqual(output.intervals.map(i=>[i.firstCue,i.lastCue]),[[0,5]]);
-  assert.ok(output.unassigned.some(i=>i.firstCue===2&&i.lastCue===3));
+  assert.ok(output.chitchat?.some(i=>i.firstCue===2&&i.lastCue===3));
+  assert.equal(output.unassigned.length, 0);
 });
 
 test('an explicit product transition is not treated as idle chat without a switch keyword in ASR', () => {

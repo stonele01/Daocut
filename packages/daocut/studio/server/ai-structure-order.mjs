@@ -8,6 +8,11 @@ export const AI_STRUCTURE_ORDER_VERSION = 'ai-structure-plans-v4';
 export const reviewedCoreSequences = Symbol('reviewedCoreSequences');
 export const AI_STRUCTURE_ORDER_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v4.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
 const SPEED = 1.3;
+const STANDARD_MIN_SOURCE_MS = 39000;
+const SHORT_MIN_SOURCE_MS = 18000;
+const MAX_SOURCE_MS = 52000;
+const TIER_CONDITION_KEYS = new Set(['数量', '套餐', '档位', '组合', '份数', '袋数', '瓶数', '盒数', 'quantity', 'pack', 'tier']);
+const joinQuotes = lines => lines.reduce((text, line) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(line.text) ? ' ' : '') + line.text, '');
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const nonempty = value => typeof value === 'string' && value.length > 0;
 const canonical = value => Array.isArray(value) ? value.map(canonical) : record(value)
@@ -69,6 +74,7 @@ export function createAiOrderRequest(input, { previous = [], openingIds = [], fe
     const review = item.review;
     const evidence = visual?.status === 'complete' ? visual.entries?.filter(entry => within(item, entry)) : [];
     return { id: item.candidateId, text: item.text, roles: review.roles, durationMs: item.endMs - item.startMs,
+      ...(input.engineInput.wholeLiveRules ? { startMs: item.startMs, endMs: item.endMs, ...(input.localIntervalIds?.[item.candidateId] ? { intervalId: input.localIntervalIds[item.candidateId] } : {}) } : {}),
       ...(review.subject ? { subject: review.subject.kind } : {}),
       requires: review.requires, excludes: review.excludes ?? [], conditions: review.conditions,
       ...(notesFor(item).length ? { notes: notesFor(item) } : {}),
@@ -90,6 +96,118 @@ function checkFormat(value) {
   }
 }
 
+function dedupSequenceClips(sequence, byId, reviews, engine, inspected) {
+  const work = [];
+  for (let part = 0; part < sequence.length; part++) {
+    const id = sequence[part], candidate = byId.get(id), item = reviews.get(id);
+    if (!candidate || !item || item.issues.length || !item.review) return { ok: true, items: null, audioDeduped: false };
+    work.push({
+      origPart: part, id, candidate, item,
+      startMs: candidate.startMs, endMs: candidate.endMs,
+      cueRange: [...(candidate.cueRange ?? [])], text: candidate.text,
+      dropped: false, trimmed: false,
+    });
+  }
+  const cues = engine.cues ?? [];
+  const cueIndices = engine.cueIndices ?? cues.map((_, idx) => idx);
+  let audioDeduped = false;
+  for (let i = 0; i < work.length; i++) {
+    const a = work[i];
+    if (a.dropped) continue;
+    for (let j = i + 1; j < work.length; j++) {
+      const b = work[j];
+      if (b.dropped || a.candidate.sourceId !== b.candidate.sourceId || !overlaps(a, b)) continue;
+      const aContainsB = a.startMs <= b.startMs && a.endMs >= b.endMs;
+      const bContainsA = b.startMs <= a.startMs && b.endMs >= a.endMs;
+      if (aContainsB || bContainsA) {
+        const long = aContainsB ? a : b, short = aContainsB ? b : a;
+        const shortRequired = work.some(w => !w.dropped && w !== short && w.item.review.requires.includes(short.id));
+        const longRequired = work.some(w => !w.dropped && w !== long && w.item.review.requires.includes(long.id));
+        if (shortRequired && longRequired) {
+          return { ok: false, part: j, id: b.id, message: '两段完全重叠的原话均为其他片段的前置条件，无法自动去重。' };
+        }
+        const longExtraRoles = long.item.review.roles.filter(r => !short.item.review.roles.includes(r)
+          && !work.some(w => !w.dropped && w !== long && w !== short && w.item.review.roles.includes(r)));
+        const longExtraConditions = Object.keys(long.item.review.conditions).length > Object.keys(short.item.review.conditions).length;
+        const longCanOpen = inspected.openingIds.includes(long.id) && !long.item.review.roles.includes('purchase');
+        const shortCanOpen = inspected.openingIds.includes(short.id);
+        const keepLong = longRequired || (!shortRequired && (longExtraRoles.length > 0 || longExtraConditions || (long.origPart === 0 && !shortCanOpen)));
+        if (keepLong && !shortRequired) {
+          if (short.origPart === 0 && !longCanOpen) {
+            // Short is the opening and long includes purchase or requires; keep short instead.
+            long.dropped = true;
+          } else {
+            short.dropped = true;
+            if (short.origPart === 0) long.promoteToFront = true;
+          }
+        } else if (!longRequired) {
+          long.dropped = true;
+        } else {
+          return { ok: false, part: j, id: b.id, message: '完全重叠的长短两段存在必要依赖冲突，请换一句搭配。' };
+        }
+        audioDeduped = true;
+        continue;
+      }
+      // Partial overlap: trim overlapped leading cues from the chronologically later clip.
+      const earlier = a.startMs <= b.startMs ? a : b;
+      const later = a.startMs <= b.startMs ? b : a;
+      const keptIndices = [], keptCues = [];
+      for (let idx = 0; idx < cueIndices.length; idx++) {
+        const cueId = cueIndices[idx], cue = cues[idx];
+        if (!cue) continue;
+        if (cueId >= later.cueRange[0] && cueId <= later.cueRange[1] && cueId > earlier.cueRange[1] && cue.startMs >= earlier.endMs) {
+          keptIndices.push(cueId);
+          keptCues.push(cue);
+        }
+      }
+      if (!keptCues.length) {
+        return { ok: false, part: later.origPart, id: later.id, message: '裁去重叠原声后该片段无剩余完整字幕，请换一句搭配。' };
+      }
+      const trimmedText = joinQuotes(keptCues).trim();
+      if (trimmedText.length < 2 || /^[，。！？；：、,.\s]+$/u.test(trimmedText)) {
+        return { ok: false, part: later.origPart, id: later.id, message: '裁去重叠原声后会导致断句不完整，请换一句搭配。' };
+      }
+      if (later.item.review.roles.includes('price') && later.item.review.price?.evidence?.length) {
+        const baseCue = later.candidate.cueRange[0];
+        const keptSet = new Set(keptIndices);
+        const hasPriceEvidence = later.item.review.price.evidence.some(offset => keptSet.has(baseCue + offset));
+        if (!hasPriceEvidence) {
+          return { ok: false, part: later.origPart, id: later.id, message: '裁去重叠原声会丢失报价依据，请换一句搭配。' };
+        }
+      }
+      later.cueRange = [keptIndices[0], keptIndices.at(-1)];
+      later.startMs = keptCues[0].startMs;
+      later.endMs = Math.max(...keptCues.map(c => c.endMs));
+      later.text = trimmedText;
+      later.trimmed = true;
+      audioDeduped = true;
+    }
+  }
+  const kept = work.filter(w => !w.dropped);
+  if (kept.some(w => w.promoteToFront)) {
+    const promoted = kept.find(w => w.promoteToFront);
+    const idx = kept.indexOf(promoted);
+    if (idx > 0) { kept.splice(idx, 1); kept.unshift(promoted); }
+  }
+  for (let i = 0; i < kept.length; i++) {
+    for (let j = i + 1; j < kept.length; j++) {
+      if (kept[i].candidate.sourceId === kept[j].candidate.sourceId && overlaps(kept[i], kept[j])) {
+        return { ok: false, part: kept[j].origPart, id: kept[j].id, message: '同条方案仍存在无法安全裁切的重叠原片范围。' };
+      }
+    }
+  }
+  return { ok: true, items: kept, audioDeduped };
+}
+
+function hasDistinctTier(leftConditions, rightConditions) {
+  for (const key of TIER_CONDITION_KEYS) {
+    if (Object.hasOwn(leftConditions, key) && Object.hasOwn(rightConditions, key) && leftConditions[key] !== rightConditions[key]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function checkedSequences(input, sequences, inspected) {
   const engine = input.engineInput, scope = engine.scope;
   const byId = new Map((engine.candidates ?? []).map(candidate => [candidate.id, candidate]));
@@ -100,25 +218,35 @@ function checkedSequences(input, sequences, inspected) {
     const reject = (code, message, part, candidateId) => issues.push({ code, message: `AI 方案 ${row + 1}${part === undefined ? '' : ` 第 ${part + 1} 段`}：${message}`, row,
       ...(part === undefined ? {} : { part }), ...(candidateId ? { candidateId } : {}), openingId: sequence[0] });
     if (new Set(sequence).size !== sequence.length) { reject('AI_ORDER_REPEAT', '同一条方案重复使用了话术编号。'); return; }
+    let activeEntries = sequence.map((id, part) => ({ origPart: part, id, candidate: byId.get(id), item: reviews.get(id), startMs: byId.get(id)?.startMs, endMs: byId.get(id)?.endMs, cueRange: byId.get(id)?.cueRange, text: byId.get(id)?.text, trimmed: false }));
+    let audioDeduped = false;
+    if (engine.wholeLiveRules) {
+      const dedup = dedupSequenceClips(sequence, byId, reviews, engine, inspected);
+      if (!dedup.ok) { reject('AI_ORDER_OVERLAP', dedup.message, dedup.part, dedup.id); return; }
+      if (dedup.items) { activeEntries = dedup.items; audioDeduped = dedup.audioDeduped; }
+    }
     const clips = [], chosen = [];
-    for (const [part, id] of sequence.entries()) {
-      const candidate = byId.get(id), item = reviews.get(id), review = item?.review;
+    for (let part = 0; part < activeEntries.length; part++) {
+      const entry = activeEntries[part];
+      const id = entry.id, candidate = entry.candidate, item = entry.item, review = item?.review;
       if (!candidate || !item || item.issues.length || !review) {
-        reject('AI_ORDER_UNIT', !candidate ? `话术编号 ${id} 不属于本次素材。` : notesFor(item ?? {}).join('；') || item?.issues.map(issue => issue.message).join('；') || '这条话术尚未核对完整。', part, id); return;
+        reject('AI_ORDER_UNIT', !candidate ? `话术编号 ${id} 不属于本次素材。` : notesFor(item ?? {}).join('；') || item?.issues.map(issue => issue.message).join('；') || '这条话术尚未核对完整。', entry.origPart, id); return;
       }
-      if (!part && !inspected.openingIds.includes(id)) { reject('AI_ORDER_OPENING', '开头必须是已确认、非购买逼单且无需前置话术的完整单元。', part, id); return; }
-      if (review.roles.includes('purchase') && part !== sequence.length - 1) { reject('AI_ORDER_STRUCTURE', '购买逼单只能放在最后。', part, id); return; }
-      if (clips.some(clip => overlaps(clip, candidate))) { reject('AI_ORDER_OVERLAP', '同条方案选用了重叠原片范围。', part, id); return; }
-      if (review.requires.some(required => !chosen.some(previous => previous.candidateId === required))) { reject('AI_ORDER_CONTEXT', '所需前文必须以完整话术放在本段之前。', part, id); return; }
-      if (review.roles.includes('display') && !(visual?.status === 'complete' && visual.entries?.some(entry => within(candidate, entry)
-        && entry.productMatch === 'match' && entry.display === 'shown' && entry.evidenceTimesMs?.some(ms => ms >= candidate.startMs && ms < candidate.endMs)))) {
-        reject('AI_ORDER_DISPLAY', '缺少覆盖此完整话术的有效商品展示证据。', part, id); return;
+      if (!part && !inspected.openingIds.includes(id) && !(audioDeduped && inspected.openingIds.includes(sequence[0]))) { reject('AI_ORDER_OPENING', '开头必须是已确认、非购买逼单且无需前置话术的完整单元。', entry.origPart, id); return; }
+      if (review.roles.includes('purchase') && part !== activeEntries.length - 1) { reject('AI_ORDER_STRUCTURE', '购买逼单只能放在最后。', entry.origPart, id); return; }
+      if (clips.some(clip => clip.sourceId === candidate.sourceId && overlaps(clip, entry))) { reject('AI_ORDER_OVERLAP', '同条方案选用了重叠原片范围。', entry.origPart, id); return; }
+      if (review.requires.some(required => !chosen.some(previous => previous.candidateId === required))) { reject('AI_ORDER_CONTEXT', '所需前文必须以完整话术放在本段之前。', entry.origPart, id); return; }
+      if (review.roles.includes('display') && !(visual?.status === 'complete' && visual.entries?.some(v => within(entry, v)
+        && v.productMatch === 'match' && v.display === 'shown' && v.evidenceTimesMs?.some(ms => ms >= entry.startMs && ms < entry.endMs)))) {
+        reject('AI_ORDER_DISPLAY', '缺少覆盖此完整话术的有效商品展示证据。', entry.origPart, id); return;
       }
       for (const previous of chosen) {
-        if ((review.excludes ?? []).includes(previous.candidateId) || (previous.review.excludes ?? []).includes(id)) { reject('AI_ORDER_EXCLUDED', '已有记录明确这两段不能合用。', part, id); return; }
+        if ((review.excludes ?? []).includes(previous.candidateId) || (previous.review.excludes ?? []).includes(id)) { reject('AI_ORDER_EXCLUDED', '已有记录明确这两段不能合用。', entry.origPart, id); return; }
+        const tieredPair = engine.wholeLiveRules && hasDistinctTier(previous.review.conditions, review.conditions);
         const conflict = Object.entries(review.conditions).find(([key, value]) => {
           if (!Object.hasOwn(previous.review.conditions, key)) return false;
           const old = previous.review.conditions[key];
+          if (tieredPair && (TIER_CONDITION_KEYS.has(key) || key === 'price')) return false;
           // Presence of a coupon or gift does not contradict a more specific
           // name. Two different specifics and explicit absence still conflict.
           if (['coupon', 'gift'].includes(key) && ((old === true && typeof value === 'string' && value.trim()) || (value === true && typeof old === 'string' && old.trim()))) return false;
@@ -128,14 +256,15 @@ function checkedSequences(input, sequences, inspected) {
           const [key, value] = conflict, old = previous.review.conditions[key];
           reject(key === 'price' ? 'AI_ORDER_PRICE_METADATA' : 'AI_ORDER_CONDITIONS', key === 'price'
             ? `话术 ${previous.candidateId} 与 ${id} 的旧 price 元数据为 ${JSON.stringify(old)} / ${JSON.stringify(value)}，尚未区分现价、参考价或拟改价；请核对具体价格角色，不能据此断言原话报价矛盾。`
-            : `话术 ${previous.candidateId} 与 ${id} 的已记录条件 ${key} 不同（${JSON.stringify(old)} / ${JSON.stringify(value)}）。`, part, id); return;
+            : `话术 ${previous.candidateId} 与 ${id} 的已记录条件 ${key} 不同（${JSON.stringify(old)} / ${JSON.stringify(value)}）。`, entry.origPart, id); return;
         }
       }
-      const coreIds = review.roles.includes('core') ? [`speech-${hash([engine.sourceIdentity ?? scope.sourceId, candidate.startMs, candidate.endMs, candidate.text]).slice(0, 24)}`] : [];
-      clips.push({ candidateId: id, parentCandidateId: id, candidateIds: [id], sourceId: scope.sourceId,
+      const coreIds = review.roles.includes('core') ? [`speech-${hash([engine.sourceIdentity ?? scope.sourceId, entry.startMs, entry.endMs, entry.text]).slice(0, 24)}`] : [];
+      clips.push({ candidateId: id, parentCandidateId: id, candidateIds: [id], sourceId: candidate.sourceId ?? scope.sourceId,
         ...(nonempty(input.source?.assetPath ?? candidate.assetPath) ? { assetPath: input.source?.assetPath ?? candidate.assetPath } : {}),
-        startMs: candidate.startMs, endMs: candidate.endMs, text: candidate.text, tags: unique(review.roles.map(role => tagFor[role])),
-        roles: [...review.roles], coreIds, cueRange: [...candidate.cueRange], parentCueRange: [...candidate.cueRange], conditions: { ...review.conditions },
+        startMs: entry.startMs, endMs: entry.endMs, text: entry.text, tags: unique(review.roles.map(role => tagFor[role])),
+        roles: [...review.roles], coreIds, cueRange: [...entry.cueRange], parentCueRange: [...candidate.cueRange], conditions: { ...review.conditions },
+        ...(entry.trimmed ? { audioTrimmed: true } : {}),
         speed: SPEED, semanticReview: 'ai-selected-unit', continuousActionVerified: false, speechVerified: false });
       chosen.push(item);
     }
@@ -150,7 +279,14 @@ function checkedSequences(input, sequences, inspected) {
       reject('AI_ORDER_STRUCTURE', message); return;
     }
     const sourceDurationMs = clips.reduce((sum, clip) => sum + clip.endMs - clip.startMs, 0), durationMs = sourceDurationMs / SPEED;
-    if (sourceDurationMs < 39000 || sourceDurationMs > 52000) { reject('AI_ORDER_DURATION', `完整原话按1.3倍速为${(durationMs / 1000).toFixed(2)}秒，需要30～40秒；未截话、改时间或补空白。`); return; }
+    const minSourceMs = engine.wholeLiveRules ? SHORT_MIN_SOURCE_MS : STANDARD_MIN_SOURCE_MS;
+    if (sourceDurationMs < minSourceMs || sourceDurationMs > MAX_SOURCE_MS) {
+      reject('AI_ORDER_DURATION', engine.wholeLiveRules
+        ? `完整原话按1.3倍速为${(durationMs / 1000).toFixed(2)}秒，标准版需30～40秒、短版需原片至少18秒；未截话、改时间或补空白。`
+        : `完整原话按1.3倍速为${(durationMs / 1000).toFixed(2)}秒，需要30～40秒；未截话、改时间或补空白。`);
+      return;
+    }
+    const durationVariant = sourceDurationMs < STANDARD_MIN_SOURCE_MS ? 'short' : 'standard';
     const playback = [];
     for (const clip of clips) {
       if (playback.at(-1)?.[1] === clip.startMs) playback.at(-1)[1] = clip.endMs;
@@ -161,7 +297,9 @@ function checkedSequences(input, sequences, inspected) {
     seen.add(id); clips[0].roles = unique(['hook', ...clips[0].roles]);
     const coreLabels = Object.fromEntries(clips.flatMap(clip => clip.coreIds.map(coreId => [coreId, clip.text.length > 24 ? `${clip.text.slice(0, 24)}…` : clip.text])));
     plans.push({ id, version: AI_STRUCTURE_ORDER_VERSION, generationMethod: 'ai', inputHash: inspected.inputHash, scope: { ...scope }, clips, coreIds, coreLabels,
-      durationMs, sourceDurationMs, speed: SPEED, referenceDuration: 'reference', continuousActionVerified: false, speechVerified: false,
+      durationMs, sourceDurationMs, speed: SPEED,
+      ...(engine.wholeLiveRules ? { durationVariant, referenceDuration: durationVariant === 'short' ? 'short' : 'reference', ...(audioDeduped ? { audioDeduped: true } : {}), ...(clips[0].candidateId !== sequence[0] ? { openingId: sequence[0] } : {}) } : { referenceDuration: 'reference' }),
+      continuousActionVerified: false, speechVerified: false,
       structure: clips.map(clip => ({ candidateId: clip.candidateId, roles: [...clip.roles], coreIds: [...clip.coreIds] })) });
     accepted.push([...sequence]);
   });

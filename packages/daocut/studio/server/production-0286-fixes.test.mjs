@@ -18,7 +18,7 @@ import { createStructureWorkspace } from './structure-workspace.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
 import { withReviewedStructurePlans } from './reviewed-structure-plans.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
-import { AI_STRUCTURE_VERSION, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
+import { AI_STRUCTURE_VERSION, AI_STRUCTURE_VERSIONS, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 import { importSharedProductTranscript } from './product-transcription.mjs';
 import { applyProductEdit } from '../ui/src/lib/product-manual.ts';
 import { productRecoveryNotice, productResultCandidates, readProductAnalysis as readCardState, savedStructureRange } from '../ui/src/lib/product-analysis.ts';
@@ -781,7 +781,8 @@ test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concu
 });
 
 test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on status/recover, and survives null review JSON', async t => {
-  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v10');
+  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v11');
+  assert.ok(AI_STRUCTURE_VERSIONS.includes('ai-structure-plans-v10'));
   const dir = await makeTempDir(t, 'bug6-v10-');
   const root = join(dir, 'project');
   const remote = join(dir, 'remote');
@@ -818,7 +819,7 @@ test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on 
     issues: [],
   };
   const v10Reply = {
-    schema: 'ai-structure-plans-v10',
+    schema: AI_STRUCTURE_VERSION,
     prices: [{ id: 'c2', kind: 'current', evidence: [3] }],
     plans: [['c0', 'c1', 'c2', 'c3'], ['c0', 'c1', 'c4', 'c2', 'c3']],
   };
@@ -846,7 +847,7 @@ test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on 
   const round = savedDoc.rounds.at(-1);
   await writeFile(join(remote, 'reviewed-structures', `${savedDoc.key}.json`), JSON.stringify({
     schema: 'reviewed-structure-trims-v1',
-    key: savedDoc.key, version: 'ai-structure-plans-v10', sourceIdentity: shared.sourceIdentity, analysisVersion: 'av1',
+    key: savedDoc.key, version: AI_STRUCTURE_VERSION, sourceIdentity: shared.sourceIdentity, analysisVersion: 'av1',
     edits: [{ parentTask: round.descriptor.taskKey, responseHash: sharedHash(v10Reply), row: 0, retained: ['c0', 'c2', 'c3'] }],
   }));
   // Null JSON in .originals.json must never crash withReview or drop trims.
@@ -854,8 +855,8 @@ test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on 
 
   const recovered = await service.recover(root, scope);
   assert.equal(recovered.status, 'complete');
-  assert.equal(recovered.version, 'ai-structure-plans-v10');
-  assert.equal(recovered.plans.length, 3, 'v10 natively accepts 2 plans (including 3-core) AND surfaces reviewed trim via recover()');
+  assert.equal(recovered.version, AI_STRUCTURE_VERSION);
+  assert.equal(recovered.plans.length, 3, 'flexible rules natively accept 2 plans (including 3-core) AND surface reviewed trim via recover()');
   assert.equal(recovered.plans[2].reviewedFrom, round.descriptor.taskKey);
   const reread = await service.status(root, scope);
   assert.deepEqual(reread.plans.map(p => p.id), recovered.plans.map(p => p.id));

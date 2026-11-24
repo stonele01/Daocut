@@ -51,6 +51,8 @@ test('the current rule accepts three selling points within 30–40 seconds and k
   const first = input.engineInput.candidates[0], firstCue = input.engineInput.cues[0];
   const last = input.engineInput.candidates[9], lastCue = input.engineInput.cues[9];
   const setSpan = (candidate, cue, duration) => { candidate.endMs = cue.endMs = cue.startMs + duration; };
+  const v10 = 'ai-structure-plans-v10';
+  const validateV10 = (inp, plans) => validateAiStructureResponse(inp, { schema: v10, prices, plans });
   assert.equal(validate(input, [route]).plans[0]?.durationMs, 30000);
   const historical = 'ai-structure-plans-v9';
   assert.equal(validateAiStructureResponse(input, { schema: historical, prices, plans: [route] }).plans.length, 0);
@@ -59,7 +61,7 @@ test('the current rule accepts three selling points within 30–40 seconds and k
   assert.equal(Object.hasOwn(JSON.parse(request.input).rules, 'maxCoreUnits'), false);
   assert.match(request.system, /优先.{0,12}1～2/);
   setSpan(first, firstCue, 6499);
-  assert.ok(validate(input, [route]).issues.some(i => i.code === 'AI_ORDER_DURATION'));
+  assert.ok(validateV10(input, [route]).issues.some(i => i.code === 'AI_ORDER_DURATION'));
   setSpan(first, firstCue, 6500);
   setSpan(last, lastCue, 19500);
   assert.equal(validate(input, [route]).plans[0]?.durationMs, 40000);

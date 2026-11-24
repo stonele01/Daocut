@@ -1,13 +1,31 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureStructureDraft, listStructureDrafts, structureDraftContext } from './structure-drafts.mjs';
 import { writeAtomic } from './atomic.mjs';
 import { openProject } from './projects.mjs';
 import { HttpError, json, readJson } from './http.mjs';
 import { isSavedStructurePlanUsable } from './structure-plan-availability.mjs';
+import { readProductAnalysis } from './product-analysis.mjs';
 
-export function createStructureWorkspace({ plans, batches, register = openProject }) {
+export function createStructureWorkspace({ plans, batches, exports: directExports, readAnalysis = readProductAnalysis, register = openProject }) {
   const assertOwner = async project => { if (await structureDraftContext(project.path)) throw new HttpError(409, '请从原工程打开公共方案'); };
+  const summaryCache = new Map();
+  const dirStamp = async dir => {
+    try {
+      const names = (await readdir(dir)).sort();
+      const stats = await Promise.all(names.map(async n => `${n}:${(await stat(join(dir, n))).mtimeMs}`));
+      return stats.join('|');
+    } catch { return ''; }
+  };
+  const planFingerprint = async project => {
+    const filmDir = join(project.path, '.film');
+    const aMtime = await stat(join(filmDir, 'product-analysis.json')).then(s => s.mtimeMs).catch(() => 0);
+    const [sp, sl] = await Promise.all([
+      dirStamp(join(filmDir, 'ai-structure-plans')),
+      dirStamp(join(filmDir, 'live-analysis')),
+    ]);
+    return `${aMtime}#${sp}#${sl}`;
+  };
   const draftsOf = async project => Promise.all((await listStructureDrafts(project.path)).map(async draft => ({ ...draft, projectId: (await readFile(join(draft.root, '.film/id'), 'utf8')).trim() })));
   async function read(project) {
     await assertOwner(project);
@@ -36,7 +54,73 @@ export function createStructureWorkspace({ plans, batches, register = openProjec
     const draft = await ensureStructureDraft(project.path, { parentProjectId: project.id, plan });
     return { project: await register(draft.root), meta: draft.meta };
   }
+  async function overviewSummary(project) {
+    await assertOwner(project);
+    const fp = await planFingerprint(project);
+    const cached = summaryCache.get(project.path);
+    let planSummary;
+    if (cached && cached.fp === fp) {
+      planSummary = cached.value;
+    } else {
+      const { analysis } = await readAnalysis(project.path);
+      const visibleProducts = (analysis.products ?? []).filter(p => !p.sharedLayoutHidden && !p.joinedInto);
+      let productsWithoutFirstPlan = 0;
+      let unusedCandidateOpenings = 0;
+      const openingStatusCounts = {
+        used: 0,
+        unsubmitted: 0,
+        submitted_pending: 0,
+        request_failed: 0,
+        model_empty: 0,
+        rule_rejected: 0,
+      };
+      for (const product of visibleProducts) {
+        const intervals = (analysis.intervals ?? [])
+          .filter(i => i.productId === product.id && !i.sharedLayoutHidden && !i.joinedScopeIds?.length)
+          .sort((a, b) => a.startMs - b.startMs);
+        if (!intervals.length) {
+          productsWithoutFirstPlan += 1;
+          continue;
+        }
+        const req = intervals.length > 1
+          ? { sourceId: intervals[0].sourceId, productId: product.id, intervalId: '__all__', includeAllIntervals: true }
+          : { sourceId: intervals[0].sourceId, productId: product.id, intervalId: intervals[0].id };
+        let state = null;
+        try { state = await plans.status(project.path, req); } catch { state = null; }
+        if (!(state?.plans?.length > 0)) productsWithoutFirstPlan += 1;
+        for (const item of state?.coverage?.perOpening ?? []) {
+          const st = item.status ?? (item.distinctCount > 0 ? 'used' : 'unsubmitted');
+          if (Object.hasOwn(openingStatusCounts, st)) openingStatusCounts[st] += 1;
+          if (st !== 'used') unusedCandidateOpenings += 1;
+        }
+      }
+      planSummary = {
+        productsTotal: visibleProducts.length,
+        productsWithoutFirstPlan,
+        unusedCandidateOpenings,
+        openingStatusCounts,
+      };
+      summaryCache.set(project.path, { fp, value: planSummary });
+    }
+    let batchList = [];
+    if (batches) {
+      try { batchList = (await batches.list(project)).batches ?? []; } catch { batchList = []; }
+    }
+    const jobs = directExports?.list?.(project.id) ?? [];
+    const exportStarted = batchList.length > 0 || jobs.length > 0;
+    const unfinishedBatchFiles = batchList.flatMap(b => b.items ?? []).filter(i => i.status !== 'done' && i.status !== 'cancelled').length;
+    const unfinishedDirectFiles = jobs.filter(j => j.status !== 'done' && j.status !== 'cancelled').length;
+    return {
+      ...planSummary,
+      exportStarted,
+      unfinishedExportFiles: unfinishedBatchFiles + unfinishedDirectFiles,
+    };
+  }
   async function route(req, res, project, rest, authorize = async () => {}) {
+    if (rest === 'overview-summary' && req.method === 'GET') {
+      json(res, 200, await overviewSummary(project));
+      return true;
+    }
     if (!rest.startsWith('structure-')) return false;
     const query = Object.fromEntries(new URL(req.url, 'http://localhost').searchParams);
     let body;
@@ -61,5 +145,5 @@ export function createStructureWorkspace({ plans, batches, register = openProjec
     else return false;
     json(res, 200, body); return true;
   }
-  return { read, select, edit, route };
+  return { read, select, edit, overviewSummary, route };
 }

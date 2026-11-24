@@ -10,6 +10,7 @@ import '../lib/storage-migration.ts';
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import type { StructureEditorBridge } from './StructureWorkspace';
+import type { ProjectOverviewSummary, WholeLiveProgress } from '@/lib/structure-workspace';
 import { StructurePlanPreview } from './StructurePlanPreview';
 import { settleDraftWrites } from '@/lib/draft-save-barrier';
 import { BookmarkPlus, ClipboardCopy, ClipboardPaste, GalleryVerticalEnd, Layers, LibraryBig, MessageSquarePlus, MonitorDown, Plus, Settings2, TriangleAlert, Upload, X } from 'lucide-react';
@@ -3161,6 +3162,41 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
   };
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportClipId, setExportClipId] = React.useState<string | null>(null);
+  const ownerProjectId = structure?.ownerId ?? projectId;
+  const [overviewSummary, setOverviewSummary] = React.useState<ProjectOverviewSummary | null>(null);
+  const [wholeLive, setWholeLive] = React.useState<WholeLiveProgress | null>(null);
+  const [wholeLiveStarting, setWholeLiveStarting] = React.useState(false);
+  const refreshOverview = React.useCallback(async () => {
+    try { setOverviewSummary(await api.overviewSummary(ownerProjectId)); } catch { /* Keep existing counters if summary is momentarily unavailable. */ }
+  }, [ownerProjectId]);
+  React.useEffect(() => {
+    void refreshOverview();
+    void api.wholeLiveStatus(ownerProjectId).then(setWholeLive).catch(() => {});
+  }, [ownerProjectId, refreshOverview]);
+  React.useEffect(() => {
+    if (wholeLive?.status !== 'running') return;
+    const timer = window.setInterval(() => {
+      void api.wholeLiveStatus(ownerProjectId).then(next => {
+        setWholeLive(next);
+        void refreshOverview();
+        if (next.status !== 'running') structure?.onAnalysisUpdated?.();
+      }).catch(() => {});
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [ownerProjectId, wholeLive?.status, refreshOverview, structure]);
+  const triggerWholeLive = async () => {
+    if (wholeLiveStarting || wholeLive?.status === 'running') return;
+    setWholeLiveStarting(true);
+    try {
+      const next = await api.startWholeLive(ownerProjectId);
+      setWholeLive(next);
+      void refreshOverview();
+    } catch (e) {
+      toast.showError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWholeLiveStarting(false);
+    }
+  };
   /* the picture's menu is built before this: it reaches export through a ref */
   const exportTrayRef = React.useRef<ExportTrayHandle>(null);
   const openClipExport = React.useCallback((clipId: string) => {
@@ -3245,6 +3281,18 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
                 <Plus size={13} />
                 <span>添加视频</span>
               </button>
+              <button type="button" data-action="whole-live-analyze" disabled={wholeLiveStarting || wholeLive?.status === 'running'} onClick={() => void triggerWholeLive()} className="flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-50">
+                <span>{wholeLive?.status === 'running' ? '整场分析中…' : '整场分析'}</span>
+              </button>
+              {overviewSummary && <div data-testid="project-overview-counters" className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] tabular-nums text-[var(--text-muted)]">
+                <span>待出首条方案商品 <strong className="text-[var(--text)]">{overviewSummary.productsWithoutFirstPlan}</strong></span>
+                <span aria-hidden>·</span>
+                <span>未用候选开头 <strong className="text-[var(--text)]">{overviewSummary.unusedCandidateOpenings}</strong></span>
+                {overviewSummary.exportStarted && <>
+                  <span aria-hidden>·</span>
+                  <span data-testid="unfinished-export-counter" className="text-[var(--accent)]">未写完视频文件 <strong>{overviewSummary.unfinishedExportFiles}</strong></span>
+                </>}
+              </div>}
               <button type="button" onClick={() => requestFeedback()} className="flex h-[26px] shrink-0 items-center rounded-md px-2 text-[12px] text-[var(--text-dim)] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95">问题反馈</button>
               <WebUpdateButton />
               {!studioHost && <Tooltip label={t('desktop.title')} side="bottom">

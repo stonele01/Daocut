@@ -72,7 +72,7 @@ function openingExcerpt(text: string, type: string): string {
 }
 
 /** The title describes the actual first played clip; the subtitle distinguishes its selling-point body. */
-export function structurePlanCard(plan: Pick<StructurePlan, 'clips' | 'coreIds' | 'coreLabels' | 'durationMs'> & Partial<Pick<StructurePlan, 'speed' | 'version'>>) {
+export function structurePlanCard(plan: Pick<StructurePlan, 'clips' | 'coreIds' | 'coreLabels' | 'durationMs'> & Partial<Pick<StructurePlan, 'speed' | 'version' | 'durationVariant' | 'referenceDuration'>>) {
   const coreIds = [...new Set(plan.coreIds)];
   const opening = plan.clips[0];
   const type = opening ? openingType(opening.roles, opening.text) : '';
@@ -96,6 +96,7 @@ export function structurePlanCard(plan: Pick<StructurePlan, 'clips' | 'coreIds' 
   ].join('，') : '';
   const seconds = plan.durationMs / 1000;
   const accelerated = plan.speed === 1.3;
+  const isShort = plan.durationVariant === 'short';
   return {
     openingType: type,
     title: openingLabel ? `${type}｜${openingLabel}` : '开头待核对',
@@ -104,10 +105,12 @@ export function structurePlanCard(plan: Pick<StructurePlan, 'clips' | 'coreIds' 
     hook: opening?.text.trim() ? `开头原话：${excerpt(opening.text)}` : '开头原话待核对',
     fullHook: opening?.text ?? '',
     blocks, summary, coreCount: coreIds.length, speedLabel: structureSpeedLabel(plan),
-    durationInRange: seconds >= 30 && seconds <= (accelerated ? 40 : 50),
+    durationInRange: isShort ? (seconds >= 13.8 && seconds <= 40) : (seconds >= 30 && seconds <= (accelerated ? 40 : 50)),
     durationLabel: `${Number.isInteger(seconds) ? seconds : seconds.toFixed(1)} 秒`,
-    durationHint: accelerated
-      ? seconds < 30 ? '不足30秒' : seconds > 40 ? '超过40秒' : '30～40秒内'
-      : seconds < 30 ? '不足30秒 · 可用' : seconds > 50 ? '超过50秒 · 可用' : '参考时长内',
+    durationHint: isShort
+      ? '完整短版 · 可用'
+      : accelerated
+        ? seconds < 30 ? '不足30秒' : seconds > 40 ? '超过40秒' : '30～40秒内'
+        : seconds < 30 ? '不足30秒 · 可用' : seconds > 50 ? '超过50秒 · 可用' : '参考时长内',
   };
 }

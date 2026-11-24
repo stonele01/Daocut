@@ -4,7 +4,7 @@ import { ArrowUpRight, ChevronDown, ListVideo, Play, RefreshCw, X } from 'lucide
 import { api, ApiError } from '@/api';
 import { requestFeedback } from '@/lib/feedback-request';
 import { useHostPanel } from '@/lib/host';
-import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type StructurePlan, type StructurePlansState, type StructureScope, type StructureWorkspaceState } from '@/lib/structure-workspace';
+import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type OpeningStatus, type StructurePlan, type StructurePlansState, type StructureScope, type StructureWorkspaceState } from '@/lib/structure-workspace';
 import { sourceTime } from '@/lib/product-analysis';
 import { structureDraftLabel, structurePlanCard } from '@/lib/structure-plan-card';
 import { ProjectView } from './ProjectView';
@@ -25,10 +25,19 @@ export interface StructureEditorBridge {
 }
 const button = 'rounded border border-[var(--border)] px-2 py-1 text-[12px] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40';
 const scopeKey = (scope: StructureScope | null) => scope ? `${scope.sourceId}:${scope.productId}:${scope.intervalId}:${scope.startMs ?? ''}:${scope.endMs ?? ''}` : '';
+const OPENING_STATUS_TONE: Record<OpeningStatus, string> = {
+  used: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+  unsubmitted: 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)]',
+  submitted_pending: 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300',
+  request_failed: 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+  model_empty: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+  rule_rejected: 'border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-300',
+};
 const planPollKey = (state: StructurePlansState | null) => state ? JSON.stringify([
   state.status, state.version, state.currentRulesVersion, state.taskKey, state.complete, state.recoverable, state.retryable, state.canContinue,
   state.savedVersions?.map(item => `${item.version}:${item.taskKey}`),
   state.plans.map(plan => plan.id), state.coverage?.covered, state.coverage?.openingCovered, state.coverage?.remainingIds,
+  state.coverage?.perOpening?.map(item => [item.openingId, item.status, item.distinctCount]),
   state.usablePlanIds, state.issues?.map(issue => [issue.code, issue.message]), state.confirmation, state.context?.visibility,
 ]) : '';
 
@@ -261,12 +270,12 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     }
     finally { if (generation.current === token) setWorking(false); }
   };
-  const requestMissingOpenings = async () => {
+  const requestMissingOpenings = async (openingStatuses?: OpeningStatus[]) => {
     const selected = scope, version = currentRules.current;
     if (!selected) return;
     const token = ++generation.current; request.current += 1; setWorking(true); setError('');
     try {
-      const next = await api.structurePlans(projectId, selected, version, { fillMissingOpenings: true });
+      const next = await api.structurePlans(projectId, selected, version, { fillMissingOpenings: true, ...(openingStatuses?.length ? { openingStatuses } : {}) });
       if (generation.current !== token || scopeKey(currentScope.current) !== scopeKey(selected)) return;
       if (next.confirmation?.enabled) setConfirmation({ scope: selected, plan: next.confirmation });
       else if (next.confirmation?.message) setError(next.confirmation.message);
@@ -284,7 +293,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     submitLock.current = true;
     const selected = confirmation.scope, plan = confirmation.plan, version = plan.rulesVersion ?? currentRules.current, token = ++generation.current;
     setConfirmation(null); setWorking(true); setError('');
-    try { const next = plan.retry && plan.taskKey ? await api.retryStructurePlans(projectId, selected, plan.taskKey, version, plan.id!) : await api.generateStructurePlans(projectId, selected, plan.id!, !!plan.continuation, version, !!plan.fillMissingOpenings); if (generation.current === token) acceptPlans(next, version); }
+    try { const next = plan.retry && plan.taskKey ? await api.retryStructurePlans(projectId, selected, plan.taskKey, version, plan.id!) : await api.generateStructurePlans(projectId, selected, plan.id!, !!plan.continuation, version, !!plan.fillMissingOpenings, plan.openingStatuses); if (generation.current === token) acceptPlans(next, version); }
     catch (e) {
       if (generation.current === token) {
         if (!await recoverSelectionChangedError(e, selected, version, () => generation.current === token)) {
@@ -342,6 +351,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   const missingOpeningsCount = plans?.coverage?.openingCovered != null
     ? Math.max(0, plans.coverage.total - plans.coverage.openingCovered)
     : (plans?.coverage?.remainingIds.length ?? 0);
+  const unsubmittedOpeningsCount = plans?.coverage?.perOpening?.filter(item => item.status === 'unsubmitted').length ?? 0;
   const exportSelected = async (options: StructureBatchExportOptions) => {
     if (!scope || !plans?.taskKey || !selectedIds.length || selectedIds.some(id => !isSavedStructurePlanUsable(plans, id)) || switchLock.current) throw new Error('请等待保存完成后，重新勾选已保存的方案');
     switchLock.current = true; setSwitching(true); setBatchPreparing(true); setError('');
@@ -432,8 +442,26 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           {needsStructureGeneration(plans) && <button className={`${button} mt-2 w-full border-transparent bg-[var(--accent)] text-[var(--accent-text,#fff)] hover:brightness-110`} disabled={working || switching} onClick={() => void compose(scope)}>{working ? '正在读取…' : plans?.status === 'idle' ? '拼结构' : '继续拼结构'}</button>}
           {(canUpgradeStructureRules(plans) || canFillMissingOpenings(plans)) && <div className="mt-2 flex flex-wrap gap-1.5">
             {canUpgradeStructureRules(plans) && <button type="button" className="inline-flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[11px] text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40" disabled={working || switching} onClick={() => void requestLatestRules()}>按当前规则重拼{rulesShortTag ? `（${rulesShortTag}）` : ''}</button>}
-            {canFillMissingOpenings(plans) && <button type="button" className="inline-flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[11px] text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40" disabled={working || switching} onClick={() => void requestMissingOpenings()}>补充未出方案的开头{missingOpeningsCount > 0 ? `（${missingOpeningsCount} 个）` : ''}</button>}
+            {canFillMissingOpenings(plans) && <button type="button" className="inline-flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[11px] text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40" disabled={working || switching} onClick={() => void requestMissingOpenings(unsubmittedOpeningsCount > 0 && unsubmittedOpeningsCount < missingOpeningsCount ? ['unsubmitted'] : undefined)}>{unsubmittedOpeningsCount > 0 && unsubmittedOpeningsCount < missingOpeningsCount ? `优先补尚未提交（${unsubmittedOpeningsCount}）` : `补充未出方案的开头${missingOpeningsCount > 0 ? `（${missingOpeningsCount} 个）` : ''}`}</button>}
+            {canFillMissingOpenings(plans) && unsubmittedOpeningsCount > 0 && unsubmittedOpeningsCount < missingOpeningsCount && <button type="button" className="inline-flex h-7 items-center justify-center whitespace-nowrap rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[11px] text-[var(--text-muted)] transition duration-150 hover:border-[var(--accent)] hover:text-[var(--text)] active:scale-95 disabled:opacity-40" disabled={working || switching} onClick={() => void requestMissingOpenings()}>补全部未出（{missingOpeningsCount}）</button>}
           </div>}
+          {!!plans?.coverage?.perOpening?.length && <details data-opening-status-panel className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px]">
+            <summary className="cursor-pointer select-none font-medium text-[var(--text)]">候选开头状态 · {plans.coverage.perOpening.length} 个（未用 {plans.coverage.perOpening.filter(o => o.status !== 'used').length}）</summary>
+            <ul className="mt-1.5 max-h-48 space-y-1.5 overflow-y-auto border-t border-[var(--border)] pt-1.5">
+              {plans.coverage.perOpening.map(item => {
+                const st = item.status ?? (item.distinctCount > 0 ? 'used' : 'unsubmitted');
+                const label = item.statusLabel ?? (item.distinctCount > 0 ? '已用' : '尚未提交');
+                return <li key={item.openingId} data-opening-status={st} data-opening-id={item.openingId} className="rounded border border-[var(--border)]/70 bg-[var(--bg-hover)]/40 p-1.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-medium ${OPENING_STATUS_TONE[st]}`}>{label}</span>
+                    {item.startMs != null && item.endMs != null && <span className="truncate text-[10px] tabular-nums text-[var(--text-dim)]">{sourceTime(item.startMs)}–{sourceTime(item.endMs)}</span>}
+                  </div>
+                  {item.text && <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-[var(--text)]" title={item.text}>{item.text}</p>}
+                  {item.reason && st !== 'used' && <p className="mt-0.5 text-[10px] leading-snug text-[var(--text-muted)]">{item.reason}</p>}
+                </li>;
+              })}
+            </ul>
+          </details>}
           {plans?.status === 'busy' && <p className="mt-2">公共任务正在处理或等待恢复，未重复生成</p>}
           {plans?.status === 'running' && <p className="mt-2 text-[var(--text-muted)]">AI 正在拼结构，返回后自动保存；切换或重开只读取进度，不重复发送</p>}
           {plans?.status === 'failed' && <p role="alert" className="mt-2 text-[var(--warn)]">本次生成失败，已有方案已保留</p>}
@@ -473,7 +501,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           return <article data-structure-plan={plan.id} className={`ml-3 flex min-h-[176px] flex-col rounded-lg border p-2.5 transition-all duration-200 animate-in fade-in slide-in-from-top-1 ${selected ? 'border-[var(--accent)]' : 'border-[var(--border)] hover:border-[var(--text-dim)]'}`} style={{ background: selected ? 'color-mix(in srgb, var(--accent) 12%, var(--dock-pane))' : 'var(--surface)' }}>
             <label className="mb-2 flex cursor-pointer items-center gap-2 text-[11px]">
               <input type="checkbox" aria-label={`选择方案 ${number} 导出`} checked={selectedIds.includes(plan.id)} disabled={switching || !isSavedStructurePlanUsable(plans, plan.id)} onChange={() => setSelectedPlans(previous => toggleStructurePlan(previous, plan.id))} className="h-3.5 w-3.5 accent-[var(--accent)] transition" />
-              <span className="flex-1">方案 {String(number).padStart(3, '0')}</span><span className="font-semibold tabular-nums">{card.durationLabel}</span>
+              <span className="flex-1 truncate">方案 {String(number).padStart(3, '0')}{plan.durationVariant === 'short' ? <span className="ml-1.5 rounded bg-[var(--surface-2)] px-1 py-0.5 text-[9.5px] text-[var(--accent)]">短版</span> : null}{plan.audioDeduped ? <span className="ml-1 rounded bg-[var(--surface-2)] px-1 py-0.5 text-[9.5px] text-[var(--text-muted)]">已去重</span> : null}</span><span className="font-semibold tabular-nums">{card.durationLabel}</span>
             </label>
             <p className="line-clamp-2 text-[11px] leading-4 text-[var(--text-muted)]" title={card.fullCoreQuotes}>{card.subtitle}</p>
             <div aria-label="方案结构" className="mt-2.5 flex gap-1 overflow-x-auto pb-0.5">

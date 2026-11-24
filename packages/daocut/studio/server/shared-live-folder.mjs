@@ -5,7 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { readPrefs, writePrefs } from './prefs.mjs';
-import { readState, markOpened } from './projects.mjs';
+import { listProjects, readState, markOpened } from './projects.mjs';
+import { readProductAnalysis } from './product-analysis.mjs';
 import { browseSharedLibraryFolder, createSharedMediaProject, sharedMediaManifest, SharedMediaError } from './shared-media.mjs';
 import { mediaContentHash, withMediaReferenceSnapshot } from '../../src/shared-media-reference.mjs';
 
@@ -162,33 +163,66 @@ async function openPersonal(/** @type {OpenInput} */ input, /** @type {Dependenc
   const onIdentityProgress = (/** @type {import('../../src/shared-media-reference.mjs').IdentityProgress} */value) => dependencies.progress?.({ stage: 'identifying-video', ...value });
   dependencies.progress?.({ stage: 'finding-project' });
   const matches = []; let replaced = false;
-  for (const recent of (await readState()).recent) {
+  const seenRoots = new Set();
+  const candidates = [];
+  for (const entry of (await readState()).recent) {
+    const resolved = await realpath(entry.path).catch(() => entry.path);
+    if (seenRoots.has(resolved)) continue;
+    seenRoots.add(resolved);
+    candidates.push(entry);
+  }
+  for (const entry of await listProjects()) {
+    if (entry.missing) continue;
+    const resolved = await realpath(entry.path).catch(() => entry.path);
+    if (seenRoots.has(resolved)) continue;
+    seenRoots.add(resolved);
+    candidates.push(entry);
+  }
+  const hasSavedResults = async (/** @type {string} */ projectPath) => {
+    try {
+      const { analysis } = await readProductAnalysis(projectPath);
+      if ((analysis.intervals?.length ?? 0) > 0 || (analysis.candidates?.length ?? 0) > 0) return true;
+      const transcripts = await readdir(join(projectPath, '.film', 'product-transcripts')).catch(() => []);
+      if (transcripts.some(name => name.endsWith('.json'))) return true;
+      const plans = await readdir(join(projectPath, '.film', 'ai-structure-plans')).catch(() => []);
+      if (plans.some(name => name.endsWith('.json'))) return true;
+    } catch { /* Treat unreadable state as empty when ranking duplicates. */ }
+    return false;
+  };
+  for (const recent of candidates) {
     // A structure draft is a child of the live project, not another live workspace.
     // Reopen the parent; its individual edits remain available through Edit copy.
     if ((await stat(join(recent.path, '.film/structure-draft.json')).catch(() => null))?.isFile()) continue;
     if (!(await stat(join(recent.path, 'film.html')).catch(() => null))?.isFile()) continue;
     for (const [asset, source] of Object.entries((await sharedMediaManifest(recent.path)).items)) {
-      if (source.libraryId !== live.library.id || source.relativePath !== video.path) continue;
-      if (source.size !== video.size || Math.abs(source.mtimeMs - video.mtimeMs) > 2000) { replaced = true; continue; }
+      const sameLibraryPath = source.libraryId === live.library.id && source.relativePath === video.path;
+      const sameBasename = basename(String(source.relativePath ?? '')) === basename(video.path);
+      if (!sameLibraryPath && !(sameBasename && source.size === video.size)) continue;
+      if (sameLibraryPath && (source.size !== video.size || Math.abs(source.mtimeMs - video.mtimeMs) > 2000)) { replaced = true; continue; }
+      if (!sameLibraryPath && source.size !== video.size) continue;
       // Old projects keep their original full identity; new projects carry the bounded fingerprint kind.
       const sha256 = await mediaContentHash(path, { identityKind: source.identityKind, onProgress: onIdentityProgress });
-      if (source.sha256 !== sha256) { replaced = true; continue; }
+      if (source.sha256 !== sha256) { if (sameLibraryPath) replaced = true; continue; }
       const info = await stat(recent.path);
-      matches.push({ project: { ...recent, name: basename(recent.path), missing: false, createdAt: Math.round(info.birthtimeMs || info.ctimeMs) }, asset, source });
+      const rich = await hasSavedResults(recent.path);
+      matches.push({ project: { ...recent, name: basename(recent.path), missing: false, createdAt: Math.round(info.birthtimeMs || info.ctimeMs) }, asset, source, sameLibraryPath, rich });
       break;
     }
   }
   if (replaced && !matches.length) throw fail('原视频内容或时间已变化，可能已被替换，请核对来源；没有打开旧分析或重新分析');
   if (input.projectId && input.createNew) throw fail('请选择继续已有工程或新建工程', 400);
   if (!input.createNew) {
-    const selected = input.projectId ? matches.find(m => m.project.id === input.projectId) : matches.length === 1 ? matches[0] : null;
+    const richMatches = matches.filter(m => m.rich);
+    const exactMatches = matches.filter(m => m.sameLibraryPath);
+    const preferred = richMatches.length === 1 ? richMatches[0] : exactMatches.length === 1 && (!richMatches.length || richMatches.includes(exactMatches[0])) ? exactMatches[0] : matches.length === 1 ? matches[0] : null;
+    const selected = input.projectId ? matches.find(m => m.project.id === input.projectId) : preferred;
     if (input.projectId && !selected) throw fail('所选工程与此视频身份不匹配');
     if (selected) {
       dependencies.progress?.({ stage: 'reading-analysis' });
       const sharedRead = await dependencies.refresh?.(selected.project.path);
       return { status: 'opened', reused: true, project: await markOpened(selected.project.id), asset: selected.asset, source: selected.source, ...(sharedRead ? { sharedRead } : {}) };
     }
-    if (matches.length > 1) return { status: 'choose-project', projects: matches.map(m => m.project) };
+    if (matches.length > 1) return { status: 'choose-project', projects: matches.sort((a, b) => Number(b.rich) - Number(a.rich) || Number(b.sameLibraryPath) - Number(a.sameLibraryPath)).map(m => m.project) };
   }
   const made = await createSharedMediaProject({ libraryId: live.library.id, videoPath: video.path, requestId: input.requestId }, { initialize: dependencies.initialize, onIdentityProgress, onStage: stage => dependencies.progress?.({ stage }) });
   return { status: 'opened', reused: false, ...made };

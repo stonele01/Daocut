@@ -1,5 +1,48 @@
 # Daocut 当前交接
 
+## 2026-11-24 整场分析与拼接全链路升级（`feat/whole-live-pipeline-0.2.91`）
+
+- **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于 `4955090`（`feat/p0-ui-perf-0.2.90`，完整保留极简界面框架与豆包标准版 2.0 后台配置，未改动 `.feat-0290` / `.fix286` / `.fix278` / `.p29` / `.feat-packaging` 及生产目录）。
+- **核心改动（3 个里程碑顺序落地）**：
+  - **里程碑 1（数据归集与任务并发底座）**：
+    - `packages/daocut/studio/server/product-discovery.mjs`：新增同场同名商品跨讲解段归一化归并（`normProductName`、`knownByName`、`sameLiveProduct`），拓展闲聊过渡匹配并把闲聊静默归入 `chitchat`（留原片、不打标、不进 `unassigned` 待确认队列、不切碎/阻塞相邻讲解段）。
+    - `packages/daocut/studio/server/text-structure.mjs`：新增 `salvageTruncatedJson`、`isPartialRecovery`、`hasSalvageableContent`，仅在未闭合截断时抢救完整前缀片段/方案并标记 `partialRecovery: true`（绝不伪造截断 `prices`，且拒绝闭合根对象后附带非法尾随文本的串行抢救）。
+    - `packages/daocut/studio/server/live-analysis.mjs` & `product-workflow.mjs`：分析任务锁从工程/源级细化为 `(productId, intervalId)` 区间级并发执行（转写/拆品保持源级互斥），状态写入接入 `withStateLock`/`updateState` 串行化保护。
+    - `packages/daocut/studio/server/structure-plans.mjs` & `whole-live-pipeline.mjs`（新增）& `server.mjs`：支持跨讲解段 `includeAllIntervals` / `intervalId: '__all__'` 联合输入与 `localIntervalIds` 定位映射；新增可断点续跑的整场编排器 `.film/whole-live-progress.json`（同步 `startingRuns` 去重、同源串行准备后按商品并发分析并在首商品/就绪商品完成后立即拼结构、单品失败隔离、`retryAcknowledged` 显式门控防静默重发付费重试、按完成度聚合 `complete`/`partial`/`failed` 且绝不自动导出），接入 `POST /api/projects/:id/whole-live/start` 与 `GET /api/projects/:id/whole-live/status`。
+    - `packages/daocut/studio/server/shared-live-folder.mjs` & `projects.mjs`：重开同一直播文件夹除近期列表外回溯扫描 `listProjects()`，按原片大小/哈希匹配并优先恢复已含分析/字幕/方案的工程；阻止在 `.daocut-shared/manifest.json` 目录误建空白 `film.html`（返回 `409 live-folder-not-project`）。
+  - **里程碑 2（拼接规则引擎升级）**：
+    - `packages/daocut/studio/server/ai-structure.mjs`、`ai-structure-priced.mjs`、`structure-plan-availability.mjs`、`prompts/03-compose-structure-v11.txt`（新增）：冻结历史 `ai-structure-plans-v10` 不变（保持 `0.2.89` 兼容与 `38999ms` 基线测试），新增 `WHOLE_LIVE_VERSION = 'ai-structure-plans-v11'` 作为默认 `AI_STRUCTURE_VERSION`（`shortMinDurationMs: 13846`、`shortMinSourceDurationMs: 18000`、`allowTieredPrices: true`、`dedupOverlappingAudio: true`）。
+    - `packages/daocut/studio/server/structure-composition.mjs`：支持多讲解区间 `engineInput.scopes` 联选与跨段 `requires`（保留「今天刚才买到的」等买赠限制前置条件）。
+    - `packages/daocut/studio/server/ai-structure-order.mjs`：区分档位条件（`TIER_CONDITION_KEYS`，允许「一袋 15.9 / 三袋 39.9」多档共存，同时继续拦截 `规格` 冲突）；支持 ~24s 完整连贯短版（`durationVariant: 'short'`）；新增 `dedupSequenceClips` 审核前自动原声包含/边界重叠去重（标记 `audioDeduped` 且不改写原始 `candidates`）。
+  - **里程碑 3（6 种开头状态透出、补拼与首页计数器）**：
+    - `packages/daocut/studio/server/ai-structure-plans.mjs`：为 `coverage.perOpening` 透出 6 种状态（`used` 已用 / `unsubmitted` 尚未提交 / `submitted_pending` 已提交未收到结果 / `request_failed` 请求失败 / `model_empty` 模型没给方案 / `rule_rejected` 提案被规则拒绝）、原话/起止时间与原因，`openingId` 本地化；支持 `openingStatuses` 筛选（优先补发 `unsubmitted`），补发前 0 成本自动恢复 `submitted_pending` 本地已保存返回。
+    - `packages/daocut/studio/server/structure-workspace.mjs` & `server.mjs`：新增 `overviewSummary` 与 `GET /api/projects/:id/overview-summary`，并为 `GET /api/projects` 挂载 `overview`（目录修改时间指纹缓存静态方案统计 + 实时读取 `.film/structure-export-batches` 与 `exports.list()`，`GET /api/projects` 使用 4 并发上限工作池）。
+    - `packages/daocut/studio/ui/src/api.ts`、`lib/structure-workspace.ts`、`lib/structure-plan-card.ts`、`components/ProjectsView.tsx`、`components/ProjectView.tsx`、`components/StructureWorkspace.tsx`：首页与工程顶栏展示「待出首条方案商品」「未用候选开头」，仅在开始导出后展示「未写完视频文件」；草稿态通过 `structure?.ownerId ?? projectId` 锚定父工程发起整场分析与概览查询；方案卡透出 `短版` / `已去重` 徽标、可折叠 6 状态原话清单面板及「优先补尚未提交」按钮（发送 `openingStatuses: ['unsubmitted']`）。
+- **新增测试文件**：
+  - `packages/daocut/studio/server/milestone1-whole-live.test.mjs`（1.1–1.4：同场跨段合并/闲聊静默、截断 JSON 抢救与脏尾拒收、并发启动去重与 `retryRequired` 人工确认门控、同文件夹复用）
+  - `packages/daocut/studio/server/milestone2-rules-engine.test.mjs`（2.1–2.4：跨段连选与条件句、双档价格共存、~24s 短版与原声去重）
+  - `packages/daocut/studio/server/acceptance-1123.test.mjs`（6 开头状态+原话/时间/原因、`unsubmitted` 优先补发与 0 成本恢复、全部 7 项 11.23 验收场景端到端及手动作业批导出计数归零）
+  - `packages/daocut/studio/server/acceptance-1123-browser.test.mjs`（Playwright 真实构建 UI 端到端回归：首页/顶栏计数器、整场触发不自动导出、6 状态面板、短版/已去重徽标、优先补发与导出后显示未写完文件数）
+- **独立只读 Codex MCP 审查与修复（`gpt-5.6-sol`, `reasoning_effort: low`, `cwd: D:\CodexWork\Daocut\.feat-0291`）**：
+  - **首轮分域双路复审**发现 2 个 Blocking、2 个 High、2 个 Medium，已全部修复并通过复测：
+    1. `whole-live-pipeline.mjs`：在 `start()` 首个 `await` 前加入同步 `startingRuns` 占位防并发重复扣费；取消对 `plan.retryRequired === true` 及失败结构的静默自动重试，未传显式 `retryAcknowledged: true` 时暂停为 `retry_required`；末态聚合改为 `complete` / `partial` / `failed`。
+    2. `text-structure.mjs`：`salvageTruncatedJson` 对已闭合根对象后跟非空白/非代码围栏尾随内容直接拒收返回 `null`。
+    3. `server.mjs` + `structure-workspace.mjs`：`GET /api/projects` 改为 4 并发工作池；`overviewSummary` 新增按 `.film/product-analysis.json` / `ai-structure-plans` / `live-analysis` 时间戳缓存静态方案统计，导出部分保持实时读取 `batches.list` / `exports.list`。
+    4. `StructureWorkspace.tsx`：「优先补尚未提交」按钮修复为显式传入 `['unsubmitted']`，并在 `acceptance-1123-browser.test.mjs` 增加请求参数断言。
+  - **二次只读确认（`gpt-5.6-sol`, `low`）**：4 类修复均确认通过，无遗留 Blocking/High 缺陷。
+- **隔离实测结果（`.tmp/` 隔离目录，清除 `OPENFILM_*`、`DAOCUT_COMPANY_*`）**：
+  - **末次代码修复后（覆盖 M1/M2/M3 核心与全部修复文件）**：
+    - `git diff --check HEAD`：退出码 `0`
+    - `npx pnpm@9.15.9 typecheck`：退出码 `0`（`shared`、`daocut`、`desktop`）
+    - `npx pnpm@9.15.9 build`：退出码 `0`（`daocut build:ui` + `@daocut/desktop build:shell`）
+    - 串行运行 10 个核心/新增测试集（`milestone1-whole-live`、`milestone2-rules-engine`、`acceptance-1123`、`acceptance-1123-browser`、`text-response-receipt`、`ai-structure-plans`、`structure-workspace`、`structure-rules-entry-browser`、`structure-batch-ui-browser`、`structure-workspace.test.ts`）：**91/91 通过，0 失败**。
+  - **Codex 修复前全量 28 组回归基线**：`task-617` 中 `246/265` 通过（含其余 7 组 Phase 2 Playwright 浏览器测试；当时仅 `live-analysis.test.mjs` 因未建 `.test-temp` 与 `product-range-edit-browser.test.mjs` 超时未过，随后在创建 `.test-temp` 条件下重跑该 2 组 **19/19 通过，0 失败**；其中 `live-analysis.mjs` 与前端交互后续未再变更）。
+- **未验证边界（需实机环境验收）**：
+  - 本机与测试均通过本地合成 MP4/VTT 与模拟文字/转写模型响应完成，真实 11.23 直播录播文件在豆包 2.0 云端 ASR、DeepSeek 线上真实返回（含长尾截断与多商品并发耗时）及 Windows 目标剪映客户端实际导入播放仍待在隔离真机环境实测验收。
+  - 当前工作区未执行 `apps/company-service` 测试或 Windows NSIS 安装包构建（`0.2.91` 仅作用于 `packages/daocut` 整场分析与拼接全链路）。
+
+---
+
 ## 2026-11-24 Phase 2：极简界面重构（P1-B/C）、22 条精准提示（P1-A）、豆包标准版 2.0 后台接入与导出防卡死取消修复（`feat/p0-ui-perf-0.2.90`）
 
 - **工作树与基线**：`D:\CodexWork\Daocut\.feat-0290`，分支 `feat/p0-ui-perf-0.2.90`，Phase 2 基于 Phase 1 提交 `cf49200`（`cf492007e03ffa9bb2e8cd59160cc3737796b729`，叠加于 `4c15d08` 之上）。已清理 `.tmp/ui-mockup.html`。

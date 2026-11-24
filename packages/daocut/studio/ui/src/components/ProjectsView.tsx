@@ -729,6 +729,13 @@ function ProjectCard({
             {project.missing ? <span className="truncate text-[var(--err)]">· {t('projects.missing')}</span> : null}
             {project.working ? <span className="truncate text-[var(--accent)]">· {t('projects.agentRunning')}</span> : null}
           </button>
+          {project.overview && !project.missing ? (
+            <div data-testid={`home-overview-${project.id}`} className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] tabular-nums text-[var(--text-muted)]">
+              <span>待出首条方案商品 {project.overview.productsWithoutFirstPlan}</span>
+              <span>· 未用候选开头 {project.overview.unusedCandidateOpenings}</span>
+              {project.overview.exportStarted ? <span className="text-[var(--accent)]">· 未写完视频文件 {project.overview.unfinishedExportFiles}</span> : null}
+            </div>
+          ) : null}
         </div>
         {!selecting ? <ItemMenu project={project} onOpen={onOpen} onStartRename={onStartRename} onStartSelect={onStartSelect} onMoveToFolder={onMoveToFolder} onLocate={onLocate} onDelete={onDelete} size={14} /> : null}
       </div>

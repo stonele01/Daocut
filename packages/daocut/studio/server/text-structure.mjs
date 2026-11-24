@@ -35,19 +35,137 @@ const responseDigest = value => createHash('sha256').update(value).digest('hex')
 const responseInputDigest = ({ system, input }) => responseDigest(JSON.stringify([system, input]));
 const RESPONSE_RECEIPT_VERSION = 'deepseek-text-receipt-v1';
 
-function parseModelJson(text) {
-  const fenced = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(text);
-  try { return JSON.parse(fenced ? fenced[1] : text); }
-  catch { throw failure('MODEL_INVALID_JSON', '模型输出 JSON 无效'); }
+const partialRecoveries = new WeakSet();
+export const isPartialRecovery = value => value !== null && typeof value === 'object' && partialRecoveries.has(value);
+const markPartialRecovery = value => { if (value && typeof value === 'object') partialRecoveries.add(value); return value; };
+
+function stripCodeFencePrefix(text) {
+  if (typeof text !== 'string') return '';
+  const fenced = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n```\s*)?$/i.exec(text);
+  return (fenced ? fenced[1] : text).trim();
 }
 
-/** Only a completed, intact reply for these inputs can be recovered offline.
+function hasSalvageableContent(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (Array.isArray(value.candidates) && value.candidates.length > 0) return true;
+  if (Array.isArray(value.plans) && value.plans.length > 0) {
+    if (typeof value.schema === 'string' && /v(?:8|9|10)$/u.test(value.schema) && !Array.isArray(value.prices)) return false;
+    return true;
+  }
+  if (Array.isArray(value.products) && Array.isArray(value.ranges) && (value.products.length > 0 || value.ranges.length > 0)) return true;
+  return false;
+}
+
+/** Deterministic tail-salvage for truncated JSON objects. Never invents missing elements. */
+export function salvageTruncatedJson(rawText) {
+  const cleaned = stripCodeFencePrefix(rawText);
+  if (!cleaned) return null;
+  try {
+    const exact = JSON.parse(cleaned);
+    if (exact && typeof exact === 'object' && !Array.isArray(exact)) return { value: exact, salvaged: false, droppedTail: false };
+    return null;
+  } catch { /* Proceed with bracket/element-boundary salvage. */ }
+  const start = cleaned.indexOf('{');
+  if (start < 0) return null;
+  const source = cleaned.slice(start);
+  const stack = [];
+  let inString = false, escaped = false;
+  let rootEnd = -1;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{' || ch === '[') {
+      stack.push({ type: ch, openPos: i, safeEnd: i + 1 });
+      continue;
+    }
+    if (ch === ',') {
+      if (stack.length) stack[stack.length - 1].safeEnd = i;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      const top = stack.at(-1);
+      if (!top || (ch === '}' && top.type !== '{') || (ch === ']' && top.type !== '[')) break;
+      stack.pop();
+      if (!stack.length) { rootEnd = i + 1; break; }
+      // Parent container completed a nested value; wait for comma or parent close unless EOF happens right here.
+      stack[stack.length - 1].safeEnd = i + 1;
+    }
+  }
+  if (rootEnd > 0) {
+    // Reject completed root objects followed by trailing arbitrary non-fence text:
+    // prefix salvage applies to unclosed EOF truncations, not trailing contradictions.
+    if (!/^\s*(?:```)?\s*$/u.test(source.slice(rootEnd))) return null;
+    try {
+      const exactPrefix = JSON.parse(source.slice(0, rootEnd));
+      if (exactPrefix && typeof exactPrefix === 'object' && !Array.isArray(exactPrefix)) {
+        return { value: exactPrefix, salvaged: true, droppedTail: false };
+      }
+    } catch { /* Fall through to stack cut. */ }
+    return null;
+  }
+  if (!stack.length) return null;
+  const firstArray = stack.find(frame => frame.type === '[');
+  const cutFrame = firstArray ?? stack[0];
+  const cutAt = cutFrame.safeEnd;
+  const prefix = source.slice(0, cutAt).replace(/,\s*$/u, '');
+  const closeIndex = stack.indexOf(cutFrame);
+  const suffix = stack.slice(0, closeIndex + 1).reverse().map(frame => (frame.type === '[' ? ']' : '}')).join('');
+  try {
+    const parsed = JSON.parse(prefix + suffix);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return { value: parsed, salvaged: true, droppedTail: true };
+  } catch {
+    // Fallback: try closing from root object's safeEnd if array cut was invalid.
+    if (cutFrame !== stack[0] && stack[0].safeEnd > stack[0].openPos + 1) {
+      const rootPrefix = source.slice(0, stack[0].safeEnd).replace(/,\s*$/u, '');
+      try {
+        const rootParsed = JSON.parse(`${rootPrefix}}`);
+        if (rootParsed && typeof rootParsed === 'object' && !Array.isArray(rootParsed)) {
+          return { value: rootParsed, salvaged: true, droppedTail: true };
+        }
+      } catch { /* Unsalvageable. */ }
+    }
+    return null;
+  }
+}
+
+function normalizeSalvagedPayload(value) {
+  if (Array.isArray(value.candidates) && !Array.isArray(value.issues)) value.issues = [];
+  if (Array.isArray(value.products) && Array.isArray(value.ranges) && !Array.isArray(value.issues)) value.issues = [];
+  return markPartialRecovery(value);
+}
+
+function parseModelJson(text, { allowSalvage = true } = {}) {
+  const fenced = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(text);
+  try { return JSON.parse(fenced ? fenced[1] : text); }
+  catch {
+    if (allowSalvage) {
+      const attempt = salvageTruncatedJson(text);
+      if (attempt?.salvaged && hasSalvageableContent(attempt.value)) return normalizeSalvagedPayload(attempt.value);
+    }
+    throw failure('MODEL_INVALID_JSON', '模型输出 JSON 无效');
+  }
+}
+
+/** Only a completed, intact reply (or salvageable tail-truncated reply) for these inputs can be recovered offline.
  * The one audited wording cleanup may also recover its unchanged older rules. */
 export function recoverDeepSeekTextResponse(receipt, request) {
-  if (receipt?.responseVersion !== RESPONSE_RECEIPT_VERSION || receipt.provider !== 'deepseek' || receipt.status !== 'completed' || receipt.httpStatus !== 200) return undefined;
+  if (receipt?.responseVersion !== RESPONSE_RECEIPT_VERSION || receipt.provider !== 'deepseek' || receipt.httpStatus !== 200) return undefined;
+  const completed = receipt.status === 'completed';
+  const truncatedIncomplete = receipt.status === 'incomplete' && receipt.incompleteReason !== 'content_filter';
+  if (!completed && !truncatedIncomplete) return undefined;
   const acceptedInputs = [responseInputDigest(request), responseInputDigest({ ...request, system: textStructureCachePrompt(request.system) })];
   if (typeof receipt.rawText !== 'string' || receipt.rawTextSha256 !== responseDigest(receipt.rawText) || !acceptedInputs.includes(receipt.inputSha256)) throw failure('MODEL_INPUT_CHANGED', '保存的文字返回与本次输入不匹配，未重新发送');
-  return parseModelJson(receipt.rawText);
+  if (completed) return parseModelJson(receipt.rawText);
+  const attempt = salvageTruncatedJson(receipt.rawText);
+  if (attempt?.salvaged && hasSalvageableContent(attempt.value)) return normalizeSalvagedPayload(attempt.value);
+  return undefined;
 }
 
 export function textResponseIncompleteMessage(receipt) {
@@ -137,11 +255,17 @@ export function createDeepSeekTextClient({ getConfig, getPublicConfig, fetch: fe
         if (Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0) usage.output_tokens_details = { reasoning_tokens: reasoningTokens };
         const text = (Array.isArray(body.output) ? body.output : []).flatMap(x => Array.isArray(x?.content) ? x.content : []).filter(x => x?.type === 'output_text' && typeof x.text === 'string').map(x => x.text).join('');
         const incompleteReason = ['max_output_tokens', 'content_filter'].includes(body.incomplete_details?.reason) ? body.incomplete_details.reason : null;
+        const salvagedIncomplete = body.status === 'incomplete' && incompleteReason !== 'content_filter'
+          ? salvageTruncatedJson(text)
+          : null;
+        const canRecoverIncomplete = Boolean(salvagedIncomplete?.salvaged && hasSalvageableContent(salvagedIncomplete.value));
         // Persist visible response text before parsing or rejecting it. Keep internal
         // reasoning text, credentials, headers and arbitrary provider metadata out.
         await onReceipt?.({ provider: 'deepseek', model: config.model, endpoint, requestId: typeof body.id === 'string' ? body.id.slice(0, 200) : null, httpStatus: response.status ?? 200,
           status: ['completed', 'incomplete', 'failed', 'in_progress'].includes(body.status) ? body.status : 'incomplete', usage, incompleteReason, ...policy,
+          ...(canRecoverIncomplete ? { partialRecovery: true } : {}),
           responseVersion: RESPONSE_RECEIPT_VERSION, inputSha256: responseInputDigest({ system, input }), rawText: text, rawTextSha256: responseDigest(text) });
+        if (canRecoverIncomplete) return normalizeSalvagedPayload(salvagedIncomplete.value);
         if (body.status !== 'completed') throw failure('MODEL_INCOMPLETE', '模型响应未完成或达到输出上限');
         return parseModelJson(text);
       })();
@@ -261,7 +385,8 @@ export function combineTextStructureWindows({ outputs, sourceId, intervalId, cue
   }
   candidates.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
   const completeSpeech = outputs.some(output => output.schema === COMPLETE_SPEECH_SCHEMA) || candidates.some(candidate => candidate.details?.composition?.contract === COMPLETE_SPEECH_SCHEMA);
-  return { ...(completeSpeech ? { schema: COMPLETE_SPEECH_SCHEMA } : {}), candidates, coverage: [{ sourceId, intervalId, asrRanges: cues.map(cue => [cue.startMs, cue.endMs]), audioRanges: [], videoRanges: [] }], issues: [...new Set(outputs.flatMap(output => output.issues))], version };
+  const partialRecovery = outputs.some(output => output.partialRecovery === true);
+  return { ...(completeSpeech ? { schema: COMPLETE_SPEECH_SCHEMA } : {}), ...(partialRecovery ? { partialRecovery: true } : {}), candidates, coverage: [{ sourceId, intervalId, asrRanges: cues.map(cue => [cue.startMs, cue.endMs]), audioRanges: [], videoRanges: [] }], issues: [...new Set(outputs.flatMap(output => output.issues))], version };
 }
 
 const roleForTag = { 钩子: 'hook', 故事: 'story', 痛点: 'pain', 卖点: 'core', 产品介绍: 'intro', 产品演示: 'display', 价格机制: 'price', 福利机制: 'offer', 价格锚点: 'offer', 信任背书: 'trust', 行动指令: 'purchase', 逼单: 'purchase' };
@@ -322,5 +447,7 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
   });
   candidates.sort((a, b) => a.startMs - b.startMs);
   const compactOutput = completeSpeech || candidates.some(candidate => candidate.details?.composition?.contract === COMPLETE_SPEECH_SCHEMA);
-  return { ...(compactOutput ? { schema: COMPLETE_SPEECH_SCHEMA } : {}), candidates, coverage: [{ sourceId, intervalId, asrRanges: cues.map(c => [c.startMs, c.endMs]), audioRanges: [], videoRanges: [] }], issues: [...response.issues, '未检查原音及画面'], version };
+  const partialRecovery = isPartialRecovery(response);
+  const issues = [...response.issues, ...(partialRecovery ? ['模型输出截断，已自动抢救完整部分候选（标记部分恢复）'] : []), '未检查原音及画面'];
+  return { ...(compactOutput ? { schema: COMPLETE_SPEECH_SCHEMA } : {}), ...(partialRecovery ? { partialRecovery: true } : {}), candidates, coverage: [{ sourceId, intervalId, asrRanges: cues.map(c => [c.startMs, c.endMs]), audioRanges: [], videoRanges: [] }], issues, version };
 }

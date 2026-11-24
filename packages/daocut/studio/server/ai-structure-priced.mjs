@@ -10,9 +10,19 @@ export const FLEXIBLE_VERSION = 'ai-structure-plans-v9';
 export const FLEXIBLE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v9.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
 export const MULTI_CORE_VERSION = 'ai-structure-plans-v10';
 export const MULTI_CORE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v10.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
-export const isFlexibleVersion = version => version === FLEXIBLE_VERSION || version === MULTI_CORE_VERSION;
+export const WHOLE_LIVE_VERSION = 'ai-structure-plans-v11';
+export const WHOLE_LIVE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v11.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
+export const isFlexibleVersion = version => version === FLEXIBLE_VERSION || version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION;
 export function flexibleInput(input, version = FLEXIBLE_VERSION) {
-  return { ...input, engineInput: { ...input.engineInput, flexibleClosing: true, allowAdditionalCores: version === MULTI_CORE_VERSION } };
+  return {
+    ...input,
+    engineInput: {
+      ...input.engineInput,
+      flexibleClosing: true,
+      allowAdditionalCores: version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION,
+      wholeLiveRules: version === WHOLE_LIVE_VERSION,
+    },
+  };
 }
 export const MAX_OPENING_VARIANTS = 3;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -21,6 +31,7 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 const isCurrent = item => item?.review?.price?.kind === 'current' && item.review.price.evidence?.length > 0;
 
 function pricedVersion(engineInput) {
+  if (engineInput.wholeLiveRules) return WHOLE_LIVE_VERSION;
   if (engineInput.allowAdditionalCores) return MULTI_CORE_VERSION;
   return engineInput.flexibleClosing ? FLEXIBLE_VERSION : AI_STRUCTURE_PRICED_VERSION;
 }
@@ -41,10 +52,25 @@ export function createAiPricedRequest(input, options = {}) {
     body.rules.preferredMaxCoreUnits = body.rules.maxCoreUnits;
     delete body.rules.maxCoreUnits;
   }
+  if (input.engineInput.wholeLiveRules) {
+    body.rules.shortMinDurationMs = 13846;
+    body.rules.shortMinSourceDurationMs = 18000;
+    body.rules.allowTieredPrices = true;
+    body.rules.dedupOverlappingAudio = true;
+  }
   body.units = body.units.map(unit => {
     const candidate = candidates.get(unit.id);
     const auditTaggedPrice = input.engineInput.flexibleClosing && candidate.tags?.includes('价格机制') && !unit.roles.includes('price');
-    return { ...unit, ...(auditTaggedPrice ? { roles: [...unit.roles, 'price'] } : {}), cueRange: candidate.cueRange };
+    return {
+      ...unit,
+      ...(input.engineInput.wholeLiveRules ? {
+        startMs: candidate.startMs,
+        endMs: candidate.endMs,
+        ...(input.localIntervalIds?.[unit.id] ? { intervalId: input.localIntervalIds[unit.id] } : {}),
+      } : {}),
+      ...(auditTaggedPrice ? { roles: [...unit.roles, 'price'] } : {}),
+      cueRange: candidate.cueRange,
+    };
   });
   // Price changes and their conditions may be outside an isolated candidate.
   // Supply the whole selected lecture, with original cue IDs, before variable targets.
@@ -60,7 +86,7 @@ export function createAiPricedRequest(input, options = {}) {
       if (original === unit.text) delete unit.text;
     }
   }
-  const system = input.engineInput.allowAdditionalCores ? MULTI_CORE_PROMPT : input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT;
+  const system = input.engineInput.wholeLiveRules ? WHOLE_LIVE_PROMPT : input.engineInput.allowAdditionalCores ? MULTI_CORE_PROMPT : input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT;
   const request = { system, input: JSON.stringify({ rules, units, transcript, ...variable }) };
   if (Buffer.byteLength(request.system + request.input, 'utf8') > 128000) throw Object.assign(Error('完整话术及报价上下文超过本轮输入预算，未截断素材或发送请求'), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });
   return request;

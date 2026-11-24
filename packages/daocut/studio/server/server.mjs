@@ -71,6 +71,7 @@ import { createStructurePlanInputReader, readProductRecoveryState } from './stru
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
 import { createStructureWorkspace } from './structure-workspace.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
+import { createWholeLivePipeline } from './whole-live-pipeline.mjs';
 import { transcriptReviewRoute } from './transcript-review.mjs';
 import { createProjectMoveGate } from './project-move-gate.mjs';
 import { createProductAnalysisDemo } from './product-analysis-demo.mjs';
@@ -135,6 +136,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
   const structurePlans = createAiStructurePlans({ sharedAnalysis: sharedAnalysisService, modelClient: liveAnalysis?.modelClient, modelIdentity: liveAnalysis?.modelIdentity,
     readInput: createStructurePlanInputReader({ liveAnalysis: liveAnalysisRoute, readTranscript: liveAnalysis?.readTranscript }) });
   const productWorkflowRoute = createProductWorkflow({ liveAnalysis: liveAnalysisRoute, discovery: productDiscoveryRoute, sharedAnalysis: sharedAnalysisService, analysisServices, readTranscript: liveAnalysis?.readTranscript, probeSource: liveAnalysis?.probeSource ?? productDiscovery?.probeSource, authorizeTask: authorizeCompanyTask });
+  const wholeLiveRoute = createWholeLivePipeline({ productWorkflow: productWorkflowRoute, liveAnalysis: liveAnalysisRoute, discovery: productDiscoveryRoute, structurePlans, authorizeTask: authorizeCompanyTask });
   let COOKIE = cookieName(port);
   let FRAMED = framedCookieName(port);
   /** The key from either session cookie. */
@@ -165,7 +167,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
   const exportRoots = new Map();
   const exports = createExports({ onChange: (job) => { const root = exportRoots.get(job.project); if (root) watchers.emit(root, { type: 'export', job }); } });
   const structureBatches = createStructureBatchExports({ plans: structurePlans, exports, outputRoot: exportsRoot, revealFolder: openFile, draftsRoot: structureDraftsRoot });
-  const structureWorkspace = createStructureWorkspace({ plans: structurePlans, batches: structureBatches });
+  const structureWorkspace = createStructureWorkspace({ plans: structurePlans, batches: structureBatches, exports });
   /** films fetched from GitHub into the library (fetch-repo.mjs), each opened as a project when it lands */
   const fetches = createFetches({ library: libraryRoot, open: (folder) => openProject(folder) });
 
@@ -568,7 +570,27 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
 
     if (parts[0] !== 'projects') throw new HttpError(404, 'no such API');
     if (parts.length === 1) {
-      if (req.method === 'GET') return json(res, 200, { projects: (await listProjects()).filter(p => !internalStructureDraft(p.path)).map((p) => (agentIn(p.path) ? { ...p, working: true } : p)) });
+      if (req.method === 'GET') {
+        const list = (await listProjects()).filter(p => !internalStructureDraft(p.path));
+        const projects = new Array(list.length);
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < list.length) {
+            const idx = cursor++;
+            const p = list[idx];
+            const base = agentIn(p.path) ? { ...p, working: true } : p;
+            if (p.missing) { projects[idx] = base; continue; }
+            try {
+              const overview = await structureWorkspace.overviewSummary(p);
+              projects[idx] = { ...base, overview };
+            } catch {
+              projects[idx] = base;
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, list.length) }, () => worker()));
+        return json(res, 200, { projects });
+      }
       /* `create` false: only a folder holding a film opens (the editor asks before starting one in a folder) */
       if (req.method === 'POST') {
         const body = /** @type {{ path?: string, name?: string, create?: boolean }} */ (await readJson(req));
@@ -635,6 +657,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
     if (await productChatContextRoute(req, res, project.path, rest)) return;
     if (await transcriptReviewRoute(req, res, project.path, rest)) return;
     if (await productWorkflowRoute(req, res, project.path, rest)) return;
+    if (await wholeLiveRoute(req, res, project.path, rest)) return;
     if (requireAnalysisPlan && req.method === 'POST' && ['live-analysis/transcribe', 'live-analysis/analyze', 'product-discovery/discover', 'product-preparation'].includes(rest)) throw new HttpError(409, '真实服务需先核对本阶段请求计划并单独确认，请使用当前界面的确认入口');
     if (await liveAnalysisRoute(req, res, project.path, rest)) return;
     if (await productDiscoveryRoute(req, res, project.path, rest)) return;
@@ -880,7 +903,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
         /* `check`: what the move could not keep true (paths a page makes while it runs), nothing moved */
         if (check === true) return json(res, 200, { unseen: await moveCheck(project.path, String(from ?? ''), String(to ?? '')) });
         if (agentIn(project.path) || making || exports.list(project.id).some(job => ['waiting', 'running'].includes(job.status))
-          || [liveAnalysisRoute, productDiscoveryRoute, productWorkflowRoute, productPreparationRoute].some(route => route.busy(project.path))) {
+          || [liveAnalysisRoute, productDiscoveryRoute, productWorkflowRoute, productPreparationRoute, wholeLiveRoute].some(route => route.busy(project.path))) {
           throw new HttpError(409, '素材正在分析、生成或导出，请任务结束后再改名或移动；本次未修改关联', { code: 'source-task-running' });
         }
         const moved = await moveFile(project.path, String(from ?? ''), String(to ?? ''));

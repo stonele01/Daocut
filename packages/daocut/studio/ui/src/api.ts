@@ -9,7 +9,7 @@ import type { ProductAnalysis, Product, ProductInterval, UnassignedProductRange 
 import { studioHost } from '@/lib/host';
 import { watchStudioVersion } from '@/lib/studio-version';
 import { trackDraftWrite } from '@/lib/draft-save-barrier';
-import type { StructureScope, StructurePlansState, StructureWorkspaceState } from '@/lib/structure-workspace';
+import type { OpeningStatus, ProjectOverviewSummary, StructureScope, StructurePlansState, StructureWorkspaceState, WholeLiveProgress } from '@/lib/structure-workspace';
 import type { StructureExportBatch, StructureBatchExportOptions } from '@/lib/structure-export-selection';
 import type { ProductMediaReview } from '@/lib/product-media-review';
 import type { ProductVisualReview, ProductVisualPlan } from '@/lib/product-visual-review';
@@ -21,7 +21,7 @@ export interface StudioVersion { version: string; latest: string | null; newer: 
   update?: { status: 'updating' | 'failed'; version: string; error?: string } }
 
 /** `cover`: when the person set a cover of its own (studio/server/cover.mjs), absent when it has none. */
-export type Project = { id: string; path: string; name: string; openedAt: number; missing: boolean; working?: boolean; cover?: number };
+export type Project = { id: string; path: string; name: string; openedAt: number; missing: boolean; working?: boolean; cover?: number; overview?: ProjectOverviewSummary };
 export type Clip = { src: string; id: string; at?: number; time?: [number] | [number, number];
   box?: { x: number; y: number; w?: number; h?: number; r?: number }; volume?: number; speed?: number; overrides?: unknown[];
   /** a page that sets no size of its own: the px it is laid out at (the stage's without it) */
@@ -220,8 +220,11 @@ export const api = {
   reviewProductMedia: (id: string, scope: StructureScope) => call<LiveAnalysisState>(`${p(id)}/live-analysis/review-media`, { method: 'POST', json: { ...scope, confirmed: true } }),
   productVisualPlan: (id: string, scope: StructureScope) => call<ProductVisualPlan>(`${p(id)}/live-analysis/visual-plan?${new URLSearchParams(Object.entries(scope).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]))}`),
   reviewProductVisual: (id: string, plan: ProductVisualPlan, retryAcknowledged = false) => call<LiveAnalysisState>(`${p(id)}/live-analysis/review-visual`, { method: 'POST', json: { confirmed: true, plan, retryAcknowledged } }),
-  structurePlans: (id: string, scope: StructureScope, rulesVersion?: string, options?: { fillMissingOpenings?: boolean }) => call<StructurePlansState>(`${p(id)}/structure-plans?${new URLSearchParams({ sourceId: scope.sourceId, productId: scope.productId, intervalId: scope.intervalId, ...(scope.startMs != null ? { startMs: String(scope.startMs), endMs: String(scope.endMs) } : {}), ...(rulesVersion ? { rulesVersion } : {}), ...(options?.fillMissingOpenings ? { fillMissingOpenings: 'true' } : {}) })}`),
-  generateStructurePlans: (id: string, scope: StructureScope, confirmationId: string, continuation = false, rulesVersion?: string, fillMissingOpenings = false) => call<StructurePlansState>(`${p(id)}/structure-plans/generate`, { method: 'POST', json: { ...scope, confirmed: true, confirmationId, continue: continuation, ...(rulesVersion ? { rulesVersion } : {}), ...(fillMissingOpenings ? { fillMissingOpenings: true } : {}) } }),
+  overviewSummary: (id: string) => call<ProjectOverviewSummary>(`${p(id)}/overview-summary`),
+  wholeLiveStatus: (id: string) => call<WholeLiveProgress>(`${p(id)}/whole-live/status`),
+  startWholeLive: (id: string, maxConcurrency = 3) => call<WholeLiveProgress>(`${p(id)}/whole-live/start`, { method: 'POST', json: { confirmed: true, maxConcurrency } }),
+  structurePlans: (id: string, scope: StructureScope, rulesVersion?: string, options?: { fillMissingOpenings?: boolean; openingStatuses?: OpeningStatus[] }) => call<StructurePlansState>(`${p(id)}/structure-plans?${new URLSearchParams({ sourceId: scope.sourceId, productId: scope.productId, intervalId: scope.intervalId, ...(scope.startMs != null ? { startMs: String(scope.startMs), endMs: String(scope.endMs) } : {}), ...(rulesVersion ? { rulesVersion } : {}), ...(options?.fillMissingOpenings ? { fillMissingOpenings: 'true' } : {}), ...(options?.openingStatuses?.length ? { openingStatuses: options.openingStatuses.join(',') } : {}) })}`),
+  generateStructurePlans: (id: string, scope: StructureScope, confirmationId: string, continuation = false, rulesVersion?: string, fillMissingOpenings = false, openingStatuses?: OpeningStatus[]) => call<StructurePlansState>(`${p(id)}/structure-plans/generate`, { method: 'POST', json: { ...scope, confirmed: true, confirmationId, continue: continuation, ...(rulesVersion ? { rulesVersion } : {}), ...(fillMissingOpenings ? { fillMissingOpenings: true } : {}), ...(openingStatuses?.length ? { openingStatuses } : {}) } }),
   recoverStructurePlans: (id: string, scope: StructureScope, rulesVersion?: string) => call<StructurePlansState>(`${p(id)}/structure-plans/recover`, { method: 'POST', json: { ...scope, ...(rulesVersion ? { rulesVersion } : {}) } }),
   retryStructurePlans: (id: string, scope: StructureScope, taskKey: string, rulesVersion?: string, confirmationId?: string) => call<StructurePlansState>(`${p(id)}/structure-plans/retry`, { method: 'POST', json: { ...scope, taskKey, rulesVersion, ...(confirmationId ? { confirmed: true, confirmationId } : {}) } }),
   publishStructurePlans: (id: string, sourceId: string, taskKey: string) => call<StructurePlansState>(`${p(id)}/structure-plans/publish`, { method: 'POST', json: { sourceId, taskKey, confirmed: true } }),

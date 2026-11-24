@@ -359,6 +359,63 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     const index = getAnalysisIndex(analysis, cache);
     const source = analysis.sources.find(item => item.id === request?.sourceId);
     if (!source) throw new HttpError(404, '找不到原片');
+    if ((request?.includeAllIntervals === true || request?.intervalId === '__all__') && request?.productId) {
+      const product = index.productsById.get(request.productId)?.sourceIds.includes(source.id) ? index.productsById.get(request.productId) : undefined;
+      const productIntervals = (analysis.intervals ?? [])
+        .filter(item => item.sourceId === source.id && item.productId === request.productId && !item.sharedLayoutHidden && !item.joinedScopeIds?.length)
+        .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+      if (!product || !productIntervals.length) {
+        return { source, context: { sourceId: source.id, productId: request.productId, intervalId: '__all__' }, visibility: 'unavailable', issues: [issue('UNCONFIRMED_PRODUCT_SCOPE', '请先在左侧选择一个已保存的商品讲解段')] };
+      }
+      if (productIntervals.length === 1) {
+        return readInput(root, { ...request, intervalId: productIntervals[0].id, includeAllIntervals: false }, detached, cache);
+      }
+      const parts = await Promise.all(productIntervals.map(part => readInput(root, { sourceId: source.id, productId: part.productId, intervalId: part.id }, detached, cache)));
+      const readyParts = parts.filter(part => ['local', 'shared'].includes(part.visibility) && part.engineInput);
+      if (!readyParts.length) {
+        return { source, context: { sourceId: source.id, productId: product.id, intervalId: '__all__' }, visibility: 'unavailable', issues: parts.flatMap(p => p.issues ?? []) };
+      }
+      const readyIntervals = readyParts.map(part => part.scope);
+      const scope = { sourceId: source.id, productId: product.id, intervalId: '__all__', startMs: readyIntervals[0].startMs, endMs: readyIntervals.at(-1).endMs };
+      const context = { ...scope, intervalIds: readyIntervals.map(item => item.intervalId) };
+      const combinedSegments = [], combinedCueIndices = [], seenCueIndices = new Set();
+      for (const part of readyParts) {
+        const segs = part.engineInput.cues ?? [], idxs = part.engineInput.cueIndices ?? [];
+        for (let k = 0; k < idxs.length; k++) {
+          if (seenCueIndices.has(idxs[k])) continue;
+          seenCueIndices.add(idxs[k]);
+          combinedSegments.push(segs[k]);
+          combinedCueIndices.push(idxs[k]);
+        }
+      }
+      const order = combinedCueIndices.map((cueIdx, i) => ({ cueIdx, seg: combinedSegments[i] })).sort((a, b) => a.cueIdx - b.cueIdx);
+      const segments = order.map(x => x.seg), cueIndices = order.map(x => x.cueIdx);
+      const allCandidates = readyParts.flatMap(part => part.engineInput.candidates);
+      const entries = readyParts.flatMap(part => part.engineInput.semanticReview?.entries ?? []);
+      const coreLabels = Object.assign({}, ...readyParts.map(part => part.engineInput.semanticReview?.coreLabels ?? {}));
+      const semanticReview = { version: 1, entries, ...(Object.keys(coreLabels).length ? { coreLabels } : {}) };
+      const allIssues = readyParts.flatMap(part => part.engineInput.analysisIssues ?? []);
+      const currentPrice = allCandidates.some(item => item.tags.includes('价格机制') && item.details?.composition?.price?.kind === 'current' && item.details.composition.price.evidence?.length);
+      const purchase = allCandidates.some(item => item.tags.includes('行动指令') || item.tags.includes('逼单'));
+      const analysisIssues = allIssues.filter(message => !(currentPrice && purchase && /^本窗口未出现当前实际成交价、上链接或改价指令/.test(message)));
+      const localCandidateIds = Object.assign({}, ...readyParts.map(part => part.localCandidateIds));
+      const localIntervalIds = {};
+      for (const part of readyParts) for (const c of part.engineInput.candidates) localIntervalIds[c.id] = part.context.intervalId;
+      return {
+        source, scope, context, visibility: 'local',
+        analysisVersion: sharedHash(readyParts.map(part => part.analysisVersion)),
+        semanticVersion: sharedHash(semanticReview),
+        compositionEvidence: { segmentIssues: allIssues, skippedIntervals: parts.filter(p => !readyParts.includes(p)).map(p => p.context?.intervalId).filter(Boolean) },
+        engineInput: {
+          sourceIdentity: sharedHash(readyParts.map(part => part.engineInput.sourceIdentity)),
+          scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' },
+          scopes: readyIntervals.map(item => ({ sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture', startMs: item.startMs, endMs: item.endMs })),
+          candidates: allCandidates, cues: segments, cueIndices, semanticReview,
+          ...(analysisIssues.length ? { analysisIssues } : {}),
+        },
+        localCandidateIds, localIntervalIds, issues: [],
+      };
+    }
     const parent = index.allRanges.find(item => (!request.joinedParentId || item.id === request.joinedParentId) && item.joinedScopeIds?.includes(request.intervalId));
     const interval = [...(analysis.intervals ?? []), ...(analysis.scopes ?? []).filter(item => parent || item.kind === 'historical-analysis')].find(item => item.id === request.intervalId && item.sourceId === source.id && item.productId === request.productId);
     const hasStart = request?.startMs !== undefined;
@@ -559,8 +616,9 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
 export function localize(value, input) {
   if (Array.isArray(value)) return value.map(item => localize(item, input));
   if (!value || typeof value !== 'object') return value;
+  const clipIntervalId = typeof value.candidateId === 'string' && input.localIntervalIds?.[value.candidateId];
   const localized = Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
-    key === 'sourceId' ? input.source.id : key === 'productId' ? input.context.productId : key === 'intervalId' ? input.context.intervalId :
+    key === 'sourceId' ? input.source.id : key === 'productId' ? input.context.productId : key === 'intervalId' ? (clipIntervalId || input.context.intervalId) :
       key === 'candidateId' || key === 'parentCandidateId' || key === 'id' ? input.localCandidateIds?.[item] ?? localize(item, input) :
         key === 'candidateIds' && Array.isArray(item) ? item.map(id => input.localCandidateIds?.[id] ?? id) : localize(item, input)]));
   if (typeof value.candidateId === 'string' && typeof value.sourceId === 'string' && Number.isFinite(value.startMs) && Number.isFinite(value.endMs)) localized.assetPath = input.source.assetPath;

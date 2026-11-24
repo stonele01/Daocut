@@ -20,13 +20,13 @@ async function setup() {
   await writeProductAnalysis(root, { version: 1, sources: [{ id: 's', assetPath: 'assets/a.mp4', durationMs: 10000 }], products: [{ id: 'p', name: '商品', sourceIds: ['s'] }, { id: 'p2', name: '商品2', sourceIds: ['s'] }], intervals: [{ id: 'i', sourceId: 's', productId: 'p', startMs: 0, endMs: 10000 }, { id: 'i2', sourceId: 's', productId: 'p2', startMs: 0, endMs: 10000 }], candidates: [] }, probe);
   return root;
 }
-test('conflicting requests are rejected during startup and while active', async () => {
+test('conflicting requests for same interval are rejected while different products run in parallel', async () => {
   const root = await setup(); let release;
   try {
     let calls = 0; const gate = new Promise(resolve => { release = resolve; });
     const route = createLiveAnalysis({ modelIdentity: 'isolated-mock-v1', readTranscript: async () => transcript, probeSource: probe, modelClient: async () => { calls++; await gate; return { candidates: [], issues: [] }; }, transcribe: async () => { throw Error('unexpected'); } });
     const base = { sourceId: 's', intervalId: 'i', productId: 'p', confirmed: true };
-    const variants = [['live-analysis/analyze', { ...base, intervalId: 'i2', productId: 'p2' }], ['live-analysis/analyze', { ...base, intervalId: 'missing' }], ['live-analysis/analyze', { ...base, productId: 'p2' }], ['live-analysis/analyze', { ...base, rerun: true }], ['live-analysis/transcribe', base]];
+    const variants = [['live-analysis/analyze', { ...base, rerun: true }], ['live-analysis/transcribe', base]];
     const start = () => request(route, root, 'live-analysis/analyze', base);
     const conflict = ([rest, body]) => request(route, root, rest, body);
     const first = Array.from({ length: 5 }, start);
@@ -36,9 +36,19 @@ test('conflicting requests are rejected during startup and while active', async 
     for (let i = 0; i < 100 && calls === 0; i++) await new Promise(r => setTimeout(r, 10));
     assert.equal(calls, 1);
     for (const v of variants) await assert.rejects(conflict(v), e => e.status === 409);
-    assert.equal((await start()).analysis.status, 'running'); assert.equal(calls, 1);
+    // Different product/interval on the same source runs concurrently!
+    const parallel = await request(route, root, 'live-analysis/analyze', { ...base, intervalId: 'i2', productId: 'p2' });
+    assert.equal(parallel.analysis.status, 'running');
+    assert.equal(parallel.analysis.productId, 'p2');
+    for (let i = 0; i < 100 && calls < 2; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(calls, 2);
     release();
-    for (let i = 0; i < 100; i++) { await new Promise(r => setTimeout(r, 10)); const result = await start(); if (result.analysis.status === 'complete') return; }
+    for (let i = 0; i < 100; i++) {
+      await new Promise(r => setTimeout(r, 10));
+      const r1 = await start();
+      const r2 = await request(route, root, 'live-analysis/analyze', { ...base, intervalId: 'i2', productId: 'p2' });
+      if (r1.analysis.status === 'complete' && r2.analysis.status === 'complete') return;
+    }
     assert.fail('analysis did not finish');
   } finally { release?.(); await new Promise(r => setTimeout(r, 200)); await rm(root, { recursive: true, force: true }); }
 });

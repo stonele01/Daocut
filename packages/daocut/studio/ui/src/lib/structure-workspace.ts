@@ -1,22 +1,55 @@
 import type { ProductMediaReview } from './product-media-review';
 import type { ProductVisualReview } from './product-visual-review';
 
+export type OpeningStatus = 'used' | 'unsubmitted' | 'submitted_pending' | 'request_failed' | 'model_empty' | 'rule_rejected';
+export interface OpeningStatusEntry {
+  openingId: string;
+  savedCount: number;
+  distinctCount: number;
+  remaining: number;
+  status?: OpeningStatus;
+  statusLabel?: string;
+  text?: string;
+  startMs?: number;
+  endMs?: number;
+  sourceId?: string;
+  intervalId?: string;
+  reason?: string;
+}
+export interface ProjectOverviewSummary {
+  productsTotal: number;
+  productsWithoutFirstPlan: number;
+  unusedCandidateOpenings: number;
+  openingStatusCounts: Record<OpeningStatus, number>;
+  exportStarted: boolean;
+  unfinishedExportFiles: number;
+}
+export interface WholeLiveProgress {
+  id?: string;
+  status: 'idle' | 'running' | 'complete' | 'failed' | 'interrupted';
+  active?: boolean;
+  resumable?: boolean;
+  error?: string;
+  sources: Record<string, { transcribe?: string; discover?: string; error?: string }>;
+  products: Record<string, { productId: string; name: string; sourceId: string; intervalIds: string[]; analyze: { status: string; completedIntervals: string[]; failedIntervals: Record<string, string> }; compose: { status: string; planCount: number; error?: string } }>;
+}
+
 export interface StructureScope { sourceId: string; productId: string; intervalId: string; startMs?: number; endMs?: number }
 export interface StructurePlan {
   id: string; version?: string | number; scope: StructureScope; durationMs: number; speed: 1 | 1.3; coreIds: string[];
-  coreLabels?: Record<string, string>; referenceDuration?: string;
+  coreLabels?: Record<string, string>; referenceDuration?: string; durationVariant?: 'standard' | 'short'; audioDeduped?: boolean;
   clips: { candidateId?: string; sourceId: string; assetPath?: string; startMs: number; endMs: number; text: string; roles: string[]; coreIds: string[]; speed?: 1 | 1.3 }[];
 }
 export interface StructurePlansState {
   status: 'idle' | 'running' | 'complete' | 'publish-pending' | 'busy' | 'unavailable' | 'failed';
   version?: string; currentRulesVersion?: string; savedVersions?: { version: string; taskKey: string }[];
   taskKey?: string; plans: StructurePlan[]; complete?: boolean; materialComplete?: boolean; allValidCombinationsEnumerated?: boolean;
-  issues?: { code: string; message: string; candidateId?: string; text?: string; startMs?: number; endMs?: number }[]; stats?: Record<string, number>;
+  issues?: { code: string; message: string; candidateId?: string; openingId?: string; text?: string; startMs?: number; endMs?: number }[]; stats?: Record<string, number>;
   context?: StructureScope & { visibility: string }; requestCount?: number;
   generationMethod?: 'ai'; canContinue?: boolean; recoverable?: boolean; retryable?: boolean;
   usablePlanIds?: string[];
-  coverage?: { total: number; covered: number; openingCovered?: number; remainingIds: string[]; openingIds: string[]; excluded: { id: string; reason: string; startMs?: number; endMs?: number; text?: string }[]; targetVariants?: number | null; targetCounts?: Record<string, number>; totalVariants?: number; totalDistinctVariants?: number; remainingVariants?: number; perOpening?: { openingId: string; savedCount: number; distinctCount: number; remaining: number }[] };
-  confirmation?: { enabled: boolean; retry?: boolean; fillMissingOpenings?: boolean; taskKey?: string; id?: string; rulesVersion?: string; message?: string; service?: { model?: string; provider?: string; endpoint?: string }; requestCount?: number; candidateCount?: number; transcriptSegments?: number; openingCount?: number; batchCount?: number; batchBasis?: string; continuation?: boolean; visibility?: string; targetVariants?: number | null; existingPlanCount?: number; plannedNewVariants?: number };
+  coverage?: { total: number; covered: number; openingCovered?: number; remainingIds: string[]; openingIds: string[]; excluded: { id: string; reason: string; startMs?: number; endMs?: number; text?: string }[]; targetVariants?: number | null; targetCounts?: Record<string, number>; totalVariants?: number; totalDistinctVariants?: number; remainingVariants?: number; perOpening?: OpeningStatusEntry[] };
+  confirmation?: { enabled: boolean; retry?: boolean; fillMissingOpenings?: boolean; openingStatuses?: OpeningStatus[]; taskKey?: string; id?: string; rulesVersion?: string; message?: string; service?: { model?: string; provider?: string; endpoint?: string }; requestCount?: number; candidateCount?: number; transcriptSegments?: number; openingCount?: number; batchCount?: number; batchBasis?: string; continuation?: boolean; visibility?: string; targetVariants?: number | null; existingPlanCount?: number; plannedNewVariants?: number };
   mediaReview?: ProductMediaReview;
   mediaReviewOrigin?: 'shared' | 'local';
   visualReview?: ProductVisualReview;
@@ -39,9 +72,9 @@ export function canUpgradeStructureRules(state: StructurePlansState | null): boo
 }
 
 export function canFillMissingOpenings(state: StructurePlansState | null): boolean {
-  return !!(state?.status === 'complete' && state.complete === true && state.coverage
-    && state.coverage.openingCovered != null && state.coverage.openingCovered < state.coverage.total
-    && state.confirmation?.enabled);
+  if (!state?.coverage || !state.confirmation?.enabled || ['running', 'busy'].includes(state.status)) return false;
+  if (state.status === 'complete' && state.complete === true && state.coverage.openingCovered != null && state.coverage.openingCovered < state.coverage.total) return true;
+  return Boolean(state.coverage.perOpening?.some(item => item.status === 'unsubmitted'));
 }
 
 export { isSavedStructurePlanUsable } from '../../../server/structure-plan-availability.mjs';

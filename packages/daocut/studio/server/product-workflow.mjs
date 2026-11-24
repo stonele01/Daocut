@@ -28,6 +28,15 @@ const noCost = basis => ({ estimate: null, currency: null, uncertain: true, basi
 
 export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis, analysisServices = async () => ({}), readTranscript = readProductTranscript, probeSource = probe, audioPolicy = AUDIO_SEGMENT_POLICY, authorizeTask = async () => {} } = {}) {
   const starting = new Map(), running = new Map(), preparing = new Map(), adopting = new Set();
+  const hasActiveKey = (map, root, sourceId) => {
+    const sourceKey = `${root}\0${sourceId}`;
+    const prefix = `${sourceKey}\0`;
+    for (const k of map.keys()) if (k === sourceKey || k.startsWith(prefix)) return true;
+    return false;
+  };
+  const workflowLockKey = (root, plan) => plan?.action === 'analysis' && plan.productId && plan.intervalId
+    ? `${root}\0${plan.sourceId}\0${plan.productId}\0${plan.intervalId}`
+    : `${root}\0${plan?.sourceId}`;
   const existingPublication = createExistingAnalysisPublication({ liveAnalysis, discovery, sharedAnalysis, importNormal: importDiscoveredShared });
   const productLayout = createSharedProductLayout({ shared: sharedAnalysis, probeSource });
   existingPublication.restoreLayout = (root, sourceId) => productLayout.sync(root, sourceId);
@@ -105,7 +114,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     if (preparation?.status === 'running' && !preparing.has(`${root}\0${sourceId}`)) Object.assign(preparation, { status: 'failed', error: '转写拆品已中断，已完成的结果会复用，请点击继续。' });
     const sharingWarning = layoutState?.pending ? `商品关联待补存：${layoutState.error}。点击刷新共享分析和方案可免费重试保存`
       : analysis.sharedLayouts?.[sourceId]?.keepLocalRanges ? '本机和共享的商品关联不同，当前使用本机范围，共享分析仍可读取。' : undefined;
-    return { ...(sharingWarning ? { sharingWarning } : {}), source, ready, discoveryReady, needsReview, busy: starting.has(`${root}\0${sourceId}`) || running.has(`${root}\0${sourceId}`) || preparing.has(`${root}\0${sourceId}`), phase: discoveryReady ? 'ready' : live.transcription.status === 'complete' ? 'discovery' : 'transcription', transcription: live.transcription, discovery: split, ...(preparation ? { preparation } : {}), ...(binding ? { binding } : {}), ...(shared ? { shared } : {}) };
+    return { ...(sharingWarning ? { sharingWarning } : {}), source, ready, discoveryReady, needsReview, busy: hasActiveKey(starting, root, sourceId) || hasActiveKey(running, root, sourceId) || preparing.has(`${root}\0${sourceId}`), phase: discoveryReady ? 'ready' : live.transcription.status === 'complete' ? 'discovery' : 'transcription', transcription: live.transcription, discovery: split, ...(preparation ? { preparation } : {}), ...(binding ? { binding } : {}), ...(shared ? { shared } : {}) };
   }
   const sharedPublic = descriptor => descriptor ? Object.fromEntries(['mode', 'taskKey', 'attemptId', 'status', 'reason', 'result', 'coordinationId', 'familyKey', 'newVersion', 'recoverCached'].filter(k => descriptor[k] !== undefined).map(k => [k, descriptor[k]])) : undefined;
   async function sharedFor(root, source, analysis, action, scope, rerun, newVersion = false) {
@@ -361,7 +370,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     if (current.cached && descriptor?.mode !== 'publish') return { plan: current, accepted: true, sourceId };
     await authorizeTask();
     if ((await plan(root, requested)).identity !== current.identity) throw new HttpError(409, '素材或服务在确认后发生变化，未发送请求');
-    const key = `${root}\0${sourceId}`;
+    const key = workflowLockKey(root, current);
     const sharedAttempt = descriptor && ['publish', 'retry-required'].includes(descriptor.mode) ? await sharedAnalysis.acquire(descriptor, { retryAcknowledged: body.retryAcknowledged === true }) : null;
     if (current.cached) {
       await publishResult(root, source, current, descriptor, sharedAttempt.attemptId);
@@ -380,7 +389,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
       completion = liveAnalysis.wait(root, sourceId);
     } else if (action === 'analysis') {
       await liveAnalysis.startAnalysis(root, { ...current.scope, sourceId, rerun: current.rerun || current.newVersion, ...(current.newVersion ? { draftKey: descriptor.taskKey } : {}), retryFailed: current.retry, expectedInputIdentity: current.inputIdentity, ...(current.visual?.enabled && current.visual.requestCount ? { expectedVisualIdentity: current.visual.identity } : {}) });
-      completion = liveAnalysis.wait(root, sourceId);
+      completion = liveAnalysis.wait(root, sourceId, current.scope?.productId, current.scope?.intervalId);
     } else {
       const before = (await readProductAnalysis(root)).analysis;
       const localRetry = current.retry && ['failed', 'running'].includes((await discovery.view(root, sourceId)).status);
@@ -458,11 +467,16 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
   }
   async function execute(root, body) {
     if (body?.confirmed !== true || !actions.includes(body.plan?.action) || typeof body.plan?.sourceId !== 'string') throw new HttpError(400, '请先确认本阶段请求');
-    const key = `${root}\0${body.plan.sourceId}`, identity = body.plan.identity;
-    if (adopting.has(key)) throw new HttpError(409, '当前正在采用共享版本，请等待保存完成');
+    const sourceKey = `${root}\0${body.plan.sourceId}`;
+    const key = workflowLockKey(root, body.plan), identity = body.plan.identity;
+    if (adopting.has(sourceKey)) throw new HttpError(409, '当前正在采用共享版本，请等待保存完成');
+    const sourceBlocked = body.plan.action === 'analysis'
+      ? (starting.has(sourceKey) || running.has(sourceKey))
+      : (hasActiveKey(starting, root, body.plan.sourceId) || hasActiveKey(running, root, body.plan.sourceId));
+    if (sourceBlocked) throw new HttpError(409, '此素材已有其他任务');
     const pending = starting.get(key);
     if (pending) { if (pending.identity !== identity) throw new HttpError(409, '此素材已有其他任务'); return pending.promise; }
-    const preparation = preparing.get(key);
+    const preparation = preparing.get(sourceKey);
     if (preparation) { if (preparation.identity !== identity) throw new HttpError(409, '此素材正在转写拆品'); return { accepted: true, sourceId: body.plan.sourceId }; }
     const active = running.get(key);
     if (active) { if (active.identity !== identity) throw new HttpError(409, '此素材已有其他任务'); return { accepted: true, sourceId: body.plan.sourceId }; }
@@ -517,14 +531,14 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
   }
   async function adoptShared(root, body) {
     const key = `${root}\0${body?.sourceId}`;
-    if (adopting.has(key) || starting.has(key) || running.has(key) || preparing.has(key)) throw new HttpError(409, '当前直播正在保存或分析，请稍后采用新版');
+    if (adopting.has(key) || hasActiveKey(starting, root, body?.sourceId) || hasActiveKey(running, root, body?.sourceId) || preparing.has(key)) throw new HttpError(409, '当前直播正在保存或分析，请稍后采用新版');
     adopting.add(key);
     try { return await adoptSharedReserved(root, body); } finally { adopting.delete(key); }
   }
   async function adoptSharedReserved(root, body) {
     if (body?.confirmed !== true || !sharedAnalysis || !actions.includes(body.action)) throw new HttpError(400, '请明确确认采用共享版本');
     const key = `${root}\0${body.sourceId}`;
-    if (starting.has(key) || running.has(key) || preparing.has(key)) throw new HttpError(409, '当前直播任务未结束，请稍后采用新版');
+    if (hasActiveKey(starting, root, body.sourceId) || hasActiveKey(running, root, body.sourceId) || preparing.has(key)) throw new HttpError(409, '当前直播任务未结束，请稍后采用新版');
     const { source, analysis } = await sourceFor(root, body.sourceId);
     const catalog = await sharedVersions(root, source.id);
     const group = catalog.groups.find(g => g.action === body.action && (g.intervalId ?? null) === (body.intervalId ?? null));
@@ -599,5 +613,16 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     }
     return false;
   };
-  return Object.assign(route, { syncProductLayout, resumeSharedProject: (root, sourceId) => resumeSharedAnalyses(root, sourceId, existingPublication), openSharedProject: (root, input) => openNewSharedProject(root, input, { registerSource, publication: existingPublication, discovery }), refreshSharedProject: root => refreshEmptySharedProject(root, { registerSource, publication: existingPublication, discovery }), registerSource, status, plan, execute, bindTranscript, publishShared, sharedVersions, adoptShared, busy: root => [...starting.keys(), ...running.keys(), ...preparing.keys()].some(key => key.startsWith(`${root}\0`)), wait: async (root, sourceId) => { const key = `${root}\0${sourceId}`; await starting.get(key)?.promise; await preparing.get(key)?.promise; await running.get(key)?.promise; } });
+  return Object.assign(route, { syncProductLayout, resumeSharedProject: (root, sourceId) => resumeSharedAnalyses(root, sourceId, existingPublication), openSharedProject: (root, input) => openNewSharedProject(root, input, { registerSource, publication: existingPublication, discovery }), refreshSharedProject: root => refreshEmptySharedProject(root, { registerSource, publication: existingPublication, discovery }), registerSource, status, plan, execute, bindTranscript, publishShared, sharedVersions, adoptShared, busy: root => [...starting.keys(), ...running.keys(), ...preparing.keys()].some(key => key.startsWith(`${root}\0`)), wait: async (root, sourceId, productId, intervalId) => {
+    if (productId && intervalId) {
+      const key = `${root}\0${sourceId}\0${productId}\0${intervalId}`;
+      await starting.get(key)?.promise;
+      await running.get(key)?.promise;
+      return;
+    }
+    const sourceKey = `${root}\0${sourceId}`, prefix = `${sourceKey}\0`;
+    await Promise.all([...starting.entries()].filter(([k]) => k === sourceKey || k.startsWith(prefix)).map(([, v]) => v.promise));
+    await preparing.get(sourceKey)?.promise;
+    await Promise.all([...running.entries()].filter(([k]) => k === sourceKey || k.startsWith(prefix)).map(([, v]) => v.promise));
+  } });
 }

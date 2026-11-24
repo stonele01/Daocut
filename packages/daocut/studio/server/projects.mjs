@@ -150,6 +150,9 @@ export async function openProject(path, { create = true } = {}) {
   if (existsSync(asked) && !statSync(asked).isDirectory()) throw new ProjectError(`${asked} is a file; a project is a folder`);
   if (!create && !existsSync(asked)) throw new ProjectError('That folder does not exist.', 404, 'not-found');
   if (!create && !existsSync(join(asked, FILM_FILE))) throw new ProjectError('There is no film.html in that folder.', 409, 'no-film');
+  if (!existsSync(join(asked, FILM_FILE)) && existsSync(join(asked, '.daocut-shared', 'manifest.json'))) {
+    throw new ProjectError('这是一个直播素材文件夹，请使用「打开直播文件夹」以恢复已有分析与方案，避免创建同名空工程。', 409, 'live-folder-not-project');
+  }
   await mkdir(join(asked, TOOL_DIR), { recursive: true });
   /* one folder is one project however it is reached (through a link; /var and /private/var on macOS) */
   const folder = realpathSync(asked);

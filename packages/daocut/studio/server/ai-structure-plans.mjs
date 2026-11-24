@@ -12,7 +12,7 @@ import { AI_STRUCTURE_VARIANTS_VERSION, inspectAiVariantsInput, getAiVariantsCov
 import { AI_STRUCTURE_CURATED_VERSION, inspectAiCuratedInput, getAiCuratedCoverage } from './ai-structure-curated.mjs';
 import { AI_STRUCTURE_REQUIRED_VERSION, inspectAiRequiredInput, getAiRequiredCoverage } from './ai-structure-required.mjs';
 import { FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
-import { recoverDeepSeekTextResponse } from './text-structure.mjs';
+import { isPartialRecovery, recoverDeepSeekTextResponse } from './text-structure.mjs';
 import { AI_STRUCTURE_VERSION, AI_STRUCTURE_VERSIONS, PREVIOUS_AI_STRUCTURE_VERSION, aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 
 const directory = root => join(root, '.film', 'ai-structure-plans');
@@ -221,6 +221,69 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   }
   const plansFor = m => [...(isVariants(m) ? m.seed?.plans ?? [] : []), ...(m.saved?.rounds ?? []).flatMap(round => effectiveResult(m, round)?.plans ?? [])];
   const previousFor = m => [...(isVariants(m) ? m.seed?.sequences ?? [] : []), ...(m.saved?.rounds ?? []).flatMap(round => effectiveResult(m, round)?.sequences ?? [])];
+  const OPENING_STATUS_LABELS = {
+    used: '已用',
+    unsubmitted: '尚未提交',
+    submitted_pending: '已提交未收到结果',
+    request_failed: '请求失败',
+    model_empty: '模型没给方案',
+    rule_rejected: '提案被规则拒绝',
+  };
+  const OPENING_REFILL_PRIORITY = { unsubmitted: 0, request_failed: 1, model_empty: 2, rule_rejected: 3, submitted_pending: 4, used: 5 };
+  function openingRoundMatch(round, openingId) {
+    if (Array.isArray(round.openingIds)) return round.openingIds.includes(openingId);
+    try {
+      const parsed = round.request?.input ? JSON.parse(round.request.input) : null;
+      return Array.isArray(parsed?.openingIds) && parsed.openingIds.includes(openingId);
+    } catch { return false; }
+  }
+  function enrichOpeningStates(m, coverage) {
+    if (!coverage?.perOpening) return coverage;
+    const rounds = m.saved?.rounds ?? [];
+    const activeJob = Boolean(m.lock && jobs.has(m.lock));
+    const candidatesById = new Map((m.input.engineInput.candidates ?? []).map(c => [c.id, c]));
+    const perOpening = coverage.perOpening.map(item => {
+      const candidate = candidatesById.get(item.openingId);
+      const localIntervalId = m.input.localIntervalIds?.[item.openingId] ?? m.input.context.intervalId;
+      const targeting = rounds.filter(r => openingRoundMatch(r, item.openingId));
+      const lastRound = targeting.at(-1);
+      let status, reason;
+      if (item.distinctCount > 0) {
+        status = 'used';
+        reason = `已生成 ${item.distinctCount} 种结构方案`;
+      } else if (!targeting.length) {
+        status = 'unsubmitted';
+        reason = '尚未提交拼结构请求';
+      } else if (lastRound.status === 'running') {
+        status = 'submitted_pending';
+        reason = activeJob ? '正在等待模型返回结果'
+          : canRecoverReply(lastRound) ? '已保存模型返回，待恢复校验' : '已提交至模型，但重启或中断后尚未收到结果';
+      } else if (lastRound.status === 'failed') {
+        status = 'request_failed';
+        reason = lastRound.error || '服务请求失败';
+      } else {
+        const resultIssues = (effectiveResult(m, lastRound)?.issues ?? lastRound.result?.issues ?? []).filter(i => i.openingId === item.openingId);
+        const rawProposals = Array.isArray(lastRound.response?.plans)
+          ? lastRound.response.plans.filter(seq => Array.isArray(seq) && seq[0] === item.openingId)
+          : [];
+        if (rawProposals.length > 0 || resultIssues.length > 0) {
+          status = 'rule_rejected';
+          reason = resultIssues.map(i => i.message).filter(Boolean).join('；') || '模型给出了方案，但未通过规则校验';
+        } else {
+          status = 'model_empty';
+          reason = lastRound.partialRecovery ? '模型输出截断，已抢救前部方案；该开头本次未出方案' : '模型已返回，但未给出该开头的方案';
+        }
+      }
+      return {
+        ...item,
+        status,
+        statusLabel: OPENING_STATUS_LABELS[status],
+        reason,
+        ...(candidate ? { text: candidate.text, startMs: candidate.startMs, endMs: candidate.endMs, sourceId: m.input.source.id, intervalId: localIntervalId } : {}),
+      };
+    });
+    return { ...coverage, perOpening };
+  }
   function variantCoverage(m, nextPass = false) {
     const coverage = isPriced(m.version) ? getAiPricedCoverage(m.input, previousFor(m))
       : m.version === AI_STRUCTURE_REQUIRED_VERSION ? getAiRequiredCoverage(m.input, previousFor(m))
@@ -230,19 +293,29 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const remainingIds = coverage.openingIds.filter(id => !processed.has(id) && !atLimit.has(id));
     // Completion measures which openings were requested, not a forced number of
     // new videos. An opening can legitimately have no further suitable variant.
-    return { ...coverage, targetVariants: isPriced(m.version) ? MAX_OPENING_VARIANTS : null, covered: coverage.total - remainingIds.length, remainingIds,
+    return enrichOpeningStates(m, { ...coverage, targetVariants: isPriced(m.version) ? MAX_OPENING_VARIANTS : null, covered: coverage.total - remainingIds.length, remainingIds,
       remainingVariants: remainingIds.length, processedOpeningIds: coverage.openingIds.filter(id => processed.has(id)),
-      perOpening: coverage.perOpening.map(item => ({ ...item, remaining: remainingIds.includes(item.openingId) ? 1 : 0 })) };
+      perOpening: coverage.perOpening.map(item => ({ ...item, remaining: remainingIds.includes(item.openingId) ? 1 : 0 })) });
   }
   const orderCoverage = m => isVariants(m) ? variantCoverage(m)
-    : m.version === AI_STRUCTURE_ORDER_VERSION ? getAiOrderCoverage(m.input, previous(m.saved)) : undefined;
+    : m.version === AI_STRUCTURE_ORDER_VERSION ? enrichOpeningStates(m, getAiOrderCoverage(m.input, previous(m.saved))) : undefined;
   const finished = m => isOrdered(m) ? orderCoverage(m).remainingIds.length === 0 : m.saved?.rounds.at(-1)?.result?.modelComplete === true;
   const wantsMissingOnly = request => request?.fillMissingOpenings === true || request?.fillMissingOpenings === 'true';
-  function missingOpeningsCoverage(m) {
+  const requestedOpeningStatuses = request => {
+    const raw = request?.openingStatuses;
+    if (Array.isArray(raw)) return raw.filter(s => typeof s === 'string' && Object.hasOwn(OPENING_STATUS_LABELS, s));
+    if (typeof raw === 'string' && raw.trim()) return raw.split(',').map(s => s.trim()).filter(s => Object.hasOwn(OPENING_STATUS_LABELS, s));
+    return null;
+  };
+  function missingOpeningsCoverage(m, options = {}) {
     const coverage = orderCoverage(m);
-    const uncoveredIds = coverage.perOpening.filter(item => item.distinctCount === 0).map(item => item.openingId);
+    const filterStatuses = options.openingStatuses ?? null;
+    const uncovered = coverage.perOpening
+      .filter(item => item.distinctCount === 0 && (!filterStatuses?.length || filterStatuses.includes(item.status)))
+      .sort((a, b) => (OPENING_REFILL_PRIORITY[a.status] ?? 9) - (OPENING_REFILL_PRIORITY[b.status] ?? 9));
+    const uncoveredIds = uncovered.map(item => item.openingId);
     return { ...coverage, covered: coverage.total - uncoveredIds.length, remainingIds: uncoveredIds, remainingVariants: uncoveredIds.length,
-      perOpening: coverage.perOpening.map(item => ({ ...item, remaining: item.distinctCount === 0 ? 1 : 0 })) };
+      perOpening: coverage.perOpening.map(item => ({ ...item, remaining: uncoveredIds.includes(item.openingId) ? 1 : 0 })) };
   }
   const requestCoverage = m => isVariants(m) && finished(m) ? variantCoverage(m, true) : orderCoverage(m);
   const initializeSaved = m => m.saved ??= { version: m.version, key: m.key, sourceId: m.input.source.id,
@@ -342,7 +415,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     return { status, taskKey: m.key, version: m.version, currentRulesVersion: AI_STRUCTURE_VERSION, savedVersions, ...(m.blockedBy ? { blockedBy: m.blockedBy } : {}), generationMethod: 'ai', plans: localize(plans, m.input), complete: status === 'complete' && (!coverage || coverage.remainingIds.length === 0), allValidCombinationsEnumerated: false,
       ...(coverage ? { coverage: displayCoverage, usablePlanIds: [...new Set([...(m.seed?.plans ?? []).map(plan => plan.id), ...rounds.filter(round => round.status === 'complete').flatMap(round => (effectiveResult(m, round)?.plans ?? []).map(plan => plan.id))])] } : {}),
       materialComplete: m.inspected?.materialComplete === true, context: { ...m.input.context, visibility: m.input.visibility },
-      issues: [...m.issues, ...rounds.flatMap(r => effectiveResult(m, r)?.issues ?? []), ...(last?.error ? [errorIssue(last.error)] : []), ...(m.saved?.operationError ? [errorIssue(m.saved.operationError)] : [])],
+      issues: [...m.issues, ...rounds.flatMap(r => effectiveResult(m, r)?.issues ?? []), ...(last?.error ? [errorIssue(last.error)] : []), ...(m.saved?.operationError ? [errorIssue(m.saved.operationError)] : [])]
+        .map(item => item?.openingId ? { ...item, openingId: localOpeningId(item.openingId) } : item),
       canContinue: status === 'complete' && (isPriced(m.version) ? coverage?.perOpening.some(item => item.distinctCount < MAX_OPENING_VARIANTS) : isVariants(m) ? (coverage?.total ?? 0) > 0 : coverage ? coverage.remainingIds.length > 0 : last?.result?.modelComplete === false),
       recoverable: status === 'failed' && canRecoverReply(last),
       retryable: status === 'failed' && !m.blocked && isVariants(m) && (last?.status === 'failed' || interrupted) && !!last?.request,
@@ -468,8 +542,9 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const batchCount = variantPlan ? variantPlan.batches.length : coverage ? Math.ceil(coverage.remainingIds.length / OPENING_BATCH_SIZE) : 1;
     const budget = coverage ? { openingCount: coverage.remainingIds.length, batchCount, requestCount: batchCount * OPENING_BATCH_ATTEMPTS,
       ...(variantPlan ? { existingPlanCount: plansFor(m).length, batchBasis: variantPlan.basis } : {}) } : { requestCount: 1 };
-    return { enabled: true, id: sharedHash({ key: m.key, request: prepared.request, model, ...(isVariants(m) ? { passNumber: prepared.passNumber } : {}), ...(coverage ? { budget, openingIds: coverage.remainingIds } : {}), ...(fillMissingOpenings ? { fillMissingOpenings: true } : {}) }), rulesVersion: m.version, service: publicModel(model), ...budget,
+    return { enabled: true, id: sharedHash({ key: m.key, request: prepared.request, model, ...(isVariants(m) ? { passNumber: prepared.passNumber } : {}), ...(coverage ? { budget, openingIds: coverage.remainingIds } : {}), ...(fillMissingOpenings ? { fillMissingOpenings: true } : {}), ...(options.openingStatuses?.length ? { openingStatuses: options.openingStatuses } : {}) }), rulesVersion: m.version, service: publicModel(model), ...budget,
       ...(fillMissingOpenings ? { fillMissingOpenings: true } : {}),
+      ...(options.openingStatuses?.length ? { openingStatuses: options.openingStatuses } : {}),
       candidateCount: m.input.engineInput.candidates.length, transcriptSegments: m.input.engineInput.cues.length,
       continuation: !!(m.saved?.rounds.length || m.seed?.plans?.length), visibility: m.input.visibility };
   }
@@ -492,11 +567,12 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     catch (error) { return view(m, plansFor(m).length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(`公共方案读取未完成：${error.message}；已有结果保留，未请求模型`)] }); }
     if (last && finished(m) && !isVariants(m)) return view(m, 'complete');
     if (jobs.has(lockKey(root, request))) return view(m, 'busy', { issues: [...m.issues, errorIssue('当前这次讲解已有拼结构请求执行中，请等待已有任务完成，未启动另一个版本')] });
-    const fillMissing = wantsMissingOnly(request) && isVariants(m) && finished(m);
-    const missingCoverage = fillMissing ? missingOpeningsCoverage(m) : undefined;
+    const statusesFilter = requestedOpeningStatuses(request);
+    const fillMissing = wantsMissingOnly(request) && isVariants(m) && (finished(m) || Boolean(statusesFilter?.length));
+    const missingCoverage = fillMissing ? missingOpeningsCoverage(m, { openingStatuses: statusesFilter }) : undefined;
     if (fillMissing && !missingCoverage.remainingIds.length) return view(m, 'complete');
     const nextOpts = fillMissing ? { coverage: missingCoverage } : undefined;
-    const confOpts = fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true } : {};
+    const confOpts = fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true, ...(statusesFilter?.length ? { openingStatuses: statusesFilter } : {}) } : {};
     let prepared;
     try { prepared = await nextRound(m, nextOpts); } catch (e) { return view(m, last || m.seed?.plans?.length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(e.message)] }); }
     if (prepared.descriptor?.mode === 'reuse') return reuse(m, prepared);
@@ -511,6 +587,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     return view(m, m.saved?.rounds.length || m.seed?.plans?.length ? 'complete' : 'idle', { confirmation: await confirmation(m, prepared, undefined, confOpts) });
   }
   async function finish(m, round, response) {
+    if (isPartialRecovery(response)) round.partialRecovery = true;
     round.response = response; await persist(m.root, m.key, m.saved);
     round.result = validateRound(m, response, round.request);
     if (isVariants(m)) markProcessed(m, JSON.parse(round.request.input).openingIds);
@@ -527,14 +604,20 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const key = lockKey(root, request);
     if (jobs.has(key)) return view(m, 'busy', { issues: [...m.issues, errorIssue('当前这次讲解已有拼结构请求执行中，请等待已有任务完成，未启动另一个版本')] });
     const last = m.saved?.rounds.at(-1);
-    const fillMissing = wantsMissingOnly(request) && isVariants(m) && finished(m);
+    const statusesFilter = requestedOpeningStatuses(request);
+    const fillMissing = wantsMissingOnly(request) && isVariants(m) && (finished(m) || Boolean(statusesFilter?.length));
+    // Reuse any locally saved/salvaged reply on interrupted rounds before sending a new paid request.
+    if (fillMissing && last && last.status !== 'complete' && canRecoverReply(last)) {
+      await recover(root, { ...request, taskKey: m.key });
+      return status(root, request);
+    }
     if (m.saved && (!last || !last.result || last.status !== 'complete' || !isVariants(m) && finished(m) || (request.continue !== true && !fillMissing))) return status(root, request);
     if (await importPublishedVariants(m)) return status(root, request);
     if (m.publicReadError) throw new HttpError(409, m.publicReadError);
-    const missingCoverage = fillMissing ? missingOpeningsCoverage(m) : undefined;
+    const missingCoverage = fillMissing ? missingOpeningsCoverage(m, { openingStatuses: statusesFilter }) : undefined;
     if (fillMissing && !missingCoverage.remainingIds.length) return status(root, request);
     const nextOpts = fillMissing ? { coverage: missingCoverage } : undefined;
-    const confOpts = fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true } : {};
+    const confOpts = fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true, ...(statusesFilter?.length ? { openingStatuses: statusesFilter } : {}) } : {};
     let prepared = await nextRound(m, nextOpts);
     const retryableRemote = prepared.descriptor?.mode === 'busy' && prepared.descriptor.retryableRemote === true;
     if (prepared.descriptor?.mode === 'reuse') return withReviewed(m, await reuse(m, prepared));
@@ -662,7 +745,11 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
             if (fresh.key !== m.key || sharedHash(createAiStructureRequest(freshInput, { version: m.version, openingIds: pendingIds })) !== baseIdentity) throw new Error('话术或核查记录已变化，已暂停后续批次；已有方案保留');
             if (sharedHash(await identity(m)) !== sharedHash(model)) throw new Error('模型配置已变化，已暂停后续批次；已有方案保留');
             const prepared = await nextRound(m, { openingIds: targets, passNumber: initialPrepared.passNumber, correction: attempt > 0,
-              feedback: attempt ? m.saved.rounds.at(-1)?.result?.issues ?? [] : [] });
+              feedback: attempt
+                ? m.saved.rounds.at(-1)?.result?.issues ?? []
+                : fillMissingOpenings
+                  ? m.saved.rounds.flatMap(r => (effectiveResult(m, r)?.issues ?? []).filter(issue => targets.includes(issue.openingId)))
+                  : [] });
             if (prepared.descriptor?.mode === 'reuse') { await imported(m, prepared); continue; }
             if (prepared.descriptor && prepared.descriptor.mode !== 'publish') throw new Error('本批公共任务已有提交，已暂停；请读取或恢复已有结果');
             const claim = prepared.descriptor ? await sharedAnalysis.acquire(prepared.descriptor) : undefined;
@@ -772,7 +859,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const m = await material(root, request), key = lockKey(root, request), round = m.saved?.rounds.at(-1);
     if (!round || m.blocked || jobs.has(key) || round.status === 'complete') return status(root, request);
     try {
-      const response = round.response ?? recoverDeepSeekTextResponse(round.receipt, round.request);
+      const response = savedReply(round);
       if (response === undefined) {
         const message = '没有完整且匹配输入的已保存返回，请核查请求记录；不会重发模型';
         if (round.status === 'running') {

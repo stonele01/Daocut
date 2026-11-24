@@ -102,6 +102,21 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
   const starting = new Map();
   const completions = new Map();
   const mediaRunning = new Map();
+  const stateWrites = new Map();
+  function withStateLock(root, id, fn) {
+    const lockId = `${root}\0${id}`;
+    const pending = stateWrites.get(lockId) ?? Promise.resolve();
+    const next = pending.catch(() => {}).then(fn);
+    stateWrites.set(lockId, next);
+    return next.finally(() => { if (stateWrites.get(lockId) === next) stateWrites.delete(lockId); });
+  }
+  const analysisLockKey = (root, id, productId, intervalId) => `${root}\0${id}\0${productId}\0${intervalId}`;
+  const hasAnySourceTask = (map, root, id) => {
+    const sourceKey = `${root}\0${id}`;
+    const prefix = `${sourceKey}\0`;
+    for (const k of map.keys()) if (k === sourceKey || k.startsWith(prefix)) return true;
+    return false;
+  };
   async function visualDescription() {
     let identity = null;
     try { identity = typeof visualReview?.identity === 'function' ? await visualReview.identity() : null; } catch { /* Inspecting configuration never sends a request. */ }
@@ -163,6 +178,14 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     const path = file(root, id);
     await mkdir(join(root, '.film', 'live-analysis'), { recursive: true });
     await writeAtomic(path, `${JSON.stringify({ ...state, version: 2 })}\n`);
+  }
+  async function updateState(root, id, mutator) {
+    return withStateLock(root, id, async () => {
+      const latest = await load(root, id);
+      await mutator(latest);
+      await save(root, id, latest);
+      return latest;
+    });
   }
   async function publicModelIdentity() {
     try {
@@ -275,7 +298,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       // scope and its candidates without changing the shared AI input or times.
       const historicalEditable = saved.status === 'complete' && /^[a-f0-9]{64}$/.test(saved.historicalRef?.sha256 ?? '') && saved.currentRunId === `historical-${saved.historicalRef.sha256}` && range?.kind === 'historical-analysis' && saved.sourceFingerprint === fingerprint && saved.rangeStartMs === range.startMs && saved.rangeEndMs === range.endMs;
       const item = { ...(cached && !['running', 'failed'].includes(saved.status) ? cached : saved), ...(historicalEditable ? { productId: range.productId } : {}), stale: true, legacyEditable: legacyEditable(saved, range, source, fingerprint), historicalEditable };
-      if (item.status === 'running' && (!active || state.analysis.intervalId !== rangeId)) Object.assign(item, { status: 'failed', retryBlocked: true, error: '任务中断，提交状态不确定，请先核查后再操作' });
+      if (item.status === 'running' && !(active || running.has(analysisLockKey(root, id, range?.productId ?? item.productId ?? '', rangeId)))) Object.assign(item, { status: 'failed', retryBlocked: true, error: '任务中断，提交状态不确定，请先核查后再操作' });
       if (item.status === 'failed') {
         const failedWindow = state.attempts[item.attemptId]?.windows?.find(window => window.status === 'failed');
         if (failedWindow?.error === 'MODEL_INCOMPLETE') item.error = textResponseIncompleteMessage(failedWindow.receipt);
@@ -325,9 +348,10 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     if (type === 'analysis' && ranges.length !== 1) throw new HttpError(400, '请先明确指定有效的商品讲解或已确认检查范围');
     const selected = ranges[0];
     if (type === 'analysis' && selected?.kind === 'historical-analysis') throw new HttpError(409, '历史结果范围仅用于复用已有候选；如需新分析，请明确选择当前商品讲解段');
-    const key = `${root}\0${id}`;
-    if (mediaRunning.has(key)) throw new HttpError(409, '本段音画工具检查正在进行，请等待完成');
-    if (running.has(key)) return view(root, id, type === 'analysis' ? selected.id : undefined, requestedProductId, type === 'analysis' ? expected : undefined);
+    const sourceKey = `${root}\0${id}`;
+    const key = type === 'analysis' ? analysisLockKey(root, id, selected.productId, selected.id) : sourceKey;
+    if (mediaRunning.has(sourceKey)) throw new HttpError(409, '本段音画工具检查正在进行，请等待完成');
+    if (type === 'transcription' ? hasAnySourceTask(running, root, id) : (running.has(sourceKey) || running.has(key))) return view(root, id, type === 'analysis' ? selected.id : undefined, requestedProductId, type === 'analysis' ? expected : undefined);
     const state = await load(root, id);
     if (type === 'transcription' && state[type].status === 'running' && !retryUncertain) return view(root, id);
     const existing = await view(root, id, type === 'analysis' ? selected.id : undefined, requestedProductId, type === 'analysis' ? expected : undefined);
@@ -343,10 +367,26 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     if (type === 'transcription' && typeof transcribe !== 'function') throw new HttpError(403, '转写服务未启用或缺少配置');
     if (type === 'analysis' && typeof modelClient !== 'function') throw new HttpError(403, '文字分析服务未启用或缺少配置');
     if (type === 'analysis' && !await modelIdentityHash()) throw new HttpError(409, '模型配置身份未确认，不能开始新的文字分析');
-    const draftKey = type === 'analysis' ? expected?.draftKey : null, activeAnalysis = state.analysis;
+    const draftKey = type === 'analysis' ? expected?.draftKey : null;
     const persist = async () => {
-      if (draftKey) await save(root, id, { ...state, analysis: activeAnalysis, sharedDrafts: { ...state.sharedDrafts, [draftKey]: state.analysis } });
-      else await save(root, id, state);
+      await updateState(root, id, latest => {
+        if (type === 'transcription') {
+          latest.transcription = state.transcription;
+          return;
+        }
+        if (state.analysis?.attemptId && state.attempts?.[state.analysis.attemptId]) {
+          latest.attempts[state.analysis.attemptId] = state.attempts[state.analysis.attemptId];
+        }
+        if (draftKey) {
+          latest.sharedDrafts = { ...latest.sharedDrafts, [draftKey]: state.analysis };
+        } else {
+          latest.analysis = state.analysis;
+          latest.analyses[selected.id] = state.analysis;
+          if (state.analysis?.status === 'complete' && state.analysis?.cacheIdentity) {
+            latest.results[state.analysis.cacheIdentity] = state.analysis;
+          }
+        }
+      });
     };
     const previousAnalysis = type === 'analysis' ? (draftKey ? state.sharedDrafts?.[draftKey] : state.analyses[selected.id]) : null;
     const confirmationId = randomUUID();
@@ -490,7 +530,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             return data;
           }, probeSource);
           attempt.status = 'complete'; attempt.completedAt = new Date().toISOString();
-          state.analysis = { ...(output.schema ? { schema: output.schema } : {}), ...(checkedMedia ? { mediaReview: checkedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(checkedVisual ? { visualReview: checkedVisual } : {}), status: 'complete', confirmationId, sourceFingerprint: fingerprint, transcriptHash: transcriptDigest, cacheIdentity, currentRunId: runId, attemptId: attempt.id, progress: progress(), intervalId, productId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, coverage: output.coverage, issues: output.issues, candidateCount: output.candidates.length, omittedBoundaryWords };
+          state.analysis = { ...(output.schema ? { schema: output.schema } : {}), ...(output.partialRecovery ? { partialRecovery: true } : {}), ...(checkedMedia ? { mediaReview: checkedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(checkedVisual ? { visualReview: checkedVisual } : {}), status: 'complete', confirmationId, sourceFingerprint: fingerprint, transcriptHash: transcriptDigest, cacheIdentity, currentRunId: runId, attemptId: attempt.id, progress: progress(), intervalId, productId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, coverage: output.coverage, issues: output.issues, candidateCount: output.candidates.length, omittedBoundaryWords };
           if (!draftKey) state.results[cacheIdentity] = state.analysis;
         }
       } catch (error) {
@@ -515,13 +555,19 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     return result;
   }
   function start(root, id, type, intervalId, rerun, productId, retryUncertain, expected) {
-    const key = `${root}\0${id}`;
+    const sourceKey = `${root}\0${id}`;
+    const key = type === 'analysis' && productId && intervalId ? analysisLockKey(root, id, productId, intervalId) : sourceKey;
     const identity = JSON.stringify([type, intervalId, rerun, productId, retryUncertain, expected]);
+    const hasConflict = () => {
+      if (type === 'transcription') return hasAnySourceTask(starting, root, id) || hasAnySourceTask(running, root, id);
+      return starting.has(sourceKey) || running.has(sourceKey);
+    };
     const pending = starting.get(key);
     if (pending) {
       if (pending.identity !== identity) throw new HttpError(409, '该来源已有任务正在处理');
       return pending.promise;
     }
+    if (hasConflict()) throw new HttpError(409, '该来源已有任务正在处理');
     if (running.has(key) && running.get(key) !== identity) throw new HttpError(409, '该来源已有任务正在处理');
     const promise = startInner(root, id, type, intervalId, rerun, productId, retryUncertain, expected).finally(() => starting.delete(key));
     starting.set(key, { identity, promise });
@@ -536,7 +582,8 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       if (pending.identity !== identity) throw new HttpError(409, '该来源的另一次音画检查正在进行');
       return pending.promise;
     }
-    if (starting.has(key) || running.has(key)) throw new HttpError(409, '请等当前分析保存完成再检查音画');
+    const intervalKey = analysisLockKey(root, body.sourceId, body.productId ?? '', body.intervalId ?? '');
+    if (starting.has(key) || running.has(key) || starting.has(intervalKey) || running.has(intervalKey)) throw new HttpError(409, '请等当前分析保存完成再检查音画');
     const promise = (async () => {
       const { source, analysis } = await sourceFor(root, body.sourceId);
       const expected = expectedSelection({ ...body, lectureOnly: true });
@@ -551,16 +598,17 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const latestScope = frozenScope(latest.source, latest.analysis, scope.intervalId, scope.productId, expected);
       const latestCandidates = latest.analysis.candidates.filter(c => c.sourceId === source.id && c.productId === scope.productId && c.intervalId === scope.intervalId);
       if (hash(canonical({ source: latest.source, scope: latestScope, candidates: latestCandidates })) !== before || await sourceFingerprint(root, latest.source) !== fingerprint) throw new HttpError(409, '核查期间素材或话术已变化，原结果保留，请重新选择');
-      const state = await load(root, source.id), saved = state.analyses[scope.intervalId];
-      if (!saved || saved.currentRunId !== current.analysis.currentRunId) throw new HttpError(409, '核查期间分析版本变化，未覆盖旧记录');
-      // Supplemental checks belong to this project. They never patch an immutable
-      // public snapshot, its candidate text, or any private editing draft.
-      saved.mediaReview = checked; saved.localMediaReview = true;
-      saved.mediaReviewCandidatesHash = mediaReviewCandidatesHash(candidates);
-      saved.mediaReviewForRun = saved.currentRunId;
-      if (state.analysis.intervalId === scope.intervalId) state.analysis = saved;
-      if (saved.cacheIdentity) state.results[saved.cacheIdentity] = saved;
-      await save(root, source.id, state);
+      await updateState(root, source.id, state => {
+        const saved = state.analyses[scope.intervalId];
+        if (!saved || saved.currentRunId !== current.analysis.currentRunId) throw new HttpError(409, '核查期间分析版本变化，未覆盖旧记录');
+        // Supplemental checks belong to this project. They never patch an immutable
+        // public snapshot, its candidate text, or any private editing draft.
+        saved.mediaReview = checked; saved.localMediaReview = true;
+        saved.mediaReviewCandidatesHash = mediaReviewCandidatesHash(candidates);
+        saved.mediaReviewForRun = saved.currentRunId;
+        if (state.analysis.intervalId === scope.intervalId) state.analysis = saved;
+        if (saved.cacheIdentity) state.results[saved.cacheIdentity] = saved;
+      });
       return view(root, source.id, scope.intervalId, scope.productId, expected);
     })().finally(() => mediaRunning.delete(key));
     mediaRunning.set(key, { identity, promise });
@@ -599,7 +647,8 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       if (pending.identity !== identity) throw new HttpError(409, '该来源已有核查正在进行，请等待保存完成');
       return pending.promise;
     }
-    if (starting.has(key) || running.has(key)) throw new HttpError(409, '请等当前分析保存完成再核查画面');
+    const intervalKey = analysisLockKey(root, body.plan.sourceId, body.plan.productId ?? '', body.plan.intervalId ?? '');
+    if (starting.has(key) || running.has(key) || starting.has(intervalKey) || running.has(intervalKey)) throw new HttpError(409, '请等当前分析保存完成再核查画面');
     const promise = (async () => {
       const plan = await visualPlan(root, body.plan);
       if (plan.identity !== body.plan.identity) throw new HttpError(409, '素材、话术或视觉模型配置已变化，请重新核对看图请求');
@@ -618,15 +667,16 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       // The journal has legitimately advanced during this call. Only immutable
       // inputs/model identity must stay fixed; recovery availability may change.
       if (after.inputIdentity !== plan.inputIdentity || hash(canonical(after.visual.identity)) !== hash(canonical(plan.visual.identity))) throw new HttpError(409, '画面核查期间输入发生变化，原结果保留；请重新选择');
-      const state = await load(root, source.id), saved = state.analyses[scope.intervalId];
-      if (!saved || saved.currentRunId !== current.analysis.currentRunId) throw new HttpError(409, '分析版本变化，未覆盖旧核查记录');
-      saved.visualReview = checked; saved.localVisualReview = true; saved.visualReviewForRun = saved.currentRunId;
-      if (technical && technical !== current.analysis.mediaReview) {
-        saved.mediaReview = technical; saved.localMediaReview = true; saved.mediaReviewForRun = saved.currentRunId; saved.mediaReviewCandidatesHash = mediaReviewCandidatesHash(candidates);
-      }
-      if (state.analysis.intervalId === scope.intervalId) state.analysis = saved;
-      if (saved.cacheIdentity) state.results[saved.cacheIdentity] = saved;
-      await save(root, source.id, state);
+      await updateState(root, source.id, state => {
+        const saved = state.analyses[scope.intervalId];
+        if (!saved || saved.currentRunId !== current.analysis.currentRunId) throw new HttpError(409, '分析版本变化，未覆盖旧核查记录');
+        saved.visualReview = checked; saved.localVisualReview = true; saved.visualReviewForRun = saved.currentRunId;
+        if (technical && technical !== current.analysis.mediaReview) {
+          saved.mediaReview = technical; saved.localMediaReview = true; saved.mediaReviewForRun = saved.currentRunId; saved.mediaReviewCandidatesHash = mediaReviewCandidatesHash(candidates);
+        }
+        if (state.analysis.intervalId === scope.intervalId) state.analysis = saved;
+        if (saved.cacheIdentity) state.results[saved.cacheIdentity] = saved;
+      });
       return view(root, source.id, scope.intervalId, scope.productId, scope);
     })().finally(() => mediaRunning.delete(key));
     mediaRunning.set(key, { identity, promise }); return promise;
@@ -813,6 +863,19 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     canTranscribe: typeof transcribe === 'function',
     startTranscription: (root, id, retryUncertain = false, expectedService, fingerprint) => start(root, id, 'transcription', undefined, false, undefined, retryUncertain, expectedService || fingerprint ? { service: expectedService, fingerprint } : undefined),
     startAnalysis: (root, body) => start(root, body.sourceId, 'analysis', body.intervalId, body.rerun === true, body.productId, false, expectedSelection(body)),
-    wait: async (root, id) => { const key = `${root}\0${id}`; await starting.get(key)?.promise; await completions.get(key); },
+    wait: async (root, id, productId, intervalId) => {
+      if (productId && intervalId) {
+        const key = analysisLockKey(root, id, productId, intervalId);
+        await starting.get(key)?.promise;
+        await completions.get(key);
+        return;
+      }
+      const sourceKey = `${root}\0${id}`;
+      const prefix = `${sourceKey}\0`;
+      const pending = [...starting.entries()].filter(([k]) => k === sourceKey || k.startsWith(prefix)).map(([, v]) => v.promise);
+      await Promise.all(pending);
+      const runningPromises = [...completions.entries()].filter(([k]) => k === sourceKey || k.startsWith(prefix)).map(([, p]) => p);
+      await Promise.all(runningPromises);
+    },
   });
 }
