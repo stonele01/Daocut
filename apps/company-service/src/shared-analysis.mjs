@@ -170,21 +170,23 @@ export function createSharedAnalysis(db, { now = Date.now } = {}) {
     return db.transaction(() => {
       const row = rowByKey(body.taskKey);
       if (!row) fail('找不到共享分析任务', 'SHARED_NOT_FOUND', 404);
-      sameInput(row, body.inputHash);
       if (row.failureReason === 'needs-review') conflict('音频分段已完成，接缝待核对；不能重新上传已完成音频');
       const replay = byClient(ownerId, body.clientAttemptId);
       if (replay) {
         if (replay.taskKey !== body.taskKey || replay.previousAttemptId !== body.expectedAttemptId) conflict('同一重试标识不能改变用途', 'SHARED_REQUEST_CONFLICT');
+        if (row.attemptId === replay.attemptId) sameInput(row, body.inputHash);
         return acquiredView(row, ownerId, replay.attemptId);
       }
       if (row.attemptId !== body.expectedAttemptId) conflict('任务状态已变化，请重新核对', 'SHARED_STALE_ATTEMPT');
       if (row.status === 'complete') conflict('已有成功的共享结果，不能再次执行');
       // No lease expiry or automatic takeover: an active owner must explicitly recover their attempt.
       if (['claimed', 'submitted'].includes(row.status) && row.ownerId !== ownerId) fail('其他同事正在处理，仅原账号可明确恢复未完成任务', 'SHARED_FORBIDDEN', 403);
+      // Only a finished empty failure/uncertain task can adopt a newer client inputHash on explicit retry.
+      if (!['failed', 'uncertain'].includes(row.status)) sameInput(row, body.inputHash);
       const at = currentTime(), attemptId = randomUUID();
       recordAttempt(attemptId, body.taskKey, ownerId, body.clientAttemptId, row.attemptId, at);
-      db.prepare("UPDATE company_shared_analysis SET ownerId=?,attemptId=?,status='claimed',failureReason=NULL,updatedAt=? WHERE taskKey=?")
-        .run(ownerId, attemptId, at, body.taskKey);
+      db.prepare("UPDATE company_shared_analysis SET inputHash=?,ownerId=?,attemptId=?,status='claimed',failureReason=NULL,updatedAt=? WHERE taskKey=?")
+        .run(body.inputHash, ownerId, attemptId, at, body.taskKey);
       return acquiredView(rowByKey(body.taskKey), ownerId, attemptId);
     }).immediate();
   }

@@ -203,3 +203,55 @@ test('HTTP routes use authenticated owner, share status, and persist across isol
   assert.deepEqual((await api('status', { taskKey, inputHash }, other.token)).data.task.result, result);
   assert.equal((await api('claim', claimBody('bob'), other.token)).data.acquired, false);
 });
+
+test('explicit retry of failed or uncertain empty task accepts new inputHash while active, needs-review, and complete remain protected', async (t) => {
+  const newInputHash = 'e'.repeat(64);
+
+  // 1. failed (provider-failed) allows retry with new inputHash, survives reopen, enforces replay inputHash, and completes.
+  const f1 = await fixture(t), failedTask = f1.state.claim('alice', claimBody()).task;
+  assert.equal(f1.state.submitted('alice', attemptBody(failedTask)).sendAllowed, true);
+  assert.equal(f1.state.fail('alice', { ...attemptBody(failedTask), reason: 'provider-failed' }).task.status, 'failed');
+  const retryBody1 = { taskKey, inputHash: newInputHash, expectedAttemptId: failedTask.attemptId, clientAttemptId: 'bob-retry-failed', acknowledged: true };
+  const retried1 = f1.state.retry('bob', retryBody1);
+  assert.equal(retried1.acquired, true);
+  assert.equal(retried1.task.inputHash, newInputHash);
+  assert.equal(retried1.task.status, 'claimed');
+  assert.equal(retried1.task.ownerId, 'bob');
+  f1.db.close();
+  const reopened1 = f1.open().state;
+  assert.equal(reopened1.status('bob', { taskKey }).task.inputHash, newInputHash);
+  assert.throws(() => reopened1.retry('bob', { ...retryBody1, inputHash }), conflict('SHARED_INPUT_CONFLICT'));
+  assert.deepEqual(reopened1.retry('bob', retryBody1), retried1);
+  assert.equal(reopened1.submitted('bob', attemptBody(retried1.task)).sendAllowed, true);
+  assert.equal(reopened1.complete('bob', { ...attemptBody(retried1.task), result }).task.status, 'complete');
+
+  // 2. uncertain (unknown) allows retry with new inputHash and completes.
+  const key2 = '1'.repeat(64);
+  const f2 = await fixture(t), uncertainTask = f2.state.claim('alice', claimBody('alice-2', key2)).task;
+  assert.equal(f2.state.submitted('alice', attemptBody(uncertainTask)).sendAllowed, true);
+  assert.equal(f2.state.fail('alice', { ...attemptBody(uncertainTask), reason: 'unknown' }).task.status, 'uncertain');
+  const retried2 = f2.state.retry('bob', { taskKey: key2, inputHash: newInputHash, expectedAttemptId: uncertainTask.attemptId, clientAttemptId: 'bob-retry-uncertain', acknowledged: true });
+  assert.equal(retried2.acquired, true);
+  assert.equal(retried2.task.inputHash, newInputHash);
+  assert.equal(f2.state.submitted('bob', attemptBody(retried2.task)).sendAllowed, true);
+  assert.equal(f2.state.complete('bob', { ...attemptBody(retried2.task), result }).task.status, 'complete');
+
+  // 3. active claimed and submitted tasks still reject different inputHash (owner: SHARED_INPUT_CONFLICT, other: 403).
+  const key3 = '2'.repeat(64);
+  const f3 = await fixture(t), activeTask = f3.state.claim('alice', claimBody('alice-3', key3)).task;
+  assert.throws(() => f3.state.retry('alice', { taskKey: key3, inputHash: newInputHash, expectedAttemptId: activeTask.attemptId, clientAttemptId: 'alice-claimed-retry', acknowledged: true }), conflict('SHARED_INPUT_CONFLICT'));
+  assert.throws(() => f3.state.retry('bob', { taskKey: key3, inputHash: newInputHash, expectedAttemptId: activeTask.attemptId, clientAttemptId: 'bob-claimed-retry', acknowledged: true }), (error) => error.status === 403 && error.code === 'SHARED_FORBIDDEN');
+  assert.equal(f3.state.submitted('alice', attemptBody(activeTask)).sendAllowed, true);
+  assert.throws(() => f3.state.retry('alice', { taskKey: key3, inputHash: newInputHash, expectedAttemptId: activeTask.attemptId, clientAttemptId: 'alice-submitted-retry', acknowledged: true }), conflict('SHARED_INPUT_CONFLICT'));
+  assert.throws(() => f3.state.retry('bob', { taskKey: key3, inputHash: newInputHash, expectedAttemptId: activeTask.attemptId, clientAttemptId: 'bob-submitted-retry', acknowledged: true }), (error) => error.status === 403 && error.code === 'SHARED_FORBIDDEN');
+
+  // 4. needs-review still rejects retry with different inputHash.
+  assert.equal(f3.state.fail('alice', { ...attemptBody(activeTask), reason: 'needs-review' }).task.status, 'needs-review');
+  assert.throws(() => f3.state.retry('alice', { taskKey: key3, inputHash: newInputHash, expectedAttemptId: activeTask.attemptId, clientAttemptId: 'alice-review-retry', acknowledged: true }), conflict('SHARED_STATE_CONFLICT'));
+  assert.throws(() => f3.state.retry('bob', { taskKey: key3, inputHash: newInputHash, expectedAttemptId: activeTask.attemptId, clientAttemptId: 'bob-review-retry', acknowledged: true }), conflict('SHARED_STATE_CONFLICT'));
+
+  // 5. complete still rejects retry with different inputHash.
+  assert.equal(f3.state.complete('alice', { ...attemptBody(activeTask), result }).task.status, 'complete');
+  assert.throws(() => f3.state.retry('alice', { taskKey: key3, inputHash: newInputHash, expectedAttemptId: activeTask.attemptId, clientAttemptId: 'alice-done-retry', acknowledged: true }), conflict('SHARED_STATE_CONFLICT'));
+  assert.throws(() => f3.state.retry('bob', { taskKey: key3, inputHash: newInputHash, expectedAttemptId: activeTask.attemptId, clientAttemptId: 'bob-done-retry', acknowledged: true }), conflict('SHARED_STATE_CONFLICT'));
+});

@@ -1,5 +1,19 @@
 # Daocut 当前交接
 
+## 2026-11-24 修复 `company-service` 失败任务重试 `SHARED_INPUT_CONFLICT` 死锁（`fix/production-0.2.86`）
+
+- **问题原因**：`apps/company-service/src/shared-analysis.mjs` 的 `retry()` 原先在状态校验前直接调用 `sameInput(row, body.inputHash)`。当某次共享分析/拆品中途终止为 `failed` 或 `uncertain`（无有效结果）后，新版客户端以新 `inputHash` 显式确认重试时会被 `409 SHARED_INPUT_CONFLICT` 拦截，既无法基于旧失败任务发布 `newVersion`，也无法沿原 `taskKey` 重试，形成死锁。
+- **修复内容**：
+  - [apps/company-service/src/shared-analysis.mjs](apps/company-service/src/shared-analysis.mjs)：`retry()` 对未产出结果的已结束状态（`failed` / `uncertain`，排除 `failureReason === 'needs-review'` 与 `complete`）且 `expectedAttemptId` 匹配、`acknowledged === true` 的显式重试，允许原子更新 `inputHash`；同时保留活动执行（`claimed` / `submitted` 同账号仍强制校验 `inputHash`、其他账号返回 `403 SHARED_FORBIDDEN`）、`needs-review` / `complete` 不可变，以及同次重试 `clientAttemptId` 重放的 `inputHash` 校验。
+  - [apps/company-service/test/shared-analysis.test.mjs](apps/company-service/test/shared-analysis.test.mjs)：补充 `failed` / `uncertain` 换 `inputHash` 重试、重开库、同标识重放防篡改，以及 `claimed` / `submitted` / `needs-review` / `complete` 保护回归测试。
+- **隔离验证与只读复审**：
+  - `npm --prefix apps/company-service test`（`DAOCUT_COMPANY_TEST_ROOT=D:\CodexWork\Daocut\.fix286\.tmp\test-env\company-tests`）：**46/46 通过，0 失败**。
+  - `npx pnpm@9.15.9 typecheck`：退出码 `0`。
+  - 独立 Codex MCP 只读复审（`model: gpt-5.6-terra`, `sandbox: read-only`, `cwd: D:\CodexWork\Daocut\.fix286`）：**Verdict: no blocking defects found**。
+- **部署边界**：本修复仅改公司服务端，客户端无需重新发包升级；`D:\Daocut\CompanyService` 仍需同步部署并重启公司服务后，线上客户端重试才会生效。
+
+---
+
 ## 2026-11-24 发布 `0.2.89` 到公司 Windows 稳定更新通道（`fix/production-0.2.86`）
 
 ### 发布基线与隔离检查
