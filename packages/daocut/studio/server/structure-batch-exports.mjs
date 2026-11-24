@@ -195,20 +195,30 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
     await persist(project, batch);
   }
 
-  async function run(project, batch) {
+  async function run(project, batch, signal) {
     const mediaCache = new Map();
     for (const item of batch.items) {
-      if (closed || batch.cancelRequested) { await interrupt(project, batch); return; }
+      if (closed || batch.cancelRequested || signal?.aborted) { await interrupt(project, batch); return; }
       if (item.status !== 'waiting' || !item.snapshot) continue;
       item.status = 'running'; item.progress = 0; delete item.error;
       await persist(project, batch);
       try {
         if (batch.destination === 'jianying') await existingDraftsFolder(batch.draftsFolder);
-        const options = { mediaRoot: join(batch.folder, '_media'), mediaCache };
+        const options = {
+          mediaRoot: join(batch.folder, '_media'),
+          mediaCache,
+          signal,
+          onProgress: ratio => {
+            if (item.status !== 'running' || batch.cancelRequested || signal?.aborted) return;
+            const scaled = Math.max(0, Math.min(0.85, Math.round(Math.max(0, Math.min(1, Number(ratio) || 0)) * 85) / 100));
+            if (scaled > item.progress) item.progress = scaled;
+          },
+        };
         const prepared = item.snapshot.kind === 'combined'
           ? await materializeCombinedExport(item.snapshot, { ...options, materialize })
           : await materialize(item.snapshot, options);
-        if (closed || batch.cancelRequested) { await interrupt(project, batch); return; }
+        if (closed || batch.cancelRequested || signal?.aborted) { await interrupt(project, batch); return; }
+        item.progress = Math.max(item.progress, 0.85);
         // Persist intent before dispatch: after a crash, a missing job/receipt is
         // an unknown result, not evidence that submitting again is harmless.
         item.attempted = true; await persist(project, batch);
@@ -219,7 +229,7 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
         item.jobId = job.id;
         await persist(project, batch);
         for (;;) {
-          if (closed || batch.cancelRequested) {
+          if (closed || batch.cancelRequested || signal?.aborted) {
             exports.cancel(job.id);
             await interrupt(project, batch); return;
           }
@@ -228,16 +238,21 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
           if (current.status === 'done') { item.status = 'done'; item.progress = 1; item.outputs = [...(current.outputs ?? [])]; item.retryable = false; break; }
           if (current.status === 'failed') throw new Error(current.error || '剪映草稿导出失败');
           if (current.status === 'cancelled') { item.status = 'cancelled'; item.error = '已取消'; item.retryable = false; break; }
-          const progress = Math.max(0, Math.min(1, current.progress || 0));
+          const rawProgress = Math.max(0, Math.min(1, current.progress || 0));
+          const progress = Math.min(0.99, Math.round((0.85 + 0.15 * rawProgress) * 100) / 100);
           if (Math.abs(progress - item.progress) >= 0.02 || item.status !== current.status) {
             const statusChanged = item.status !== current.status;
-            item.status = current.status === 'waiting' ? 'waiting' : 'running'; item.progress = progress;
+            item.status = current.status === 'waiting' ? 'waiting' : 'running'; item.progress = Math.max(item.progress, progress);
             // The UI reads live progress from memory. Persist lifecycle changes, not a full 256-item ledger per frame.
             if (statusChanged) await persist(project, batch);
           }
           await pause(pollMs);
         }
       } catch (error) {
+        if (closed || batch.cancelRequested || signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+          await interrupt(project, batch);
+          return;
+        }
         item.status = 'failed'; item.error = error instanceof Error ? error.message : String(error); item.outputs = [];
         item.retryable = Boolean(item.snapshot);
         const job = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
@@ -251,8 +266,9 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
   function schedule(project, batch) {
     const key = keyOf(project, batch.id);
     if (active.has(key)) return active.get(key).promise;
-    const task = { project, batch, promise: null };
-    const promise = tail.catch(() => {}).then(() => run(project, batch)).catch(async error => {
+    const abort = new AbortController();
+    const task = { project, batch, abort, promise: null };
+    const promise = tail.catch(() => {}).then(() => run(project, batch, abort.signal)).catch(async error => {
       for (const item of batch.items.filter(item => pending(item.status))) {
         item.status = 'interrupted'; item.error = `批次暂停：${error instanceof Error ? error.message : String(error)}`; item.retryable = Boolean(item.snapshot);
       }
@@ -365,6 +381,7 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
     if (!batch) throw new HttpError(404, '找不到这次批量导出');
     if (batch.items.every(item => terminal(item.status))) return view(batch);
     batch.cancelRequested = true;
+    active.get(keyOf(project, id))?.abort.abort();
     for (const item of batch.items) if (pending(item.status) && item.jobId) exports.cancel(item.jobId);
     await interrupt(project, batch);
     return view(batch);
@@ -388,7 +405,10 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
   }
   async function stop() {
     closed = true;
-    for (const { batch } of active.values()) for (const item of batch.items) if (pending(item.status) && item.jobId) exports.cancel(item.jobId);
+    for (const task of active.values()) {
+      task.abort.abort();
+      for (const item of task.batch.items) if (pending(item.status) && item.jobId) exports.cancel(item.jobId);
+    }
     await Promise.allSettled([...creating.values(), ...[...active.values()].map(task => task.promise)]);
   }
   return { list, create, retry, cancel, reveal, wait, stop };

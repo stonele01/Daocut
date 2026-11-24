@@ -7,22 +7,36 @@ const statusText = (status: string) => ({ preparing: '固定版本中', waiting:
 
 export function StructureExportBatches({ projectId, revision }: { projectId: string; revision: number }) {
   const [batches, setBatches] = React.useState<StructureExportBatch[]>([]);
-  const [error, setError] = React.useState(''), [busy, setBusy] = React.useState(''), [copied, setCopied] = React.useState('');
+  const [error, setError] = React.useState(''), [busy, setBusy] = React.useState(''), [copied, setCopied] = React.useState(''), [pollTick, setPollTick] = React.useState(0);
   React.useEffect(() => {
     let alive = true, timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
-      try { const value = await api.structureExports(projectId); if (alive) { setBatches(value.batches); setError(''); } }
-      catch (e) { if (alive) setError(e instanceof Error ? e.message : String(e)); }
-      finally { if (alive) timer = setTimeout(refresh, 1200); }
+      let hasActive = false;
+      try {
+        const value = await api.structureExports(projectId);
+        if (alive) {
+          setBatches(value.batches);
+          setError('');
+          hasActive = value.batches.some((batch) => ['preparing', 'waiting', 'running'].includes(batch.status));
+        }
+      } catch (e) {
+        if (alive) {
+          setError(e instanceof Error ? e.message : String(e));
+          hasActive = true;
+        }
+      } finally {
+        if (alive && hasActive) timer = setTimeout(refresh, 1200);
+      }
     };
     void refresh();
     return () => { alive = false; clearTimeout(timer); };
-  }, [projectId, revision]);
+  }, [projectId, revision, pollTick]);
   const act = async (batchId: string, action: 'retry' | 'cancel') => {
     setBusy(batchId);
     try {
       if (action === 'retry') await api.retryStructureExport(projectId, batchId); else await api.cancelStructureExport(projectId, batchId);
       setBatches((await api.structureExports(projectId)).batches); setError('');
+      setPollTick((n) => n + 1);
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(''); }
   };

@@ -498,13 +498,14 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
         const known = ['转写服务未启用或缺少配置', '文字分析服务未启用或缺少配置', '请先完成转写', '该来源需要明确关联一个商品', '转写没有可用的时间段', '来源或商品已变更', '素材或字幕在分析中发生变化'];
         const safe = type === 'transcription' && error?.code === 'ASR_NOT_SUBMITTED';
         const boundaryReview = type === 'transcription' && error?.code === 'ASR_BOUNDARY_REVIEW';
+        const quotaExhausted = type === 'transcription' && error?.code === 'DOUBAO_FLASH_QUOTA_EXHAUSTED';
         const reason = error?.reason === 'configuration' ? '转写配置不可用' : error?.reason === 'audio' ? '音频提取失败或音频不符合要求' : '素材读取失败或发生变化';
         const status = Number.isInteger(error?.httpStatus) && error.httpStatus >= 400 && error.httpStatus <= 599 ? ` ${error.httpStatus}` : '';
         const modelErrors = { MODEL_TIMEOUT: '模型请求超时', MODEL_NETWORK: '模型网络请求失败', MODEL_HTTP: `模型服务返回 HTTP 错误${status}`, MODEL_INCOMPLETE: '模型响应未完成或达到输出上限', MODEL_INVALID_JSON: '模型输出 JSON 无效', MODEL_CONSTRAINT: '模型结果违反格式或来源约束', MODEL_INPUT_CHANGED: '本地授权输入已变化或不可读取', MODEL_INPUT_TOO_LARGE: '单条字幕或提示词超出文字窗口预算，请检查字幕边界' };
         modelErrors.MODEL_RESPONSE_REQUIRED = '本窗口没有可离线恢复的完整响应；已恢复窗口已保存，未发送模型请求';
         const failedReceipt = type === 'analysis' ? state.attempts[state.analysis.attemptId]?.windows?.find(window => window.status === 'failed')?.receipt : undefined;
         const analysisError = error?.code === 'MODEL_INCOMPLETE' ? textResponseIncompleteMessage(failedReceipt) : error?.code === 'MODEL_CONSTRAINT' && error?.cueIssue ? error.message : Object.hasOwn(modelErrors, error?.code) ? modelErrors[error.code] : error instanceof HttpError || known.includes(error?.message) ? error.message : '任务失败，请检查配置与素材';
-        state[type] = { ...(type === 'analysis' ? state.analysis : {}), status: 'failed', confirmationId, error: type === 'transcription' ? (boundaryReview ? '分段转写已保存，交界处待核对；无需重新付费转写，未自动重传音频' : safe ? `${reason}，音频未上传；处理后可手动重试` : '转写失败或提交状态不确定，不能自动重试，请先核查服务状态') : analysisError, ...(type === 'transcription' ? { segments: [], retryBlocked: !safe && !boundaryReview, ...(boundaryReview ? { code: 'ASR_BOUNDARY_REVIEW', localReviewRequired: true } : {}) } : { intervalId: selected.id, productId: selected.productId }) };
+        state[type] = { ...(type === 'analysis' ? state.analysis : {}), status: 'failed', confirmationId, error: type === 'transcription' ? (boundaryReview ? '分段转写已保存，交界处待核对；无需重新付费转写，未自动重传音频' : quotaExhausted ? error.message : safe ? `${reason}，音频未上传；处理后可手动重试` : '转写失败或提交状态不确定，不能自动重试，请先核查服务状态') : analysisError, ...(type === 'transcription' ? { segments: [], retryBlocked: !safe && !boundaryReview, ...(boundaryReview ? { code: 'ASR_BOUNDARY_REVIEW', localReviewRequired: true } : {}) } : { intervalId: selected.id, productId: selected.productId }) };
       }
       if (type === 'analysis' && !draftKey) state.analyses[selected.id] = state.analysis;
       try { await persist(); } finally { running.delete(key); }

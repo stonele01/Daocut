@@ -1,8 +1,9 @@
 /** Assemble frozen selected edits, then use the ordinary Jianying export queue once. */
 import fs from 'node:fs/promises';
-import { constants, createReadStream } from 'node:fs';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, extname, join, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { clipSpan, filmHtml, kindOf, readFilmFile } from '../../src/film-doc.mjs';
 import { subtitlesForExport } from './captions.mjs';
 import { filmSubtitleShown } from './film-subtitle.mjs';
@@ -14,7 +15,30 @@ const revisionOf = (parts, gapSeconds) => {
   // Batches saved before timeline gaps were introduced must still resume their original edit.
   return hash(gapSeconds === undefined ? revisions : { revisions, gapSeconds });
 };
-const hashFile = async file => { const h = createHash('sha256'); for await (const bytes of createReadStream(file)) h.update(bytes); return h.digest('hex'); };
+const abortError = () => Object.assign(new Error('已取消'), { name: 'AbortError', code: 'ABORT_ERR' });
+const checkAborted = signal => { if (signal?.aborted) throw abortError(); };
+const hashFile = async (file, signal) => {
+  checkAborted(signal);
+  const h = createHash('sha256');
+  try {
+    for await (const bytes of createReadStream(file, signal ? { signal } : undefined)) {
+      checkAborted(signal);
+      h.update(bytes);
+    }
+  } catch (error) {
+    if (error?.name === 'AbortError' || signal?.aborted) throw abortError();
+    throw error;
+  }
+  return h.digest('hex');
+};
+async function copyFileAbortable(src, dest, signal) {
+  checkAborted(signal);
+  if (!signal) { await fs.copyFile(src, dest, constants.COPYFILE_EXCL); return; }
+  await pipeline(createReadStream(src, { signal }), createWriteStream(dest, { flags: 'wx' }), { signal }).catch((error) => {
+    if (error?.name === 'AbortError' || signal.aborted) throw abortError();
+    throw error;
+  });
+}
 
 export async function captureCombinedExport(project, { selected, itemRoot, capture }) {
   const parts = [];
@@ -28,15 +52,27 @@ export async function captureCombinedExport(project, { selected, itemRoot, captu
     origin: parts.every(part => part.origin === parts[0].origin) ? parts[0].origin : 'mixed' };
 }
 
-export async function materializeCombinedExport(snapshot, { materialize, ...options }) {
+export async function materializeCombinedExport(snapshot, { materialize, signal, onProgress, ...options }) {
+  const isAbort = e => e?.name === 'AbortError' || e?.code === 'ABORT_ERR' || signal?.aborted;
+  checkAborted(signal);
   if (!snapshot.parts?.length || snapshot.revision !== revisionOf(snapshot.parts, snapshot.gapSeconds)
     || snapshot.parts.some(part => resolve(dirname(part.root)) !== resolve(snapshot.root) || !/^\d+$/.test(part.root.split(/[\\/]/).at(-1)))) throw Error('合并导出版本不匹配');
   // Reuse range extraction, verification and the same media cache for every plan.
   const prepared = [];
-  for (const part of snapshot.parts) {
-    try { prepared.push(await materialize(part, options) ?? part); }
-    catch (error) { throw Object.assign(new Error(`方案 ${part.root.split(/[\\/]/).at(-1)}：${error.message}`, { cause: error }), { code: error.code, status: error.status }); }
+  for (const [partIndex, part] of snapshot.parts.entries()) {
+    checkAborted(signal);
+    try {
+      prepared.push(await materialize(part, {
+        ...options,
+        signal,
+        onProgress: p => onProgress?.((partIndex + Math.max(0, Math.min(1, Number(p) || 0))) / snapshot.parts.length),
+      }) ?? part);
+    } catch (error) {
+      if (isAbort(error)) throw error?.name === 'AbortError' && error?.code === 'ABORT_ERR' ? error : abortError();
+      throw Object.assign(new Error(`方案 ${part.root.split(/[\\/]/).at(-1)}：${error.message}`, { cause: error }), { code: error.code, status: error.status });
+    }
   }
+  checkAborted(signal);
   const recut = prepared.some(part => part.exportRoot === join(part.root, 'selected-export-recut'));
   const exportRoot = join(snapshot.root, recut ? 'combined-export-recut' : 'combined-export');
   const stage = `${exportRoot}.preparing-${randomUUID()}`;
@@ -45,6 +81,7 @@ export async function materializeCombinedExport(snapshot, { materialize, ...opti
     const tracks = [], cues = [], sources = new Map();
     let canvas, offset = 0, serial = 0;
     for (const [index, part] of prepared.entries()) {
+      checkAborted(signal);
       if (index > 0) offset += snapshot.gapSeconds ?? 0;
       const planStartSec = offset;
       const root = part.exportRoot ?? part.root;
@@ -58,6 +95,7 @@ export async function materializeCombinedExport(snapshot, { materialize, ...opti
         let lane = tracks.find(value => value.key === laneKey);
         if (!lane) { lane = { key: laneKey, trackIndex, ...track, clips: [] }; tracks.push(lane); }
         for (const original of track.clips) {
+          checkAborted(signal);
           const clip = structuredClone(original), span = clipSpan(clip);
           duration = Math.max(duration, (clip.at ?? 0) + span.length);
           const source = join(root, clip.src);
@@ -65,7 +103,7 @@ export async function materializeCombinedExport(snapshot, { materialize, ...opti
           if (!asset) {
             asset = `assets/selected-${++serial}${extname(clip.src)}`;
             try { await fs.link(source, join(stage, asset)); }
-            catch (e) { if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(e.code)) throw e; await fs.copyFile(source, join(stage, asset), constants.COPYFILE_EXCL); }
+            catch (e) { if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(e.code)) throw e; await copyFileAbortable(source, join(stage, asset), signal); }
             sources.set(source, asset);
           }
           clip.id = `plan-${index + 1}-${clip.id}`; clip.src = asset;
@@ -106,16 +144,22 @@ export async function materializeCombinedExport(snapshot, { materialize, ...opti
       }
       offset = planEndSec;
     }
+    checkAborted(signal);
     await fs.writeFile(join(stage, 'film.html'), filmHtml({ stage: canvas, tracks: tracks.sort((a, b) => a.trackIndex - b.trackIndex).map(({ key, trackIndex, ...track }) => track) }));
     const saved = JSON.stringify({ revision: snapshot.revision, cues });
     await fs.writeFile(join(stage, 'combined.json'), saved);
+    checkAborted(signal);
     // An interrupted attempt may already have assembled the same edit. Do not overwrite it.
     try { await fs.rename(stage, exportRoot); }
     catch (e) {
       if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(e.code)) throw e;
+      checkAborted(signal);
       if (await fs.readFile(join(exportRoot, 'combined.json'), 'utf8') !== saved
         || await fs.readFile(join(exportRoot, 'film.html'), 'utf8') !== await fs.readFile(join(stage, 'film.html'), 'utf8')) throw Error('已保存的合并工程发生变化，请重新建立导出批次');
-      for (const [source, asset] of sources) if (await hashFile(join(exportRoot, asset)) !== await hashFile(source)) throw Error('已保存的合并素材发生变化，请重新建立导出批次');
+      for (const [source, asset] of sources) {
+        checkAborted(signal);
+        if (await hashFile(join(exportRoot, asset), signal) !== await hashFile(source, signal)) throw Error('已保存的合并素材发生变化，请重新建立导出批次');
+      }
     }
     return { ...snapshot, exportRoot, cues };
   } finally { await fs.rm(stage, { recursive: true, force: true }); }

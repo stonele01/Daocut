@@ -22,7 +22,9 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     { startMs: 7100, endMs: 8200, text: '甲商品小白管又回来了' }, { startMs: 8300, endMs: 9800, text: '继续说甲商品' },
     { startMs: 10100, endMs: 11200, text: '顺便提及丙，稍后再讲' },
   ];
-  const options = { port: 0, openBrowser: () => {}, liveAnalysis: {
+  const options = { port: 0, openBrowser: () => {},
+    analysisServices: async () => ({ transcription: { enabled: false, provider: 'synthetic' }, text: { enabled: true, provider: 'synthetic', name: '合成拆品服务', endpoint: 'local://mock/text', model: 'isolated-discovery-v1' } }),
+    liveAnalysis: {
     readTranscript: async () => ({ cues }), modelIdentity: 'isolated-structure-v1',
     modelClient: async ({ input }) => { structureCalls++; const data = JSON.parse(input); return { candidates: [{ firstCue: 0, lastCue: data.cues.length - 1, tags: ['卖点'], details: { subtypes: [], reason: '合成结构', evidence: ['ASR'], context: '', repetition: '', review: [] } }], issues: [] }; },
   }, productDiscovery: {
@@ -60,14 +62,24 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     const select = async name => page.getByLabel('商品列表', { exact: true }).getByRole('button', { name: new RegExp(`^${name}`) }).first().click();
     const saved = async action => { const response = page.waitForResponse(r => r.url().endsWith('/product-analysis') && r.request().method() === 'PUT'); await action(); assert.equal((await response).status(), 200); };
     const openDiscovery = async () => {
-      const panel = page.getByLabel('直播拆品设置', { exact: true });
-      if (!(await panel.evaluate(e => e.open))) await panel.locator('summary').first().click();
-      const advanced = panel.getByLabel('拆品高级操作', { exact: true });
+      await page.getByRole('button', { name: '拆品菜单', exact: true }).click();
+      await page.getByRole('menuitem', { name: '拆品建议与状态…', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: '拆品与素材状态', exact: true });
+      await dialog.waitFor();
+      const advanced = dialog.getByLabel('拆品高级操作', { exact: true });
       if (!(await advanced.evaluate(e => e.open))) await advanced.locator('summary').first().click();
-      return panel;
+      return dialog;
+    };
+    const closeDiscovery = async () => {
+      const closeBtn = page.getByRole('button', { name: '关闭拆品与素材状态', exact: true });
+      if (await closeBtn.count()) await closeBtn.click();
     };
     const openCorrections = async name => {
-      if (!(await page.getByLabel('商品名称', { exact: true }).isVisible())) await page.getByRole('button', { name: `编辑商品名称：${name}`, exact: true }).click();
+      const more = page.getByRole('button', { name: `更多操作：${name}`, exact: true });
+      if (await more.count()) {
+        await more.click();
+        await page.getByRole('menuitem', { name: '改名 / 归属', exact: true }).click();
+      }
       const advanced = page.locator('details').filter({ has: page.locator(':scope > summary', { hasText: '归属与人工修正' }) });
       if (!(await advanced.evaluate(e => e.open))) await advanced.locator('summary').first().click();
       return page.getByLabel('商品讲解范围', { exact: true });
@@ -78,14 +90,15 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     };
     await open();
     // An existing manual name must still require review; a fresh placeholder now applies directly.
-    await page.getByRole('button', { name: '编辑商品名称：待拆品直播', exact: true }).click();
+    await page.getByRole('button', { name: '更多操作：待拆品直播', exact: true }).click();
+    await page.getByRole('menuitem', { name: '改名 / 归属', exact: true }).click();
     await page.getByLabel('商品名称', { exact: true }).fill('拆品前的人工命名');
     await saved(() => page.getByLabel('商品名称', { exact: true }).press('Enter'));
     const beforeDiscovery = await read();
     const discovery = await openDiscovery();
     await discovery.getByRole('button', { name: '识别多商品', exact: true }).click();
     assert.equal(discoveryCalls, 0);
-    await page.getByRole('dialog', { name: '确认文字拆品' }).getByRole('button', { name: '确认文字请求' }).click();
+    await page.getByRole('dialog', { name: '确认拆品' }).getByRole('button', { name: '确认拆品', exact: true }).click();
     await page.getByLabel('拆品建议差异').waitFor();
     assert.equal(discoveryCalls, 1);
     assert.deepEqual(await read(), beforeDiscovery, 'a completed proposal must not overwrite an existing manual name');
@@ -95,6 +108,7 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     await initialApply.getByLabel('确认替换已复核范围').check();
     await initialApply.getByRole('button', { name: '确认应用', exact: true }).click();
     await page.getByLabel('商品列表', { exact: true }).getByRole('button', { name: /^甲商品/ }).first().waitFor();
+    await closeDiscovery();
     let data = await read();
     const a = data.products.find(p => p.name === '甲商品'), b = data.products.find(p => p.name === '乙商品');
     const [a1, a2] = data.intervals.filter(i => i.productId === a.id), b1 = data.intervals.find(i => i.productId === b.id);
@@ -102,7 +116,7 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     assert.equal(data.unassigned[0].kind, 'mention');
     await select('甲商品');
     assert.equal(await page.getByLabel('商品讲解范围', { exact: true }).isVisible(), false, 'normal navigation has no separate lecture-range list');
-    assert.match(await page.getByLabel('商品列表', { exact: true }).innerText(), /2 段讲解\s+共 00:05.400/);
+    assert.match(await page.getByLabel('商品列表', { exact: true }).innerText(), /2 段[讲解\s·共]+00:05\.400/);
     for (const [name, interval] of [['甲商品', a1], ['乙商品', b1], ['甲商品', a2]]) {
       await select(name);
       await locate(interval.id);
@@ -120,13 +134,14 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     await select('乙商品'); await page.getByLabel('候选片段').getByRole('button', { name: '加入成片', exact: true }).waitFor();
     assert.equal(await page.getByLabel('候选片段').getByRole('button', { name: '加入成片', exact: true }).isEnabled(), true);
     await select('甲商品');
-    const settings = page.locator('details').filter({ has: page.locator(':scope > summary', { hasText: '分析详情' }) });
     await page.getByLabel('候选显示范围', { exact: true }).getByRole('button', { name: '该商品全部讲解', exact: true }).click();
-    await settings.locator('summary').first().click();
-    await page.getByLabel('文字分析范围', { exact: true }).selectOption(a1.id);
-    await page.getByRole('button', { name: '重新分析结构', exact: true }).waitFor();
+    await locate(a1.id);
+    await page.getByRole('button', { name: '更多操作：甲商品', exact: true }).click();
+    await page.getByRole('menuitem', { name: '重新分析', exact: true }).waitFor();
+    await page.keyboard.press('Escape');
     assert.equal(structureCalls, 3, 'selecting a cached range reads without posting or invoking a model');
-    await page.getByRole('button', { name: '编辑商品名称：甲商品', exact: true }).click();
+    await page.getByRole('button', { name: '更多操作：甲商品', exact: true }).click();
+    await page.getByRole('menuitem', { name: '改名 / 归属', exact: true }).click();
     await page.getByLabel('商品名称', { exact: true }).fill('甲商品手动名');
     await saved(() => page.getByLabel('商品名称', { exact: true }).press('Enter'));
     await openCorrections('甲商品手动名');
@@ -164,8 +179,8 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     await saved(() => page.getByRole('button', { name: '保存范围', exact: true }).click());
     const beforeRerun = await read();
     const rerun = await openDiscovery(); await rerun.getByRole('button', { name: '重新识别商品', exact: true }).click();
-    const rerunResponse = page.waitForResponse(r => r.url().endsWith('/product-discovery/discover') && r.request().method() === 'POST');
-    await page.getByRole('dialog', { name: '确认文字拆品' }).getByRole('button', { name: '确认文字请求' }).click();
+    const rerunResponse = page.waitForResponse(r => r.url().endsWith('/product-workflow/execute') && r.request().method() === 'POST');
+    await page.getByRole('dialog', { name: '确认拆品' }).getByRole('button', { name: '确认拆品', exact: true }).click();
     assert.equal((await rerunResponse).status(), 200);
     for (let n = 0; n < 300; n++) { const result = await api(`/api/projects/${project.id}/product-discovery?sourceId=s`); if (discoveryCalls === 2 && result.status === 'complete') break; await new Promise(r => setTimeout(r, 10)); }
     await page.getByLabel('拆品建议差异').waitFor();
@@ -175,6 +190,7 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     assert.equal(await applyDialog.getByRole('button', { name: '确认应用', exact: true }).isDisabled(), true);
     await applyDialog.getByRole('button', { name: '取消', exact: true }).click();
     await page.evaluate(() => { const label = document.createElement('div'); label.textContent = '合成测试 · 多商品与人工修正 · 非真实直播验收'; label.style.cssText = 'position:fixed;top:8px;left:420px;z-index:99999;background:#fff;color:#164bcc;padding:8px 12px;border:1px solid #164bcc;border-radius:6px;font:14px sans-serif;pointer-events:none'; document.body.append(label); });
+    await closeDiscovery();
     await page.screenshot({ path: join(base, 'ui-multi-product-mock.png') });
     await browser.close(); browser = null; await studio.close(); studio = await startStudio(options); await open();
     await select('甲商品手动名');

@@ -81,7 +81,10 @@ export function createCompanyData(db, { now = Date.now } = {}) {
     userId TEXT NOT NULL REFERENCES user(id), id TEXT NOT NULL, model TEXT NOT NULL,
     reservedTokens INTEGER NOT NULL, createdAt TEXT NOT NULL, appVersion TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'reserved', updatedAt TEXT NOT NULL, PRIMARY KEY(userId,id)
-  ); CREATE INDEX IF NOT EXISTS company_quota_reservation_period ON company_quota_reservation(userId,createdAt,status);`);
+  ); CREATE INDEX IF NOT EXISTS company_quota_reservation_period ON company_quota_reservation(userId,createdAt,status);
+  CREATE TABLE IF NOT EXISTS company_settings (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, updatedAt TEXT NOT NULL
+  );`);
   const attachmentMeta = (id) => db.prepare('SELECT id,name,mimeType,size FROM company_feedback_attachment WHERE feedbackId = ? ORDER BY rowid').all(id);
   const feedbackMeta = (row, detail = false) => {
     if (!row) return null;
@@ -252,5 +255,27 @@ export function createCompanyData(db, { now = Date.now } = {}) {
     const allModels = actor.role === 'admin' && !userId ? db.prepare('SELECT DISTINCT model FROM company_usage ORDER BY model').all() : db.prepare('SELECT DISTINCT model FROM company_usage WHERE userId=? ORDER BY model').all(userId || actor.id);
     return { from: from.day, to: to.day, timeZone: 'Asia/Shanghai', totals: aggregate(rows), daily: grouped((row) => dayInShanghai(row.at), (date) => ({ date })), employees, models: grouped((row) => row.model, (name) => ({ model: name })), availableModels: allModels.map((item) => item.model), lastSyncedAt: employees.map((item) => item.lastSyncedAt).filter(Boolean).sort().at(-1) || null };
   }
-  return { feedbackMeta, saveFeedbackExtras, recordUsage, usageSummary, quotaSummary, allQuotas, setQuota, reserveQuota, settleQuota, releaseQuota };
+  function getSettings() {
+    const rows = db.prepare('SELECT key, value, updatedAt FROM company_settings').all();
+    const map = Object.fromEntries(rows.map((row) => [row.key, row]));
+    const mode = map.doubaoAsrMode?.value === 'standard' ? 'standard' : 'flash';
+    const rawId = typeof map.doubaoAsrResourceId?.value === 'string' ? map.doubaoAsrResourceId.value : '';
+    const updatedAt = rows.map((row) => row.updatedAt).filter(Boolean).sort().at(-1) || null;
+    return { doubaoAsrMode: mode, doubaoAsrResourceId: rawId, updatedAt };
+  }
+  function updateSettings(body) {
+    if (!body || Array.isArray(body) || typeof body !== 'object') invalid('设置参数格式不正确');
+    if (body.doubaoAsrMode !== 'flash' && body.doubaoAsrMode !== 'standard') invalid('豆包服务模式仅支持 flash 或 standard');
+    const resourceId = body.doubaoAsrResourceId === undefined || body.doubaoAsrResourceId === null ? '' : String(body.doubaoAsrResourceId).trim();
+    if (resourceId && !/^[a-zA-Z0-9._-]{1,128}$/.test(resourceId)) invalid('豆包资源 ID 仅支持英文字母、数字、点、下划线和短横线');
+    const updatedAt = currentTime();
+    const upsert = db.prepare(`INSERT INTO company_settings(key,value,updatedAt) VALUES (?,?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updatedAt=excluded.updatedAt`);
+    db.transaction(() => {
+      upsert.run('doubaoAsrMode', body.doubaoAsrMode, updatedAt);
+      upsert.run('doubaoAsrResourceId', resourceId, updatedAt);
+    }).immediate();
+    return getSettings();
+  }
+  return { feedbackMeta, saveFeedbackExtras, recordUsage, usageSummary, quotaSummary, allQuotas, setQuota, reserveQuota, settleQuota, releaseQuota, getSettings, updateSettings };
 }

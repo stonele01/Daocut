@@ -144,16 +144,16 @@ test('completed plans have no experiment controls; reopening or clicking compose
   await panel.getByRole('combobox',{name:'按开头类型筛选'}).selectOption('痛点共鸣');
   await panel.locator('[data-opening-group="opening-1"]').click();
   await panel.getByRole('checkbox',{name:'选择方案 2 导出',exact:true}).check();
-  await panel.getByText('已选 2 条',{exact:true}).waitFor();
+  await panel.getByText(/^已选 2 条/).waitFor();
   await panel.getByRole('combobox',{name:'按开头类型筛选'}).selectOption('');
-  await panel.getByRole('button',{name:'全选全部方案',exact:true}).click();
-  await panel.getByText('已选 70 条',{exact:true}).waitFor();
-  await panel.getByRole('button',{name:'清空选择',exact:true}).click();
+  await panel.getByRole('checkbox',{name:'全选方案',exact:true}).check();
+  await panel.getByText(/^已选 70 条/).waitFor();
+  await panel.getByRole('checkbox',{name:'全选方案',exact:true}).uncheck();
   const card=panel.locator('[data-structure-plan="new-plan"]');
   await card.getByRole('button',{name:'编辑副本',exact:true}).click();
   await page.waitForFunction(id=>document.querySelector('[data-active-structure-draft]')?.getAttribute('data-active-structure-draft')!==id,oldDraft.project.id);
   assert.equal(draftRequests.at(-1).planId,seedPlans[0].id);
-  await page.reload(); await panel.getByText('70 个开头 · 70 条方案',{exact:true}).waitFor();
+  await page.reload(); await panel.getByText(/^70 个开头 · 70 条方案/).waitFor();
   assert.equal(requests.filter(r=>r.path.endsWith('/generate')).length,0);
   await page.screenshot({path:join(artifactRoot,'production-plans.png'),fullPage:true});
 }, {latestVersion:V6,initialVersion:V5,colleagueSaved:true,variantScenario:true,variantPassComplete:true}));
@@ -195,7 +195,7 @@ test('reanalyze is directly visible and new analysis composition does not remain
 }, {latestVersion:V6,initialVersion:V5,colleagueSaved:true}));
 test('technical review reports stay out of the editing panel without changing saved plans or sending requests', { timeout: 60000 }, async () => fixture(async ({ page, requests }) => {
   const panel = page.getByRole('complementary', { name: '公共结构方案' });
-  await panel.getByText('70 个开头 · 70 条方案', { exact: true }).waitFor();
+  await panel.getByText(/^70 个开头 · 70 条方案/).waitFor();
   const technical = panel.getByText(/未作开头的原因|分析记录|需核对|未取得抽帧|原音未核听/);
   assert.deepEqual(await technical.allTextContents(), []);
   assert.equal(await panel.getByLabel('方案复用的音画核查').count(), 0);
@@ -303,11 +303,11 @@ test('explicit F2 rules upgrade and F8 missing-openings actions confirm explicit
 
   const panel = page.getByRole('complementary', { name: '公共结构方案' });
   await panel.getByRole('button', { name: '刷新读取', exact: true }).click();
-  await panel.getByRole('button', { name: '按当前规则重拼', exact: true }).waitFor();
-  await panel.getByRole('button', { name: '补充未出方案的开头', exact: true }).waitFor();
+  await panel.getByRole('button', { name: /^按当前规则重拼/ }).waitFor();
+  await panel.getByRole('button', { name: /^补充未出方案的开头/ }).waitFor();
 
   // F2: click upgrade -> opens dialog without POST -> confirm sends POST /generate
-  await panel.getByRole('button', { name: '按当前规则重拼', exact: true }).click();
+  await panel.getByRole('button', { name: /^按当前规则重拼/ }).click();
   const dialog = page.getByRole('dialog', { name: '确认 AI 拼结构' });
   await dialog.waitFor();
   assert.equal(posted.length, 0);
@@ -318,7 +318,7 @@ test('explicit F2 rules upgrade and F8 missing-openings actions confirm explicit
   assert.equal(posted[0].fillMissingOpenings, undefined);
 
   // F8: click fill missing -> opens dialog without POST -> confirm sends fillMissingOpenings: true
-  await panel.getByRole('button', { name: '补充未出方案的开头', exact: true }).click();
+  await panel.getByRole('button', { name: /^补充未出方案的开头/ }).click();
   await dialog.waitFor();
   assert.equal(posted.length, 1);
   await dialog.getByRole('button', { name: '确认 AI 拼结构', exact: true }).click();

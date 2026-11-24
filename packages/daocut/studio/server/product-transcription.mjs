@@ -41,11 +41,11 @@ export function restoreProductTranscriptCache(previous, response) {
   if (previous?.status !== 'pending' || previous.segmented) throw new Error('Only a pending single-response transcript can be recovered.');
   const requestId = previous.requestId;
   if (!/^[a-f0-9-]{36}$/i.test(requestId ?? '') || response?.requestId !== requestId || !previous.attempts?.some(a => a.requestId === requestId)
-    || response.provider !== 'doubao' || response.model !== 'volc.bigasr.auc_turbo' || response.httpStatus !== 200 || response.serviceStatus !== '20000000'
+    || response.provider !== 'doubao' || typeof response.model !== 'string' || !response.model.trim() || response.httpStatus !== 200 || response.serviceStatus !== '20000000'
     || response.sourceId !== previous.sourceId || response.assetPath !== previous.assetPath || !previous.fingerprint
     || !['size', 'mtimeMs', 'ctimeMs', 'path'].every(key => previous.fingerprint[key] !== undefined && previous.fingerprint[key] === response.sourceFingerprint?.[key])
     || !Number.isFinite(previous.durationMs) || previous.durationMs <= 0) throw new Error('Saved response does not match this pending source and request.');
-  const row = boundedResult(doubaoResult(response.body, response.serviceStatus), previous.durationMs);
+  const row = boundedResult(doubaoResult(response.body, response.serviceStatus, { allowUtteranceFallback: response.model !== 'volc.bigasr.auc_turbo' }), previous.durationMs);
   return { ...previous, status: 'complete', text: row.text, cues: row.cues,
     words: row.words.map(w => ({ text: w.token, startMs: Math.round(w.start * 1000), endMs: Math.round(w.end * 1000) })), rawWords: row.rawWords,
     ...(row.timingAdjustments ? { timingAdjustments: row.timingAdjustments } : {}),
@@ -260,7 +260,7 @@ function rawResponseWriter(loc, requestId) {
   };
 }
 
-export async function transcribeProductSource(root, source, { getKey, signal = new AbortController().signal, retryUncertain = false, runProvider = doubao.run.bind(doubao), readAudio = extractAudio, audioPolicy = AUDIO_SEGMENT_POLICY, probeSource = probe, onProgress } = {}) {
+export async function transcribeProductSource(root, source, { getKey, signal = new AbortController().signal, retryUncertain = false, runProvider = doubao.run.bind(doubao), readAudio = extractAudio, audioFormat, asrConfig, audioPolicy = AUDIO_SEGMENT_POLICY, probeSource = probe, onProgress } = {}) {
   const key = `${root}\0${source?.id}`;
   if (running.has(key)) return running.get(key);
   const job = (async () => {
@@ -288,7 +288,7 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
       if (!Number.isFinite(durationMs) || durationMs <= 0) throw notSubmitted('source');
       source = { ...source, durationMs }; loc.durationMs = durationMs;
     }
-    if (Number.isFinite(source.durationMs) && source.durationMs > audioPolicy.targetMs) return transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioPolicy, onProgress });
+    if (Number.isFinite(source.durationMs) && source.durationMs > audioPolicy.targetMs) return transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, audioPolicy, onProgress });
     if (previous?.status === 'pending' && !retryUncertain) throw Object.assign(new Error('The previous transcription may have been submitted. Check the service before retrying.'), { code: 'ASR_SUBMISSION_UNCERTAIN' });
     if (typeof getKey !== 'function') throw notSubmitted('configuration');
     let credential;
@@ -297,6 +297,7 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
     let audio;
     try { audio = await readAudio(loc.input, signal); } catch { throw notSubmitted('audio'); }
     if (!audio?.length || audio.length > (48 << 20)) throw notSubmitted('audio');
+    const resolvedFormat = audioFormat ?? (readAudio === extractAudio ? 'mp3' : undefined);
     let now;
     try { now = await stat(loc.input); } catch { throw notSubmitted('source'); }
     if (now.size !== loc.fingerprint.size || now.mtimeMs !== loc.fingerprint.mtimeMs || now.ctimeMs !== loc.fingerprint.ctimeMs) throw notSubmitted('source');
@@ -304,15 +305,15 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
     const state = { version: 1, status: 'pending', sourceId: loc.sourceId, assetPath: loc.assetPath, durationMs: source.durationMs, fingerprint: loc.fingerprint, requestId, attempts: [...(same(previous ?? {}, loc) ? previous?.attempts ?? [] : []), { requestId, startedAt: new Date().toISOString(), status: 'submitted' }] };
     await save(loc, state);
     let result;
-    try { result = await runProvider('asr', { src: source.assetPath, requestId: state.requestId }, { key: credential, signal, read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, state.requestId) }); }
+    try { result = await runProvider('asr', { src: source.assetPath, requestId: state.requestId, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}) }, { key: credential, signal, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, state.requestId) }); }
     catch (error) {
       const recovered = await savedResponse(loc, state);
       if (recovered) { await save(loc, recovered); return view(recovered); }
       const attempt = state.attempts.at(-1);
-      attempt.failure = error.diagnostic ?? (error.code === 'ASR_RESPONSE_save(loc, state)_FAILED' ? '本地回包保存失败' : '请求中断，未取得明确原因');
+      attempt.failure = error.diagnostic ?? (error.code === 'ASR_RESPONSE_SAVE_FAILED' ? '本地回包保存失败' : '请求中断，未取得明确原因');
       attempt.failedAt = new Date().toISOString();
       await save(loc, state);
-      if (error.code === 'ASR_RESPONSE_save(loc, state)_FAILED') throw error;
+      if (error.code === 'ASR_RESPONSE_SAVE_FAILED' || error.code === 'DOUBAO_FLASH_QUOTA_EXHAUSTED') throw error;
       throw new Error('Transcription failed after submission may have begun. Check the service before retrying.');
     }
     let row;
@@ -334,9 +335,11 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
   try { return await job; } finally { if (running.get(key) === job) running.delete(key); }
 }
 
-async function transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioPolicy, onProgress }) {
+async function transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, audioPolicy, onProgress }) {
   const plan = planAudioSegments(source.durationMs, audioPolicy);
-  const identity = digest(JSON.stringify({ sourceId: source.id, assetPath: source.assetPath, fingerprint: loc.fingerprint, durationMs: source.durationMs, plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model: 'volc.bigasr.auc_turbo', audio: 'mp3-16k-mono-32k' }));
+  const resolvedFormat = audioFormat ?? (readAudio === extractAudio ? 'mp3' : undefined);
+  const modelTag = asrConfig?.mode === 'standard' && asrConfig?.model ? asrConfig.model : 'volc.bigasr.auc_turbo';
+  const identity = digest(JSON.stringify({ sourceId: source.id, assetPath: source.assetPath, fingerprint: loc.fingerprint, durationMs: source.durationMs, plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model: modelTag, audio: 'mp3-16k-mono-32k' }));
   const manifestPath = `${loc.path}.segments.json`;
   let manifest;
   try { manifest = JSON.parse(await readFile(manifestPath, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw new Error('Audio segment state cannot be read; it was not overwritten.'); }
@@ -381,14 +384,14 @@ async function transcribeSegments(root, source, loc, { getKey, signal, retryUnce
     await persist(); await save(loc, state);
     await progress('transcribing');
     let result;
-    try { result = await runProvider('asr', { src: source.assetPath, requestId: segment.requestId }, { key: credential, signal, read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, segment.requestId) }); }
+    try { result = await runProvider('asr', { src: source.assetPath, requestId: segment.requestId, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}) }, { key: credential, signal, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, segment.requestId) }); }
     catch (error) {
       if (await restoreSegment(segment)) continue;
       const attempt = segment.attempts.at(-1);
-      attempt.failure = error.diagnostic ?? (error.code === 'ASR_RESPONSE_persist()_FAILED' ? '本地回包保存失败' : '请求中断，未取得明确原因');
+      attempt.failure = error.diagnostic ?? (error.code === 'ASR_RESPONSE_SAVE_FAILED' ? '本地回包保存失败' : '请求中断，未取得明确原因');
       attempt.failedAt = new Date().toISOString();
       await persist();
-      if (error.code === 'ASR_RESPONSE_persist()_FAILED') throw error;
+      if (error.code === 'ASR_RESPONSE_SAVE_FAILED' || error.code === 'DOUBAO_FLASH_QUOTA_EXHAUSTED') throw error;
       throw new Error('Transcription failed after submission may have begun. Check the service before retrying.');
     }
     let row;

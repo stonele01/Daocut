@@ -24,11 +24,12 @@ import { replaceFile } from './atomic.mjs';
 import { keptServices } from './custom-services.mjs';
 
 /** @typedef {import('./providers/contract.mjs').Provider} Provider */
+/** @typedef {{ doubaoMode?: 'flash' | 'standard', doubaoResourceId?: string }} AsrOptions */
 /**
  * `off`: the providers disconnected while the environment has a key for them (that key is not used). `custom`: the
  * person's own services.
  * @typedef {{ keys: Record<string, string>, use: Record<string, string>, model: Record<string, string>, off: string[],
- *   custom: import('./custom-services.mjs').CustomService[] }} ProviderSettings
+ *   custom: import('./custom-services.mjs').CustomService[], asrOptions?: AsrOptions }} ProviderSettings
  */
 
 /** Where the keys and choices are kept: ~/.daocut/providers.json. */
@@ -40,6 +41,16 @@ const ALSO = /** @type {Record<string, string[]>} */ ({ GEMINI_API_KEY: ['GOOGLE
 const plain = (/** @type {unknown} */ v) => v && typeof v === 'object' && !Array.isArray(v) ? /** @type {Record<string, unknown>} */ (v) : {};
 const strings = (/** @type {unknown} */ v) => /** @type {Record<string, string>} */ (Object.fromEntries(Object.entries(plain(v)).filter(([, s]) => typeof s === 'string')));
 
+/** @param {unknown} raw */
+function keptAsrOptions(raw) {
+  const obj = plain(raw);
+  /** @type {AsrOptions} */
+  const out = {};
+  if (obj.doubaoMode === 'standard' || obj.doubaoMode === 'flash') out.doubaoMode = obj.doubaoMode;
+  if (typeof obj.doubaoResourceId === 'string' && obj.doubaoResourceId.trim()) out.doubaoResourceId = obj.doubaoResourceId.trim();
+  return out;
+}
+
 /** The saved keys and choices (empty when there are none yet). */
 export async function readSettings(file = providersFile()) {
   try {
@@ -50,7 +61,8 @@ export async function readSettings(file = providersFile()) {
     /* 'auto' was a choice once: it means none now */
     const use = Object.fromEntries(Object.entries(strings(raw.use)).filter(([, id]) => id !== 'auto'));
     const off = Array.isArray(raw.off) ? raw.off.filter((id) => typeof id === 'string') : [];
-    return /** @type {ProviderSettings} */ ({ keys: strings(raw.keys), use, model: strings(raw.model), off, custom: keptServices(raw.custom) });
+    const asrOptions = keptAsrOptions(raw.asrOptions);
+    return /** @type {ProviderSettings} */ ({ keys: strings(raw.keys), use, model: strings(raw.model), off, custom: keptServices(raw.custom), ...(Object.keys(asrOptions).length ? { asrOptions } : {}) });
   } catch { return /** @type {ProviderSettings} */ ({ keys: {}, use: {}, model: {}, off: [], custom: [] }); }
 }
 

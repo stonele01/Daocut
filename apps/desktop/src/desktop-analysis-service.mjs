@@ -9,6 +9,14 @@ export function createDesktopTextService({ roster, company = () => null, quota =
       if (!client) throw Object.assign(new Error('请先配置并登录公司服务以使用共享分析'), { code: 'SHARED_COMPANY_UNAVAILABLE' });
       return client.sharedAnalysis(message.action, message.body);
     }
+    if (message?.operation === 'company-asr-settings') {
+      const client = company();
+      if (!client) return null;
+      const current = client.state?.();
+      if (!current?.configured || current.status !== 'signed-in') return null;
+      try { return (await client.settings())?.settings ?? null; }
+      catch { return null; }
+    }
     if (message?.operation === 'public-config') return roster()?.analysisModel() ?? null;
     if (message?.operation === 'public-visual-config') return roster()?.visualModel() ?? null;
     if (message?.operation === 'execute-visual') return createProductVisionClient({

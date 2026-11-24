@@ -224,6 +224,7 @@ export function createCompanyClient({ dataDir, appVersion, platform = process.pl
     sessionBinding: () => current.status === 'signed-in' && current.user?.id && profile
       ? { serverUrl: profile.serverUrl, userId: current.user.id, epoch } : null,
     quota: (identity) => authenticated('/quota', {}, identity),
+    settings: (identity) => authenticated('/settings', {}, identity),
     reserveQuota: (input, identity) => authenticated('/quota/reserve', { method: 'POST', body: { id: input.id, model: input.model, reservedTokens: input.reservedTokens, appVersion } }, identity),
     releaseQuota: (id, identity) => authenticated('/quota/release', { method: 'POST', body: { id, reason: 'not-sent' } }, identity),
     settleQuota: (event, identity) => authenticated('/quota/settle', { method: 'POST', body: { event } }, identity),

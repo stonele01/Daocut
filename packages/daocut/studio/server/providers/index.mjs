@@ -120,6 +120,10 @@ async function state() {
       return { id: p.id, name: p.name, verbs: p.verbs, models: p.models ?? {}, keysUrl: p.keysUrl, env: key?.env ?? inEnv?.env ?? p.env, envKey: Boolean(inEnv), source: key?.source ?? null, last4: key ? key.key.slice(-4) : null };
     }),
     ...shownChoices(settings),
+    asrOptions: {
+      doubaoMode: settings.asrOptions?.doubaoMode === 'standard' ? 'standard' : 'flash',
+      doubaoResourceId: settings.asrOptions?.doubaoResourceId ?? '',
+    },
     custom: settings.custom.map(shownService),
   };
 }
@@ -194,6 +198,17 @@ export async function providersRoute(req, res, parts, { openBrowser }) {
       });
       return json(res, 200, await state());
     }
+  }
+  if (parts.length === 2 && parts[0] === 'doubao' && parts[1] === 'options' && req.method === 'PUT') {
+    const body = /** @type {{ doubaoMode?: unknown, doubaoResourceId?: unknown }} */ (await readJson(req));
+    const doubaoMode = body.doubaoMode === 'standard' ? /** @type {const} */ ('standard') : body.doubaoMode === 'flash' ? /** @type {const} */ ('flash') : null;
+    if (!doubaoMode) throw new HttpError(400, 'doubaoMode must be flash or standard');
+    const resourceId = body.doubaoResourceId === undefined || body.doubaoResourceId === null ? '' : String(body.doubaoResourceId).trim();
+    if (resourceId && !/^[a-zA-Z0-9._-]{1,128}$/.test(resourceId)) throw new HttpError(400, 'Invalid Doubao resource ID');
+    await changeSettings((s) => {
+      s.asrOptions = { doubaoMode, ...(resourceId ? { doubaoResourceId: resourceId } : {}) };
+    });
+    return json(res, 200, await state());
   }
   if (parts.length === 1 && parts[0] === 'use' && req.method === 'PUT') {
     const { verb, provider, model } = /** @type {{ verb?: unknown, provider?: unknown, model?: unknown }} */ (await readJson(req));

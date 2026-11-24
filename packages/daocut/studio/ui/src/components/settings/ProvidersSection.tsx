@@ -89,13 +89,30 @@ function KeyRow({ provider, hook }: { provider: OwnProvider; hook: ProvidersHook
   /* Microsoft Azure: each service its own region and key (AZURE_SERVICES), kept as `<region>:<key>` */
   const azure = provider.id === 'azure';
   const [region, setRegion] = React.useState('');
-  const saving = hook.busy === provider.id;
+  const saving = hook.busy === provider.id || hook.busy === 'doubao-options';
   const key = azure ? azureKey(region, draft) : draft.trim() ? draft : null;
+  const isDoubao = provider.id === 'doubao';
+  const savedMode = hook.state?.asrOptions?.doubaoMode === 'standard' ? 'standard' : 'flash';
+  const [doubaoMode, setDoubaoMode] = React.useState<'flash' | 'standard'>(savedMode);
+  const [doubaoResourceId, setDoubaoResourceId] = React.useState<string>(hook.state?.asrOptions?.doubaoResourceId ?? '');
+  React.useEffect(() => {
+    if (!isDoubao || !hook.state?.asrOptions) return;
+    setDoubaoMode(hook.state.asrOptions.doubaoMode === 'standard' ? 'standard' : 'flash');
+    setDoubaoResourceId(hook.state.asrOptions.doubaoResourceId ?? '');
+  }, [isDoubao, hook.state?.asrOptions?.doubaoMode, hook.state?.asrOptions?.doubaoResourceId]);
 
   const close = () => { setAdding(false); setDraft(''); setRegion(''); };
   const save = async () => {
     if (!key || saving) return;
     if (await hook.saveKey(provider.id, key)) close();
+  };
+  const handleDoubaoModeChange = (nextMode: 'flash' | 'standard') => {
+    setDoubaoMode(nextMode);
+    setDoubaoResourceId((current) => {
+      const trimmed = current.trim();
+      if (nextMode === 'standard') return !trimmed || trimmed === 'volc.bigasr.auc_turbo' ? 'volc.seedasr.auc' : current;
+      return !trimmed || trimmed === 'volc.seedasr.auc' ? 'volc.bigasr.auc_turbo' : current;
+    });
   };
   const pasteLabel = azure ? t('settings.providers.key') : t('settings.providers.pasteKey').replaceAll('{name}', provider.name);
 
@@ -117,58 +134,101 @@ function KeyRow({ provider, hook }: { provider: OwnProvider; hook: ProvidersHook
           <Plus size={15} strokeWidth={2} />{t('settings.providers.connect')}
         </SettingsButton>
       )}
-      below={adding && !provider.source ? (
-        <form className="pl-[34px]" onSubmit={(e) => { e.preventDefault(); void save(); }}>
-          <SettingsInset>
-            {azure ? (
-              <div className="flex flex-col gap-0.5">
-                <span className="text-[14px] font-medium text-[var(--text)]">{AZURE_SERVICES[0]!.name}</span>
-                <span className="text-[13px] text-[var(--text-faint)]">{t('settings.providers.azureNote')}</span>
-              </div>
-            ) : null}
-            <div className="flex items-center gap-2">
-              {azure ? (
-                <div className="w-[160px] shrink-0">
+      below={(adding && !provider.source) || isDoubao ? (
+        <div className="space-y-2 pl-[34px]">
+          {adding && !provider.source ? (
+            <form onSubmit={(e) => { e.preventDefault(); void save(); }}>
+              <SettingsInset>
+                {azure ? (
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[14px] font-medium text-[var(--text)]">{AZURE_SERVICES[0]!.name}</span>
+                    <span className="text-[13px] text-[var(--text-faint)]">{t('settings.providers.azureNote')}</span>
+                  </div>
+                ) : null}
+                <div className="flex items-center gap-2">
+                  {azure ? (
+                    <div className="w-[160px] shrink-0">
+                      <SettingsField
+                        autoFocus
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={region}
+                        onChange={(e) => setRegion(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } }}
+                        placeholder={t('settings.providers.region')}
+                        aria-label={t('settings.providers.region')}
+                        className="font-mono placeholder:font-sans"
+                      />
+                    </div>
+                  ) : null}
                   <SettingsField
-                    autoFocus
+                    type="password"
+                    autoFocus={!azure}
                     autoComplete="off"
                     spellCheck={false}
-                    value={region}
-                    onChange={(e) => setRegion(e.target.value)}
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
                     onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } }}
-                    placeholder={t('settings.providers.region')}
-                    aria-label={t('settings.providers.region')}
-                    className="font-mono placeholder:font-sans"
+                    placeholder={pasteLabel}
+                    aria-label={pasteLabel}
+                    className="flex-1 font-mono placeholder:font-sans"
                   />
+                  <SettingsButton variant="quiet" onClick={close}>{t('settings.providers.cancel')}</SettingsButton>
+                  <SettingsButton type="submit" variant="primary" disabled={!key || saving}>{t('settings.providers.save')}</SettingsButton>
                 </div>
-              ) : null}
-              <SettingsField
-                type="password"
-                autoFocus={!azure}
-                autoComplete="off"
-                spellCheck={false}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } }}
-                placeholder={pasteLabel}
-                aria-label={pasteLabel}
-                className="flex-1 font-mono placeholder:font-sans"
-              />
-              <SettingsButton variant="quiet" onClick={close}>{t('settings.providers.cancel')}</SettingsButton>
-              <SettingsButton type="submit" variant="primary" disabled={!key || saving}>{t('settings.providers.save')}</SettingsButton>
-            </div>
-            {hook.problem && hook.problemFor === provider.id ? <p className={settingsError} role="alert">{hook.problem}</p> : null}
-            {/* the environment has a key for it: connect with that one, nothing to paste */}
-            {provider.envKey ? (
-              <button type="button" disabled={saving} onClick={() => void hook.useEnvKey(provider.id).then((ok) => { if (ok) close(); })} className={`${settingsLink} self-start text-[14.5px]`}>
-                {t('settings.providers.useEnv').replaceAll('{env}', provider.env)}
-              </button>
-            ) : null}
-            <a href={provider.keysUrl} target="_blank" rel="noreferrer" className={`${settingsLink} text-[14.5px]`}>
-              {t('settings.providers.getKey').replaceAll('{name}', provider.name)}<ExternalLink size={12} />
-            </a>
-          </SettingsInset>
-        </form>
+                {hook.problem && hook.problemFor === provider.id ? <p className={settingsError} role="alert">{hook.problem}</p> : null}
+                {/* the environment has a key for it: connect with that one, nothing to paste */}
+                {provider.envKey ? (
+                  <button type="button" disabled={saving} onClick={() => void hook.useEnvKey(provider.id).then((ok) => { if (ok) close(); })} className={`${settingsLink} self-start text-[14.5px]`}>
+                    {t('settings.providers.useEnv').replaceAll('{env}', provider.env)}
+                  </button>
+                ) : null}
+                <a href={provider.keysUrl} target="_blank" rel="noreferrer" className={`${settingsLink} text-[14.5px]`}>
+                  {t('settings.providers.getKey').replaceAll('{name}', provider.name)}<ExternalLink size={12} />
+                </a>
+              </SettingsInset>
+            </form>
+          ) : null}
+          {isDoubao ? (
+            <form onSubmit={(e) => { e.preventDefault(); void hook.saveDoubaoOptions({ doubaoMode, doubaoResourceId: doubaoResourceId.trim() }); }}>
+              <SettingsInset>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1 text-[13px] text-[var(--text-muted)]">
+                    <span>豆包服务模式</span>
+                    <select
+                      aria-label="豆包服务模式"
+                      value={doubaoMode}
+                      disabled={saving}
+                      onChange={(e) => handleDoubaoModeChange(e.target.value === 'standard' ? 'standard' : 'flash')}
+                      className="h-9 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[13px] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                    >
+                      <option value="flash">极速版（原有同步接口，默认）</option>
+                      <option value="standard">标准版 2.0（异步大文件，volc.seedasr.auc）</option>
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1 text-[13px] text-[var(--text-muted)]">
+                    <span>豆包资源 ID（可选高级项）</span>
+                    <SettingsField
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={doubaoResourceId}
+                      disabled={saving}
+                      onChange={(e) => setDoubaoResourceId(e.target.value)}
+                      placeholder={doubaoMode === 'standard' ? 'volc.seedasr.auc' : 'volc.bigasr.auc_turbo'}
+                      aria-label="豆包资源 ID（可选高级项）"
+                      className="h-9 font-mono text-[13px] placeholder:font-sans"
+                    />
+                  </label>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[12px] text-[var(--text-faint)]">切换模式会完整保留已有 API Key；若管理员在公司后台配置了标准版 2.0，桌面端会优先同步公司设置。</span>
+                  <SettingsButton type="submit" disabled={saving}>保存模式</SettingsButton>
+                </div>
+                {hook.problem && hook.problemFor === 'doubao-options' ? <p className={settingsError} role="alert">{hook.problem}</p> : null}
+              </SettingsInset>
+            </form>
+          ) : null}
+        </div>
       ) : null}
     >
       {abilityPhrase(ABILITY_ORDER.filter((v) => provider.verbs.includes(v)), t)}

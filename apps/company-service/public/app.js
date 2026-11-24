@@ -1,7 +1,7 @@
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const shanghaiToday = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-const state = { user: null, setup: false, users: [], feedback: [], tab: 'users', filter: 'all', usage: null, usageLoading: false, usageError: '', quotas: [], quotaLoading: false, quotaError: '', usageFilters: { from: `${shanghaiToday().slice(0, 7)}-01`, to: shanghaiToday(), userId: '', model: '' } };
+const state = { user: null, setup: false, users: [], feedback: [], tab: 'users', filter: 'all', usage: null, usageLoading: false, usageError: '', quotas: [], quotaLoading: false, quotaError: '', settings: { doubaoAsrMode: 'flash', doubaoAsrResourceId: '', updatedAt: null }, usageFilters: { from: `${shanghaiToday().slice(0, 7)}-01`, to: shanghaiToday(), userId: '', model: '' } };
 const statusLabels = { new: '待处理', in_progress: '处理中', resolved: '已解决', closed: '已关闭' };
 const categoryLabels = { bug: '问题反馈', suggestion: '改进建议', other: '其他' };
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
@@ -30,8 +30,15 @@ function render() {
   }
   const admin = state.user.role === 'admin';
   const pending = state.feedback.filter((item) => ['new', 'in_progress'].includes(item.status)).length;
-  const title = state.tab === 'users' ? '员工账号' : state.tab === 'usage' ? (admin ? '员工 Token 管理' : '我的 Token 用量') : admin ? '反馈收件箱' : '我的反馈';
-  swap(`<div class="shell"><aside class="sidebar">${brand}<nav class="nav" aria-label="管理导航">${admin ? `<button data-tab="users" class="${state.tab === 'users' ? 'active' : ''}">员工账号</button>` : ''}<button data-tab="feedback" class="${state.tab === 'feedback' ? 'active' : ''}">${admin ? '反馈收件箱' : '我的反馈'}</button><button data-tab="usage" class="${state.tab === 'usage' ? 'active' : ''}">${admin ? 'Token 管理' : 'Token 用量'}</button></nav><div class="sidebar-foot"><strong>${esc(state.user.name)}</strong><p>${admin ? '管理员' : '员工'} · ${esc(state.user.username)}</p><button class="small quiet" data-action="password">修改密码</button><button class="small quiet" data-action="logout">退出登录</button></div></aside><main class="workspace"><header class="topline"><div><div class="eyebrow">DAOCUT WORKSPACE</div><h1>${title}</h1><p>${state.tab === 'users' ? '管理同事的访问权限，让每个账号都有明确归属' : state.tab === 'usage' ? '查看用量与当前额度，按北京时间自动换日、换月' : '集中记录问题、诊断资料与处理进度'}</p></div><div class="toolbar"><button data-action="refresh">刷新</button>${state.tab === 'users' ? '<button class="primary" data-action="create">新增员工</button>' : state.tab === 'feedback' ? '<button class="primary" data-action="feedback">提交反馈</button>' : ''}<button class="quiet" data-action="logout">退出</button></div></header>${admin && state.tab !== 'usage' ? `<section class="stats"><div class="stat"><span>员工账号</span><strong>${state.users.filter((user) => user.role !== 'admin').length}</strong></div><div class="stat"><span>已启用账号</span><strong>${state.users.filter((user) => user.enabled).length}</strong></div><div class="stat"><span>待处理反馈</span><strong>${pending}</strong></div></section>` : ''}${state.tab === 'users' ? usersView() : state.tab === 'usage' ? usageView(admin) : feedbackView(admin)}</main></div>`);
+  const title = state.tab === 'users' ? '员工账号' : state.tab === 'usage' ? (admin ? '员工 Token 管理' : '我的 Token 用量') : state.tab === 'settings' && admin ? '服务设置' : admin ? '反馈收件箱' : '我的反馈';
+  const subtitle = state.tab === 'users' ? '管理同事的访问权限，让每个账号都有明确归属' : state.tab === 'usage' ? '查看用量与当前额度，按北京时间自动换日、换月' : state.tab === 'settings' && admin ? '统一配置公司豆包语音识别模式；员工已填 API Key 完整保留' : '集中记录问题、诊断资料与处理进度';
+  swap(`<div class="shell"><aside class="sidebar">${brand}<nav class="nav" aria-label="管理导航">${admin ? `<button data-tab="users" class="${state.tab === 'users' ? 'active' : ''}">员工账号</button>` : ''}<button data-tab="feedback" class="${state.tab === 'feedback' ? 'active' : ''}">${admin ? '反馈收件箱' : '我的反馈'}</button><button data-tab="usage" class="${state.tab === 'usage' ? 'active' : ''}">${admin ? 'Token 管理' : 'Token 用量'}</button>${admin ? `<button data-tab="settings" class="${state.tab === 'settings' ? 'active' : ''}">服务设置</button>` : ''}</nav><div class="sidebar-foot"><strong>${esc(state.user.name)}</strong><p>${admin ? '管理员' : '员工'} · ${esc(state.user.username)}</p><button class="small quiet" data-action="password">修改密码</button><button class="small quiet" data-action="logout">退出登录</button></div></aside><main class="workspace"><header class="topline"><div><div class="eyebrow">DAOCUT WORKSPACE</div><h1>${title}</h1><p>${subtitle}</p></div><div class="toolbar"><button data-action="refresh">刷新</button>${state.tab === 'users' ? '<button class="primary" data-action="create">新增员工</button>' : state.tab === 'feedback' ? '<button class="primary" data-action="feedback">提交反馈</button>' : ''}<button class="quiet" data-action="logout">退出</button></div></header>${admin && !['usage', 'settings'].includes(state.tab) ? `<section class="stats"><div class="stat"><span>员工账号</span><strong>${state.users.filter((user) => user.role !== 'admin').length}</strong></div><div class="stat"><span>已启用账号</span><strong>${state.users.filter((user) => user.enabled).length}</strong></div><div class="stat"><span>待处理反馈</span><strong>${pending}</strong></div></section>` : ''}${state.tab === 'users' ? usersView() : state.tab === 'usage' ? usageView(admin) : state.tab === 'settings' && admin ? settingsView() : feedbackView(admin)}</main></div>`);
+}
+function settingsView() {
+  const mode = state.settings?.doubaoAsrMode === 'standard' ? 'standard' : 'flash';
+  const defaultId = mode === 'standard' ? 'volc.seedasr.auc' : 'volc.bigasr.auc_turbo';
+  const resourceId = state.settings?.doubaoAsrResourceId || defaultId;
+  return `<section class="panel"><div class="panel-header"><div><h2>豆包语音识别（ASR）设置</h2><p>默认保留极速版，仅在管理员切换并保存为标准版 2.0 后，下发给桌面端启用异步大文件接口</p></div><span class="badge blue">${mode === 'standard' ? '标准版 2.0' : '极速版'}</span></div><form class="settings-form" data-form="company-settings"><div class="field"><label for="doubao-asr-mode">豆包服务模式</label><select id="doubao-asr-mode" name="doubaoAsrMode"><option value="flash" ${mode === 'flash' ? 'selected' : ''}>极速版（原有同步接口，默认）</option><option value="standard" ${mode === 'standard' ? 'selected' : ''}>标准版 2.0（异步大文件，volc.seedasr.auc）</option></select><small>所有已填豆包 API Key 的老环境默认继续走极速版，无需重填密钥。</small></div><div class="field"><label for="doubao-asr-resource-id">豆包资源 ID（可选高级项）</label><input id="doubao-asr-resource-id" name="doubaoAsrResourceId" maxlength="128" pattern="[A-Za-z0-9._-]*" value="${esc(resourceId)}" placeholder="${defaultId}"><small>切至标准版 2.0 时自动预置 volc.seedasr.auc，极速版保留原默认 volc.bigasr.auc_turbo；切换模式不会清空任何 API Key。</small></div><div class="form-error" role="alert"></div><div class="settings-actions"><button type="submit" class="primary">保存设置</button></div></form><div class="note">标准版 2.0 使用字节异步 submit / query 接口，单次最长等待 60 分钟；保存后员工桌面端无需重新输入个人密钥，将在下次转写时自动生效。</div></section>`;
 }
 function usersView() {
   return `<section class="panel"><div class="panel-header"><div><h2>账号列表</h2><p>停用或重置密码后，原有登录会话立即失效</p></div><span class="badge">${state.users.length} 个账号</span></div><div class="table-wrap"><table><thead><tr><th>姓名 / 账号</th><th>身份</th><th>状态</th><th></th></tr></thead><tbody>${state.users.map((user) => `<tr><td>${esc(user.name)}<small>${esc(user.username)}</small></td><td>${user.role === 'admin' ? '管理员' : '员工'}</td><td><span class="badge ${user.enabled ? 'blue' : 'disabled'}">${user.enabled ? '已启用' : '已停用'}</span></td><td><div class="row-actions"><button class="small" data-action="quota" data-id="${esc(user.id)}">Token 额度</button><button class="small" data-action="reset" data-id="${esc(user.id)}">重置密码</button>${user.id !== state.user.id ? `<button class="small ${user.enabled ? 'danger' : ''}" data-action="status" data-id="${esc(user.id)}">${user.enabled ? '停用' : '启用'}</button>` : '<span class="badge">当前账号</span>'}</div></td></tr>`).join('')}</tbody></table></div><div class="note">员工自行配置 AI 服务 API Key。公司服务管理账号、反馈、Token 用量与额度和应用更新。</div></section>`;
@@ -111,8 +118,11 @@ async function showFeedbackDetail(id) {
 }
 async function refresh() {
   state.feedback = (await api('/feedback')).feedback;
-  if (state.user.role === 'admin') state.users = (await api('/users')).users;
-  else if (state.tab === 'users') state.tab = 'feedback';
+  if (state.user.role === 'admin') {
+    state.users = (await api('/users')).users;
+    state.settings = (await api('/settings')).settings;
+  }
+  else if (['users', 'settings'].includes(state.tab)) state.tab = 'feedback';
   if (state.tab === 'usage') return loadUsage();
   render();
 }
@@ -130,7 +140,7 @@ async function closeModal() {
 const passwordField = '<div class="field"><label for="new-password">新密码</label><input id="new-password" name="password" type="password" required minlength="10" maxlength="128" autocomplete="new-password"><small>至少 10 个字符；通过公司已有的安全方式告知本人</small></div>';
 app.addEventListener('click', async (event) => {
   const button = event.target.closest('button'); if (!button) return;
-  if (button.dataset.tab) { state.tab = button.dataset.tab; if (state.tab === 'usage') await loadUsage(); else render(); return; }
+  if (button.dataset.tab) { state.tab = button.dataset.tab; if (state.tab === 'usage') await loadUsage(); else if (state.tab === 'settings' && state.user?.role === 'admin') await refresh(); else render(); return; }
   const action = button.dataset.action; const user = state.users.find((item) => item.id === button.dataset.id);
   try {
     if (action === 'logout') { await api('/logout', { method: 'POST', body: {} }); clearUsage(); state.user = null; state.users = []; state.feedback = []; render(); }
@@ -156,13 +166,35 @@ app.addEventListener('click', async (event) => {
     }
   } catch (error) { toast(error.message); button.disabled = false; }
 });
-app.addEventListener('change', (event) => { if (event.target.id === 'feedback-filter') { state.filter = event.target.value; render(); } });
+app.addEventListener('change', (event) => {
+  if (event.target.id === 'feedback-filter') { state.filter = event.target.value; render(); }
+  if (event.target.id === 'doubao-asr-mode') {
+    const resourceInput = document.querySelector('#doubao-asr-resource-id');
+    if (resourceInput instanceof HTMLInputElement) {
+      const current = resourceInput.value.trim();
+      if (event.target.value === 'standard') {
+        if (!current || current === 'volc.bigasr.auc_turbo') resourceInput.value = 'volc.seedasr.auc';
+        resourceInput.placeholder = 'volc.seedasr.auc';
+      } else {
+        if (!current || current === 'volc.seedasr.auc') resourceInput.value = 'volc.bigasr.auc_turbo';
+        resourceInput.placeholder = 'volc.bigasr.auc_turbo';
+      }
+    }
+  }
+});
 app.addEventListener('submit', async (event) => {
   const form = event.target; if (!(form instanceof HTMLFormElement)) return; event.preventDefault();
   const type = form.dataset.form; const body = Object.fromEntries(new FormData(form)); const submit = form.querySelector('button[type="submit"]'); const errorBox = form.querySelector('.form-error');
   submit.disabled = true; errorBox.textContent = '';
   try {
     if (type === 'usage') { state.usageFilters = { ...state.usageFilters, ...body }; await loadUsage(); return; }
+    if (type === 'company-settings') {
+      const saved = await api('/settings', { method: 'PUT', body: { doubaoAsrMode: body.doubaoAsrMode, doubaoAsrResourceId: String(body.doubaoAsrResourceId ?? '').trim() } });
+      state.settings = saved.settings;
+      toast('已保存');
+      render();
+      return;
+    }
     if (type === 'setup') { await api('/setup', { method: 'POST', body }); state.setup = false; render(); toast('管理员已创建，请登录'); return; }
     if (type === 'login') { state.user = (await api('/login', { method: 'POST', body })).user; clearUsage(); state.tab = state.user.role === 'admin' ? 'users' : 'feedback'; await refresh(); return; }
     if (type === 'create') await api('/users', { method: 'POST', body });

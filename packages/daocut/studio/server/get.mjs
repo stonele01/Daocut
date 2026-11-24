@@ -301,7 +301,8 @@ export async function runGet(root, verb, given, { via, model, yes = false, ask, 
 
   const spec = VERBS[verb];
   const said = /** @type {string[]} */ ([]);
-  const clock = deadline(spec.timeoutSec + 60, signal);
+  const timeoutSec = verb === 'asr' && provider.id === 'doubao' && settings.asrOptions?.doubaoMode === 'standard' ? 3600 : spec.timeoutSec + 60;
+  const clock = deadline(timeoutSec, signal);
   /** @param {Spend} spend */
   const approve = async (spend) => {
     if (yes) return;
@@ -312,6 +313,7 @@ export async function runGet(root, verb, given, { via, model, yes = false, ask, 
     key: providerKey(provider, settings)?.key ?? '',
     model: runModel,
     root,
+    ...(provider.id === 'doubao' && settings.asrOptions ? { asrConfig: settings.asrOptions } : {}),
     signal: clock.signal,
     say: (/** @type {string} */ line) => { said.push(line); },
     read: (/** @type {string} */ path) => readInput(root, path, verb === 'asr' && path === args.src, clock.signal, provider.speechFormat),

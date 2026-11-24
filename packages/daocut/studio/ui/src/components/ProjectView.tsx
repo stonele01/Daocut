@@ -8,10 +8,11 @@ import '../lib/storage-migration.ts';
  * are written one at a time (see editor/use-film.ts); the agent's writes come in through the folder's events.
  */
 import * as React from 'react';
+import { createPortal } from 'react-dom';
 import type { StructureEditorBridge } from './StructureWorkspace';
 import { StructurePlanPreview } from './StructurePlanPreview';
 import { settleDraftWrites } from '@/lib/draft-save-barrier';
-import { BookmarkPlus, ClipboardCopy, ClipboardPaste, GalleryVerticalEnd, Layers, LibraryBig, MessageSquarePlus, MonitorDown, Settings2, TriangleAlert, Upload } from 'lucide-react';
+import { BookmarkPlus, ClipboardCopy, ClipboardPaste, GalleryVerticalEnd, Layers, LibraryBig, MessageSquarePlus, MonitorDown, Plus, Settings2, TriangleAlert, Upload, X } from 'lucide-react';
 import { applyOps } from '../../../server/ops.mjs';
 import { api, ApiError, PREFS_EVENT, projectEvents, type Clip, type Film, type Listing, type Op, type ProjectFilm, type ProjectSettings } from '@/api';
 import { useT } from '@/i18n';
@@ -1612,7 +1613,7 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
   const addProductCandidate = React.useCallback(async (id: string) => {
     const data = productData?.analysis;
     const candidate = data?.candidates.find((item) => item.id === id);
-    if (candidate && candidateUnavailable(candidate)) { toast.show('话术状态尚未核对，请刷新读取已有分析'); return; }
+    if (candidate && candidateUnavailable(candidate)) { toast.show('当前商品话术状态待核对，请点击商品卡「版本」徽标或「分析」按钮确认后再加入'); return; }
     const source = data?.sources.find((item) => item.id === candidate?.sourceId);
     const file = listing?.files.find((item) => item.path === source?.assetPath);
     if (!candidate || !file || file.link?.missing || (file.link?.source && file.link.source.status !== 'available')) { toast.show('来源视频不可用，无法加入成片'); return; }
@@ -1643,7 +1644,7 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
   const dragProductCandidate = React.useCallback((id: string, event: React.DragEvent, take?: { startMs: number; endMs: number }) => {
     const data = productData?.analysis;
     const candidate = data?.candidates.find((item) => item.id === id);
-    if (candidate && candidateUnavailable(candidate)) { event.preventDefault(); toast.show('话术状态尚未核对，请刷新读取已有分析'); return; }
+    if (candidate && candidateUnavailable(candidate)) { event.preventDefault(); toast.show('当前商品话术状态待核对，请点击商品卡「版本」徽标或「分析」按钮确认后再加入'); return; }
     const source = data?.sources.find((item) => item.id === candidate?.sourceId);
     const file = listing?.files.find((item) => item.path === source?.assetPath);
     if (!candidate || !file || !canDragCandidate(id)) {
@@ -1694,6 +1695,31 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
     if (paths.length && paths.every(Boolean)) return savedActions.bring(paths, into);
     return savedActions.upload(files, into, onProgress, t('assets.uploadFailed'));
   }, [t]);
+  const attachAssetsToProducts = React.useCallback((assets: string[]) => {
+    void api.files(projectId).then(setRawListing);
+    setFilesTick((n) => n + 1);
+    const current = productDataRef.current?.analysis;
+    if (!current || !assets.length) return;
+    const targetProduct = current.products.find((item) => item.id === selectedProductId) ?? current.products[0];
+    const sources = [...current.sources];
+    for (const assetPath of assets) {
+      if (!sources.some((item) => item.assetPath === assetPath)) {
+        sources.push({ id: productId(), assetPath, durationMs: null });
+      }
+    }
+    const products = targetProduct ? current.products.map((item) => {
+      if (item.id !== targetProduct.id) return item;
+      const ids = [...item.sourceIds];
+      for (const assetPath of assets) {
+        const source = sources.find((s) => s.assetPath === assetPath);
+        if (source && !ids.includes(source.id)) ids.push(source.id);
+      }
+      return { ...item, sourceIds: ids };
+    }) : current.products;
+    void saveProducts({ ...current, sources, products }, current)
+      .catch((error: unknown) => toast.showError(`视频已接入，但商品关联未保存：${error instanceof Error ? error.message : String(error)}`));
+  }, [projectId, selectedProductId, saveProducts, toast]);
+
   const mediaPool = () => (<div className="flex min-h-0 flex-1 flex-col">
     <div className="flex shrink-0 gap-1 border-b border-[var(--border)] px-2 py-1 text-[12px]">
       <button type="button" aria-pressed={assetsMode === 'media'} onClick={() => { assetsModeTouched.current = true; setAssetsMode('media'); }} className={`rounded px-2 py-1 transition ${assetsMode === 'media' ? 'bg-[var(--bg-hover)] font-semibold text-[var(--accent)] ring-1 ring-inset ring-[var(--accent)]' : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'}`}>素材</button>
@@ -1705,20 +1731,7 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
       <ProductPanel currentSourcePath={sourceFile?.path} tag={selectedTag} onTagChange={setSelectedTag} canDragCandidate={canDragCandidate} candidateUnavailable={candidateUnavailable} candidateHistorical={candidateHistorical} projectId={analysisProjectId} onReturnToProject={analysisProjectId !== projectId ? structure?.onReturnToProject : undefined} onAnalysisComplete={async () => { const result = await readProductAnalysis(analysisProjectId); productDataRef.current = result; setProductData(result); structure?.onAnalysisUpdated?.(); }} analysis={productData.analysis} history={productData.history} files={listing?.files ?? []} selectedProductId={selectedProductId}
         onSelectProduct={selectProduct} rangeSelection={selectedProductRange} onRangeSelectionChange={setProductRangeSelection} onCompose={structure?.onCompose} onSave={(next) => saveProducts(next, productData.analysis)} onRestore={async () => { if (productData.history) await saveProducts(productData.history, productData.analysis); }}
         onLocate={(sourceId, ms, candidateId, play) => { if (candidateId) setCandidateSelectionTick(value => value + 1); locateProductSource(sourceId, ms, candidateId, play); }} onAddCandidate={addProductCandidate} onDragCandidate={dragProductCandidate} onDragCandidateEnd={clearResourceDrag}
-        sharedAdd={<SharedMediaAddPanel projectId={projectId} onAdded={(assets) => {
-          void api.files(projectId).then(setRawListing);
-          const product = productData.analysis.products.find((item) => item.id === selectedProductId);
-          if (!product) return;
-          const sources = [...productData.analysis.sources];
-          const ids = [...product.sourceIds];
-          for (const assetPath of assets) {
-            let source = sources.find((item) => item.assetPath === assetPath);
-            if (!source) { source = { id: productId(), assetPath, durationMs: null }; sources.push(source); }
-            if (!ids.includes(source.id)) ids.push(source.id);
-          }
-          void saveProducts({ ...productData.analysis, sources, products: productData.analysis.products.map((item) => item.id === product.id ? { ...item, sourceIds: ids } : item) }, productData.analysis)
-            .catch((error: unknown) => toast.showError(`视频已接入，但商品关联未保存：${error instanceof Error ? error.message : String(error)}`));
-        }} />} />
+        onOpenAddVideo={() => setAddVideoOpen(true)} onOpenSettings={() => setSettingsOpen('general')} />
     ) : <p className="p-3 text-[12px] text-[var(--text-muted)]">正在读取商品数据</p> : mediaScope === 'saved' ? (
     <MediaPool
       key="saved"
@@ -3112,6 +3125,10 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
     void subs.transcribe().then((r) => { if (!r.ok) setSubtitleProblem({ text: r.error ?? '', connect: !!r.needsTranscriber }); });
   }, [subs, subtitleProblem]);
   const [desktopOpen, setDesktopOpen] = React.useState(false);
+  const [addVideoOpen, setAddVideoOpen] = React.useState(false);
+  const [addVideoBusy, setAddVideoBusy] = React.useState(false);
+  const [addVideoError, setAddVideoError] = React.useState('');
+  const addVideoInputRef = React.useRef<HTMLInputElement>(null);
   const headerOpsRef = React.useRef<HTMLDivElement>(null);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [historyAnchor, setHistoryAnchor] = React.useState<{ x: number; y: number } | null>(null);
@@ -3224,6 +3241,10 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
                 </button>
               </Tooltip>}
               <UpdateButton />
+              <button type="button" onClick={() => { setAddVideoError(''); setAddVideoOpen(true); }} aria-label="添加视频" className="flex h-[26px] shrink-0 items-center gap-1 rounded-md px-2 text-[12px] text-[var(--text-dim)] transition duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text)] active:scale-95">
+                <Plus size={13} />
+                <span>添加视频</span>
+              </button>
               <button type="button" onClick={() => requestFeedback()} className="flex h-[26px] shrink-0 items-center rounded-md px-2 text-[12px] text-[var(--text-dim)] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95">问题反馈</button>
               <WebUpdateButton />
               {!studioHost && <Tooltip label={t('desktop.title')} side="bottom">
@@ -3699,6 +3720,57 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
         <ExamplesDialog projectId={projectId} open={examplesOpen === true ? undefined : examplesOpen} onClose={() => setExamplesOpen(false)} />
       ) : null}
       <SettingsModal open={settingsOpen !== null} section={settingsOpen ?? undefined} onClose={() => setSettingsOpen(null)} />
+      {addVideoOpen && createPortal(
+        <div className="fixed inset-0 z-[10100] flex items-center justify-center bg-black/40 p-4 animate-in fade-in duration-150" onClick={() => setAddVideoOpen(false)}>
+          <div role="dialog" aria-modal="true" aria-label="添加视频" className="w-full max-w-[520px] rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[12px] text-[var(--text)] shadow-xl animate-in fade-in zoom-in-95 duration-150" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); setAddVideoOpen(false); } }}>
+            <div className="mb-3 flex items-center justify-between border-b border-[var(--border)] pb-2.5">
+              <strong className="text-[14px]">添加视频</strong>
+              <button type="button" aria-label="关闭添加视频" className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]" onClick={() => setAddVideoOpen(false)}><X size={15} /></button>
+            </div>
+            <div className="space-y-4">
+              <section className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+                <strong className="block text-[12.5px]">本机视频文件</strong>
+                <p className="text-[11px] text-[var(--text-muted)]">添加后可直接用于转写、拆品或拖入时间线。</p>
+                <input ref={addVideoInputRef} type="file" accept="video/*" multiple className="hidden" onChange={(e) => {
+                  const chosen = Array.from(e.target.files ?? []);
+                  e.target.value = '';
+                  if (!chosen.length) return;
+                  setAddVideoBusy(true); setAddVideoError('');
+                  void onImport(chosen, 'assets', () => {}).then((landed) => {
+                    if (landed.length) attachAssetsToProducts(landed);
+                    setAddVideoOpen(false);
+                  }, (err: unknown) => { setAddVideoError(err instanceof Error ? err.message : String(err)); }).finally(() => setAddVideoBusy(false));
+                }} />
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={addVideoBusy} className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border)] px-3 text-[12px] transition hover:bg-[var(--bg-hover)] disabled:opacity-50" onClick={async () => {
+                    setAddVideoBusy(true); setAddVideoError('');
+                    try {
+                      const picked = await onPick('选择本机视频', false);
+                      if (picked === 'no-dialog') { addVideoInputRef.current?.click(); return; }
+                      if (picked.length) {
+                        const landed = await onBring(picked, 'assets', 'copy');
+                        if (landed.length) attachAssetsToProducts(landed);
+                        setAddVideoOpen(false);
+                      }
+                    } catch (err) { setAddVideoError(err instanceof Error ? err.message : String(err)); }
+                    finally { setAddVideoBusy(false); }
+                  }}>{addVideoBusy ? '正在导入…' : '选择本机视频…'}</button>
+                </div>
+                {addVideoError && <p role="alert" className="text-[11px] text-red-500">{addVideoError}</p>}
+              </section>
+              <section className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+                <strong className="block text-[12.5px]">从公司共享素材库添加</strong>
+                <SharedMediaAddPanel projectId={projectId} onAdded={(assets) => { attachAssetsToProducts(assets); setAddVideoOpen(false); }} />
+              </section>
+              <div className="flex items-center justify-between pt-1 text-[11px] text-[var(--text-muted)]">
+                <span>共享分析与素材库目录映射已移至系统设置</span>
+                <button type="button" className="text-[var(--accent)] hover:underline" onClick={() => { setAddVideoOpen(false); setSettingsOpen('general'); }}>打开共享目录设置</button>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
       {/* the host app's media drawer (panel.assets): over its panel, under Studio's top bar, down to the `bottom` px the
           panel keeps for itself (the panel goes on below it, so the two read as one) */}
       {hostAssets?.open && hostPanel ? <PanelSeam panel={hostPanel} bottom={hostAssets.bottom} /> : null}

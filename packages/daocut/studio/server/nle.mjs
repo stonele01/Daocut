@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { clipKind, pictureRect, soundRole } from '../../src/film-doc.mjs';
 import { exactRate } from '../../src/rate.mjs';
+import { kill as killProcess } from '../../src/shared.mjs';
 
 /**
  * @typedef {import('../../src/film-doc.mjs').FilmBox} FilmBox
@@ -536,17 +537,35 @@ export function xmemlDocument(timeline) {
 /**
  * One ffprobe of a source: its length, picture size, rate, sound channels, and whether its picture has alpha. What
  * can't be read is missing.
- * @param {string} path @param {boolean} [withTrackTimes] @returns {Promise<SourceFacts>}
+ * @param {string} path @param {boolean} [withTrackTimes] @param {{ timeoutMs?: number, signal?: AbortSignal }} [options] @returns {Promise<SourceFacts>}
  */
-export function probeSource(path, withTrackTimes = false) {
+export function probeSource(path, withTrackTimes = false, options = {}) {
+  const { timeoutMs = 60_000, signal } = options;
+  if (signal?.aborted) return Promise.resolve({});
   return new Promise((done) => {
     const proc = spawn('ffprobe', ['-v', 'error', '-show_entries',
       'format=duration,format_name:stream=codec_type,width,height,avg_frame_rate,r_frame_rate,channels,sample_rate,pix_fmt,start_time,duration:stream_tags=alpha_mode,rotate:stream_side_data=rotation',
       '-of', 'json', path], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
     let out = '';
+    let settled = false;
+    /** @param {SourceFacts} value */
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      done(value);
+    };
+    const onAbort = () => { killProcess(proc); finish({}); };
+    const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => { killProcess(proc); finish({}); }, timeoutMs)
+      : undefined;
+    timer?.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
     proc.stdout.on('data', (c) => { out += c; });
-    proc.on('error', () => done({}));
+    proc.on('error', () => finish({}));
     proc.on('close', () => {
+      if (settled) return;
       try {
         /** @type {{ format?: { duration?: string, format_name?: string }, streams?: { codec_type?: string, start_time?: string, duration?: string, width?: number, height?: number, avg_frame_rate?: string, r_frame_rate?: string, channels?: number, sample_rate?: string, pix_fmt?: string, tags?: { alpha_mode?: string, rotate?: string }, side_data_list?: { rotation?: number }[] }[] }} */
         const json = JSON.parse(out);
@@ -559,7 +578,7 @@ export function probeSource(path, withTrackTimes = false) {
         const fps = fr(v?.avg_frame_rate) ?? fr(v?.r_frame_rate);
         const rotation = Number(v?.side_data_list?.find(s => s.rotation != null)?.rotation ?? v?.tags?.rotate ?? 0);
         const quarter = Math.abs(Math.round(rotation / 90)) % 2 === 1;
-        done({
+        finish({
           ...(withTrackTimes ? { formatName: json.format?.format_name, trackTimes: streams.filter(s => s.codec_type === 'video' || s.codec_type === 'audio').map(s => ({ kind: s.codec_type ?? '', start: Number(s.start_time), duration: Number(s.duration) })) } : {}),
           ...(v?.width ? { w: quarter ? v.height : v.width } : {}),
           ...(v?.height ? { h: quarter ? v.width : v.height } : {}),
@@ -572,7 +591,7 @@ export function probeSource(path, withTrackTimes = false) {
           alpha: v?.tags?.alpha_mode === '1' || /^(yuva|rgba|bgra|argb|abgr|gbrap|ya)/.test(v?.pix_fmt ?? ''),
         });
       } catch {
-        done({});
+        finish({});
       }
     });
   });

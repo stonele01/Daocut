@@ -1,5 +1,52 @@
 # Daocut 当前交接
 
+## 2026-11-24 Phase 2：极简界面重构（P1-B/C）、22 条精准提示（P1-A）、豆包标准版 2.0 后台接入与导出防卡死取消修复（`feat/p0-ui-perf-0.2.90`）
+
+- **工作树与基线**：`D:\CodexWork\Daocut\.feat-0290`，分支 `feat/p0-ui-perf-0.2.90`，Phase 2 基于 Phase 1 提交 `cf49200`（`cf492007e03ffa9bb2e8cd59160cc3737796b729`，叠加于 `4c15d08` 之上）。已清理 `.tmp/ui-mockup.html`。
+- **核心改动**：
+  - **极简界面重构（P1-B / P1-C）与前端轮询收尾（U2–U5）**：
+    - 左侧栏与顶部栏（`ProductPanel.tsx`、`ProjectView.tsx`、`ProductDiscovery.tsx`、`ProductPreparation.tsx`、`ProductSharedVersions.tsx`、`ExistingAnalysisSharing.tsx`、`SharedAnalysisSettings.tsx`、`SettingsModal.tsx`）：移除底部 3 组冗余折叠区，保留「候选片段」在商品列表下方；顶部栏新增「+ 添加视频」，「商品」标题旁新增「拆品 ▾」菜单，共享目录设置收进设置弹窗；商品卡右上角挂载「版本 N」徽标/对比弹窗与「⋯」更多操作菜单。
+    - 轮询与性能优化（`use-source-workflow.ts`、`ProductPanel.tsx`、`ProjectView.tsx`）：将每源轮询抽离为 `useSourceWorkflow`（空闲停止轮询、切卡不清空导致候选闪烁），记忆化候选列表（U4），抽离公共 `409 SELECTION_CHANGED` 刷新处理（U5），修复定位跳转时禁用自动播放及 `selectedComplete` 对 `stale` / 起止范围校验。
+    - 右侧方案栏与候选区（`StructureWorkspace.tsx`）：合并单行覆盖进度（动态兼容规则版本）、「按当前规则重拼」/「补充未出方案的开头」改为浅色描边次级按钮，删除重复「返回已有成片」与静态速度说明，「刷新读取」改为图标按钮，三项全选合并为单枚三态复选框，底部合并为单行说明；候选区隐藏常驻拖拽提示与重复预览按钮。
+  - **22 条模糊提示精准定位化（P1-A）**：
+    - 更新 `shared-project-open.mjs`（并去重 `warnings`）、`structure-plans.mjs`、`studio-analysis-bridge.mjs`、`ProjectView.tsx`、`StructureWorkspace.tsx` 等文案：清除不存在的「已有分析记录」「请刷新读取已有分析」按钮名指引，统一标明具体 `{商品名称} {起止时间码}` 与原因，指向对应商品卡的「版本」徽标、「分析」或「重试」按钮。
+  - **豆包录音文件识别标准版 2.0 后台配置与异步调用链路**：
+    - **向后兼容**：`apps/company-service` 新增 `doubaoAsrMode`，缺省默认 `'flash'`（原极速版），升级后原有已配置豆包 API Key 完整保留、默认继续走极速版；仅管理员主动切换 `'standard'` 并保存后启用。
+    - **公司后台与桌面同步**：`apps/company-service`（`company-data.mjs`、`service.mjs`、`public/app.js`、`public/style.css`）、`apps/desktop`（`company-client.mjs`、`desktop-analysis-service.mjs`、`studio-process.mjs`、`studio-analysis-bridge.mjs`）与 `ProvidersSection.tsx` / `providers.ts` / `keys.mjs` / `providers/index.mjs` 支持模式切换与资源 ID 预置（`volc.seedasr.auc`，切换不清空 API Key）。
+    - **内部调用链路（`providers/doubao.mjs`、`product-transcription.mjs`、`live-analysis.mjs`）**：复用现有 FFmpeg 快速提取音频，按实际后缀动态识别 `audio.format`（`wav`/`ogg`/`mp3`/`m4a`）；接入 `submit`（携带 `X-Api-Sequence: -1`）与 `query`（固定 `{}` 请求体、无 `X-Api-Sequence`、60 分钟长音频轮询上限）并将 `result.utterances` 转为标准分句；极速版 `429`/`45000292` 抛出 `DOUBAO_FLASH_QUOTA_EXHAUSTED` 并提示管理员后台切换标准版 2.0。
+  - **导出防卡死、取消透传与进度修复**：
+    - `nle.mjs` 与 `structure-export-media.mjs` 为 `ffprobe` / `ffmpeg` 增加 `timeoutMs`、`AbortSignal` 与 `killProcess`。
+    - `structure-batch-exports.mjs` 支持按批次 `AbortController` 取消并向准备/组装阶段透传进度（0–85% 素材准备、85–100% 导出入队）与解除队列阻塞。
+    - `StructureExportBatches.tsx` 空闲无运行批次时停止 1200ms 轮询。
+- **新增与修改测试清单**：新增 `apps/company-service/test/company-settings.test.mjs`、`packages/daocut/studio/server/p1a-warning-messages.test.mjs`、`packages/daocut/studio/server/providers/doubao-standard.test.mjs`、`packages/daocut/studio/server/structure-export-hang.test.mjs`；同步对齐 8 份受极简界面选择器变更影响的 Playwright 浏览器测试，并补齐 `existing-sharing-refresh-browser.test.mjs` 缺失的 `@/lib/product-structure-tags` Vite alias。
+- **独立只读 Codex MCP 审查与修复（`gpt-5.6-terra`, `medium`, `cwd: D:\CodexWork\Daocut\.feat-0290`）**：
+  - **Batch 1（服务端 / 公司服务 / 豆包 ASR / P1-A / 导出修复）**：确认豆包 Flash 默认向后兼容、Key 保留、Submit/Query 协议与 60m 超时、P1-A `409` 边界与 `ffmpeg`/`ffprobe` 终止链路有效；指出 2 处导出取消缺口，已全部修复：
+    1. `structure-export-snapshot.mjs`：为 `validateSnapshot`、`frozenMedia`、`fileHash` 与新增 `copyFileAbortable` 接入 `AbortSignal`。
+    2. `structure-export-combined.mjs`：为组装循环、跨盘复制回退 `copyFileAbortable` 与 `EEXIST` `hashFile` 校验接入 `AbortSignal`。
+    3. `structure-export-hang.test.mjs`：补充 v1 快照预取消/未取消复制与 `materializeCombinedExport` 中途取消测试。
+  - **Batch 2（前端 UI / `use-source-workflow.ts` + 复核 Batch 1 修复）**：确认 2 处导出取消修复及 UI/设置页/三态复选框/409 处理无额外阻塞项；指出 1 项阻塞发现：多视频源下点击非当前选中商品卡的 `⋯ → 查看转写文本` 或 `⋯ → 分析话术` 时会读取前一个视频源的陈旧 `useSourceWorkflow` 状态，已全部修复：
+    1. `use-source-workflow.ts`：返回值按当前 `sourceKey` 同步校验后再输出 `liveState` / `workflowStatus` / `error`（消除切源首帧陈旧状态窗口），移除无调用方的旧 `loadSegments` / `transcriptSegments`。
+    2. `ProductPanel.tsx`：转写弹窗改为按 `transcriptModalSourceId` 独立 Effect 拉取对应视频源分段；跨源点击卡片 `⋯ → 分析话术` 引入 `pendingMenuAnalyze` 等待目标 `workflowSourceId` 与真实 `state` 到位后再校验 `needsTranscript` 并确认（同时增加 `confirm` 渲染及 Effect 防护）；`版本` / `共享` 弹窗改用 `modalSourceId` / `modalSource`；将布尔 `renaming` 改为 `renamingProductId`，消除切卡瞬间 1 帧重命名态泄漏（由 `product-range-edit-browser.test.mjs:170` 暴露并验证消除）。
+  - **二次只读复核（`use-source-workflow.ts` + `ProductPanel.tsx`）**：返回 **PASS**，无阻塞缺陷。
+- **隔离实测结果（`.tmp/` 隔离目录，清除了 `DAOCUT_COMPANY_DATA`、`DAOCUT_COMPANY_UPDATES`、`OPENFILM_*`）**：
+  - **末次导出修复后**：
+    - `git diff --check HEAD`：退出码 `0`
+    - `npx pnpm@9.15.9 typecheck`：退出码 `0`
+    - 串行运行 5 组导出/死锁测试（`structure-export-hang.test.mjs`、`structure-batch-exports.test.mjs`、`structure-export-media.test.mjs`、`structure-export-snapshot.test.mjs`、`phase1-p0-deadlocks.test.mjs`）：**60/60 通过，0 失败**（注：此前 5 文件默认并发执行时 `structure-export-media.test.mjs:34` 曾因并发 FFmpeg I/O 超时 60s，串行复跑单文件 ~6.1s、全 5 组通过）。
+  - **末次 UI / `ProductPanel.tsx` / `use-source-workflow.ts` 修复后**：
+    - `git diff --check HEAD`：退出码 `0`
+    - `npx pnpm@9.15.9 typecheck`：退出码 `0`（`shared`、`daocut`、`desktop`）
+    - `npx pnpm@9.15.9 build`：退出码 `0`（`daocut build:ui` + `@daocut/desktop build:shell`）
+    - 串行运行已对齐的 9 组 Playwright 浏览器回归测试（设置 `DAOCUT_STRUCTURE_UI`、`DAOCUT_TEST_EDITOR_DIR`、`DAOCUT_TRANSCRIPTION_UI` 指向 `.feat-0290\packages\daocut\studio\ui\dist`）：**20/20 通过，0 失败**（覆盖 `structure-batch-ui-browser`、`structure-rules-entry-browser`、`existing-publication-ui-browser`、`shared-history-roundtrip-browser`、`existing-sharing-refresh-browser`、`structure-analysis-refresh-browser`、`product-preparation-browser`、`product-range-edit-browser`、`live-analysis-range-browser`）。
+  - **导出/UI 终轮微调前（对应代码未再改动）**：
+    - `npm --prefix apps/company-service test`：**47/47 通过，0 失败**
+    - 13 个核心/新增服务端单元专项（含 `doubao-standard.test.mjs`、`p1a-warning-messages.test.mjs` 等）：**97/97 通过，0 失败**。
+- **已知基线漂移与仍待实机验收边界（均非本次回归，未修改）**：
+  - 基线遗留漂移测试（共 5 处，早于 `cf49200` / 已停用旧调试入口）：`apps/desktop/src/compact-command.test.mjs:74,80`（`productStructureBlocker is not defined`）、`apps/desktop/src/visual-review-desktop-e2e.test.mjs:167`（未对齐 `v10` 元数据）、`packages/daocut/studio/server/shared-project-open-server.test.mjs:66`（`pendingCount` 0 vs 1）、`packages/daocut/studio/server/structure-workspace-browser.test.mjs:189` 与 `packages/daocut/studio/server/product-analysis-browser.test.mjs:67`（仍断言已下线的旧「分析详情」调试按钮）；另 `exports.test.mjs:125,1346` 在继承 `OPENFILM_EXPORTS` 或未开启 Windows 开发者模式（符号链接 `EPERM`）环境下会受宿主环境影响。
+  - **仍待真实环境验收**：豆包标准版 2.0 云端实盘鉴权与长音频真实轮询（本次通过本地 mock 验证协议、回包转换与默认兼容）；Windows 目标剪映客户端实际打开导出草稿播放、原生文字编辑与标签外框核验；公司网页服务（`D:\Daocut\CompanyService`）与桌面端安装包正式发布（本次未部署/未覆盖生产目录）。
+
+---
+
 ## 2026-11-24 Phase 1：P0 拼结构死锁全量修复（F1–F9）与 S4/U1 性能优化（`feat/p0-ui-perf-0.2.90`）
 
 - **工作树与基线**：`D:\CodexWork\Daocut\.feat-0290`，分支 `feat/p0-ui-perf-0.2.90`，基于 `4c15d08`（`4c15d08b7bf14238d87b9747046c18b870c44768`）。

@@ -224,6 +224,14 @@ export async function createCompanyService(options = {}) {
         const actor = await session(req);
         return json(res, 200, { quota: companyData.quotaSummary(actor.user.id), timeZone: 'Asia/Shanghai' });
       }
+      if (pathname === '/api/company/settings' && method === 'GET') {
+        await session(req);
+        return json(res, 200, { settings: companyData.getSettings() });
+      }
+      if (pathname === '/api/company/settings' && method === 'PUT') {
+        await session(req, true);
+        return json(res, 200, { settings: companyData.updateSettings(await readJson(req)) });
+      }
       if (pathname === '/api/company/quotas' && method === 'GET') {
         await session(req, true);
         return json(res, 200, { quotas: companyData.allQuotas(), timeZone: 'Asia/Shanghai' });

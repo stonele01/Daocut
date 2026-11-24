@@ -98,8 +98,7 @@ test('material preparation confirms audio and text separately, saves cuts, and k
       const card = products.locator(`[data-product-card="${a.id}"]`);
       await card.getByRole('button', { name: /^分析 / }).waitFor();
       await page.waitForFunction(id => [...document.querySelectorAll(`[data-product-card="${id}"] button`)].some(button => button.textContent === '分析' && !button.disabled), a.id);
-      const details = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: /^分析详情$/ }) });
-      assert.equal(await details.evaluate(element => element.open), false);
+      assert.equal(await page.getByText('分析详情', { exact: true }).count(), 0);
       assert.equal(await page.getByText('分析当前商品段', { exact: true }).count(), 0);
       assert.equal(await page.getByRole('region', { name: '商品讲解范围', exact: true }).count(), 0, 'prepared products do not add a duplicate left-side range panel');
       const returningRange = analysis.intervals.find(range => range.productId === a.id && range.startMs === 4100);
@@ -114,27 +113,34 @@ test('material preparation confirms audio and text separately, saves cuts, and k
       return analysis;
     };
 
+    const openPreparation = async page => {
+      await page.getByRole('button', { name: '拆品菜单', exact: true }).click();
+      await page.getByRole('menuitem', { name: '拆品建议与状态…', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: '拆品与素材状态', exact: true });
+      await dialog.waitFor();
+      return dialog.getByRole('region', { name: '素材准备', exact: true });
+    };
+
     await t.test('separately confirmed discovery continues after its panel closes and saves A/B/A automatically', async () => {
       const f = await fixture('missing-transcript', false);
       const { page, posts } = await open(f);
-      const preparation = page.getByRole('region', { name: '素材准备', exact: true });
-      await preparation.getByRole('button', { name: '拆商品', exact: true }).waitFor();
+      const preparation = await openPreparation(page);
+      await preparation.getByRole('button', { name: '转写', exact: true }).waitFor();
       assert.deepEqual([asrCalls, discoveryCalls, structureCalls, posts.length], [0, 0, 0, 0]);
-      await preparation.getByRole('button', { name: '拆商品', exact: true }).click();
+      await preparation.getByRole('button', { name: '转写', exact: true }).click();
       const confirm = page.getByRole('dialog', { name: '确认转写' });
-      await confirm.getByText(/预计新增请求/).waitFor();
-      assert.match(await confirm.innerText(), /转写.*等待单独确认文字拆品/);
+      await confirm.getByText(/新增请求/).waitFor();
+      assert.match(await confirm.innerText(), /不会自动拆品或分析/);
       assert.deepEqual([asrCalls, discoveryCalls, posts.length], [0, 0, 0]);
       await confirm.getByRole('button', { name: '确认转写', exact: true }).click();
-      await preparation.getByRole('button', { name: '继续拆商品', exact: true }).waitFor();
+      await preparation.getByRole('button', { name: '继续拆品', exact: true }).waitFor();
       assert.deepEqual([asrCalls, discoveryCalls, posts.length], [1, 0, 1], 'audio confirmation never authorizes discovery');
       discoveryGate = new Promise(resolve => { releaseDiscovery = resolve; });
-      await preparation.getByRole('button', { name: '继续拆商品', exact: true }).click();
+      await preparation.getByRole('button', { name: '继续拆品', exact: true }).click();
       await page.getByRole('dialog', { name: '确认拆品' }).getByRole('button', { name: '确认拆品', exact: true }).click();
       await preparation.getByText('正在拆商品', { exact: true }).waitFor();
-      const outer = page.getByLabel('直播拆品设置', { exact: true });
-      await outer.locator('summary').first().click();
-      assert.equal(await outer.evaluate(element => element.open), false);
+      await page.getByRole('button', { name: '关闭拆品与素材状态', exact: true }).click();
+      assert.equal(await page.getByRole('dialog', { name: '拆品与素材状态', exact: true }).count(), 0);
       releaseDiscovery(); discoveryGate = undefined;
       const saved = await prepared(page, f);
       assert.deepEqual([asrCalls, discoveryCalls, structureCalls], [1, 1, 0]);
@@ -163,15 +169,16 @@ test('material preparation confirms audio and text separately, saves cuts, and k
     await t.test('existing transcript is reused without ASR and a single click sequence prepares cuts', async () => {
       const f = await fixture('saved-transcript', true), before = [asrCalls, discoveryCalls];
       const { page, posts } = await open(f);
-      const preparation = page.getByRole('region', { name: '素材准备', exact: true });
-      await preparation.getByRole('button', { name: '继续拆商品', exact: true }).waitFor();
+      const preparation = await openPreparation(page);
+      await preparation.getByRole('button', { name: '继续拆品', exact: true }).waitFor();
       assert.deepEqual([asrCalls, discoveryCalls], before);
       assert.equal(posts.length, 0);
-      await preparation.getByRole('button', { name: '继续拆商品', exact: true }).click();
+      await preparation.getByRole('button', { name: '继续拆品', exact: true }).click();
       const confirm = page.getByRole('dialog', { name: '确认拆品' });
-      await confirm.getByText(/预计新增请求/).waitFor();
+      await confirm.getByText(/新增请求/).waitFor();
       assert.match(await confirm.innerText(), /仅发送转写文字/);
       await confirm.getByRole('button', { name: '确认拆品', exact: true }).click();
+      await page.getByRole('button', { name: '关闭拆品与素材状态', exact: true }).click();
       const saved = await prepared(page, f);
       assert.deepEqual([asrCalls, discoveryCalls], [before[0], before[1] + 1]);
       assert.equal(posts.length, 1);

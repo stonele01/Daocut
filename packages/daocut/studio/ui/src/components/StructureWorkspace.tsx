@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUpRight, ChevronDown, ListVideo, Play, X } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, ListVideo, Play, RefreshCw, X } from 'lucide-react';
 import { api, ApiError } from '@/api';
 import { requestFeedback } from '@/lib/feedback-request';
 import { useHostPanel } from '@/lib/host';
@@ -147,16 +147,28 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     if (!changedScope || scopeKey(currentScope.current) === scopeKey(fresh)) acceptPlans(next, version);
     return { message: '方案保存位置、范围或版本已更新，已自动刷新最新数据；未执行或重发原操作。', refreshedScope: fresh };
   };
+  const recoverSelectionChangedError = async (
+    error: unknown,
+    fallbackScope: StructureScope,
+    version: string | undefined,
+    stillCurrent: () => boolean,
+    prefix = '范围或版本已变化，重新读取失败：',
+  ): Promise<boolean> => {
+    if (!isSelectionChanged(error)) return false;
+    try {
+      const { message } = await handleSelectionChanged(fallbackScope, version);
+      if (stillCurrent()) setError(message);
+    } catch (readError) {
+      if (stillCurrent()) setError(`${prefix}${readError instanceof Error ? readError.message : String(readError)}`);
+    }
+    return true;
+  };
   const refreshPlans = async (selected: StructureScope, version = currentRules.current) => {
     const token = ++request.current; setReadingPlans(true);
     try { const next = await api.structurePlans(projectId, selected, version); if (token === request.current && scopeKey(currentScope.current) === scopeKey(selected)) { acceptPlans(next, version); setError(''); } }
     catch (e) {
       if (token !== request.current) return;
-      if (isSelectionChanged(e)) {
-        try { const { message } = await handleSelectionChanged(selected, version); if (token === request.current) setError(message); }
-        catch (readError) { if (token === request.current) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
-        return;
-      }
+      if (await recoverSelectionChangedError(e, selected, version, () => token === request.current)) return;
       setError(e instanceof Error ? e.message : String(e));
     }
     finally { if (token === request.current) setReadingPlans(false); }
@@ -169,11 +181,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     void api.structurePlans(projectId, scope).then(value => { if (request.current !== token) return; setReadingPlans(false); acceptPlans(value); if (composeOnLoad && value.confirmation && needsStructureGeneration(value)) setConfirmation({ scope, plan: value.confirmation }); }, async e => {
       if (request.current !== token) return;
       setReadingPlans(false);
-      if (isSelectionChanged(e)) {
-        try { const { message } = await handleSelectionChanged(scope); setError(message); }
-        catch (readError) { setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
-        return;
-      }
+      if (await recoverSelectionChangedError(e, scope, undefined, () => request.current === token)) return;
       setError(String(e.message ?? e));
     });
   }, [projectId, scopeKey(scope)]);
@@ -203,11 +211,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
         if (next.status === 'running') schedule(delay);
       } catch (e) {
         if (!alive || seq !== pollSeq) return;
-        if (isSelectionChanged(e)) {
-          try { const { message } = await handleSelectionChanged(scope, rulesVersion); if (alive && seq === pollSeq) setError(message); }
-          catch (readError) { if (alive && seq === pollSeq) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
-          return;
-        }
+        if (await recoverSelectionChangedError(e, scope, rulesVersion, () => alive && seq === pollSeq)) return;
         setError(e instanceof Error ? e.message : String(e));
       }
     };
@@ -233,10 +237,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       if (needsConfirmation) setConfirmation({ scope: selected, plan: next.confirmation! });
     } catch (e) {
       if (generation.current !== token) return;
-      if (isSelectionChanged(e)) {
-        try { const { message } = await handleSelectionChanged(selected); if (generation.current === token) setError(message); }
-        catch (readError) { if (generation.current === token) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
-      } else {
+      if (!await recoverSelectionChangedError(e, selected, undefined, () => generation.current === token)) {
         setError(e instanceof Error ? e.message : String(e));
       }
     }
@@ -254,10 +255,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       else acceptPlans(next, latest);
     } catch (e) {
       if (generation.current !== token) return;
-      if (isSelectionChanged(e)) {
-        try { const { message } = await handleSelectionChanged(selected, latest); if (generation.current === token) setError(message); }
-        catch (readError) { if (generation.current === token) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
-      } else {
+      if (!await recoverSelectionChangedError(e, selected, latest, () => generation.current === token)) {
         setError(e instanceof Error ? e.message : String(e));
       }
     }
@@ -275,10 +273,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       else acceptPlans(next, version);
     } catch (e) {
       if (generation.current !== token) return;
-      if (isSelectionChanged(e)) {
-        try { const { message } = await handleSelectionChanged(selected, version); if (generation.current === token) setError(message); }
-        catch (readError) { if (generation.current === token) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
-      } else {
+      if (!await recoverSelectionChangedError(e, selected, version, () => generation.current === token)) {
         setError(e instanceof Error ? e.message : String(e));
       }
     }
@@ -292,10 +287,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     try { const next = plan.retry && plan.taskKey ? await api.retryStructurePlans(projectId, selected, plan.taskKey, version, plan.id!) : await api.generateStructurePlans(projectId, selected, plan.id!, !!plan.continuation, version, !!plan.fillMissingOpenings); if (generation.current === token) acceptPlans(next, version); }
     catch (e) {
       if (generation.current === token) {
-        if (isSelectionChanged(e)) {
-          try { const { message } = await handleSelectionChanged(selected, version); if (generation.current === token) setError(message); }
-          catch (readError) { if (generation.current === token) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
-        } else {
+        if (!await recoverSelectionChangedError(e, selected, version, () => generation.current === token)) {
           await refreshPlans(selected, version);
           if (generation.current === token) setError(e instanceof Error ? e.message : String(e));
         }
@@ -317,10 +309,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       const next = await api.selectStructureDraft(projectId, draft.project.id);
       setPreview(null); setWorkspace(next); setAddress(next.activeProjectId);
     } catch (e) {
-      if (isSelectionChanged(e)) {
-        try { const { message } = await handleSelectionChanged(scope); setError(message); }
-        catch (readError) { setError(`方案版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
-      } else {
+      if (!await recoverSelectionChangedError(e, scope, undefined, () => true, '方案版本已变化，重新读取失败：')) {
         setError(e instanceof Error ? e.message : String(e));
       }
     }
@@ -342,6 +331,17 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   const usablePlans = (plans?.plans ?? []).filter(plan => isSavedStructurePlanUsable(plans, plan.id));
   const usableShown = shown.filter(plan => isSavedStructurePlanUsable(plans, plan.id));
   const selectedIds = selectedStructurePlanIds(usablePlans, selectedPlans);
+  const shownSelectedCount = usableShown.filter(plan => selectedIds.includes(plan.id)).length;
+  const allShownSelected = usableShown.length > 0 && shownSelectedCount === usableShown.length;
+  const someShownSelected = shownSelectedCount > 0 && !allShownSelected;
+  const selectAllRef = React.useRef<HTMLInputElement>(null);
+  React.useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = someShownSelected;
+  }, [someShownSelected]);
+  const rulesShortTag = (plans?.currentRulesVersion ?? '').replace(/^ai-structure-plans-/, '');
+  const missingOpeningsCount = plans?.coverage?.openingCovered != null
+    ? Math.max(0, plans.coverage.total - plans.coverage.openingCovered)
+    : (plans?.coverage?.remainingIds.length ?? 0);
   const exportSelected = async (options: StructureBatchExportOptions) => {
     if (!scope || !plans?.taskKey || !selectedIds.length || selectedIds.some(id => !isSavedStructurePlanUsable(plans, id)) || switchLock.current) throw new Error('请等待保存完成后，重新勾选已保存的方案');
     switchLock.current = true; setSwitching(true); setBatchPreparing(true); setError('');
@@ -408,37 +408,57 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     {!workspace && <div className="p-6 text-[13px]">正在读取工程与个人草稿…</div>}
     <aside aria-label={localPlans ? '本机结构方案' : '公共结构方案'} className={`fixed z-40 flex flex-col rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] text-[var(--text)] shadow-lg transition-all duration-200 ${plansVisible ? 'opacity-100' : 'pointer-events-none translate-x-4 opacity-0'}`} style={{ top: 40, right: 8, bottom: 8, width: 334 }} aria-hidden={!plansVisible} inert={!plansVisible}>
       <div className="flex items-center gap-2 border-b border-[var(--border)] p-3"><ListVideo size={16} /><strong className="flex-1 text-[13px]">{planTitle}</strong><button aria-label="收起方案" className={button} onClick={() => setPlansOpen(false)}><X size={14} /></button></div>
-      <div className="border-b border-[var(--border)] p-3 text-[12px]">
-        {workspace && workspace.drafts.length > 0 ? <div className="flex items-center gap-1"><span className="shrink-0 text-[11px] text-[var(--text-muted)]">当前编辑</span><select aria-label="我的独立草稿" className="min-w-0 flex-1 rounded bg-[var(--surface)] p-1" value={active} disabled={switching} onChange={e => void switchTo(e.target.value)}><option value={projectId}>已有成片</option>{workspace.drafts.map(draft => <option key={draft.projectId} value={draft.projectId}>{structureDraftLabel(draft.planId, plans?.plans ?? [])}</option>)}</select>{activeDraft && <button className={button} disabled={switching} onClick={() => void switchTo(null)}>返回已有成片</button>}</div> : <p className="text-[11px] text-[var(--text-muted)]">当前编辑：已有成片</p>}
+      <div className="border-b border-[var(--border)] px-3 py-2 text-[12px]">
+        {workspace && workspace.drafts.length > 0 ? <div className="flex items-center gap-1.5"><span className="shrink-0 text-[11px] text-[var(--text-muted)]">当前编辑</span><select aria-label="我的独立草稿" className="min-w-0 flex-1 rounded bg-[var(--surface)] p-1" value={active} disabled={switching} onChange={e => void switchTo(e.target.value)}><option value={projectId}>已有成片</option>{workspace.drafts.map(draft => <option key={draft.projectId} value={draft.projectId}>{structureDraftLabel(draft.planId, plans?.plans ?? [])}</option>)}</select></div> : <p className="text-[11px] text-[var(--text-muted)]">当前编辑：已有成片</p>}
       </div>
-      <div className="p-3 text-[12px]">
+      <div className="px-3 py-2 text-[12px]">
         {!scope ? <p>先在左侧选择一次商品讲解</p> : <>
-          {plans?.status === 'unavailable' && <p role="alert" className="mt-2 text-[var(--warn)]">暂时不能拼结构：{plans.issues?.[0]?.message ?? '当前话术信息不足，请核对已有分析'}</p>}
-          <p className="font-medium" role="status">{readingPlans ? '正在读取已有方案…' : `${groups.length} 个开头 · ${plans?.plans.length ?? 0} 条方案`}</p>
-          {plans?.coverage && <div role="status" aria-label="开头覆盖进度" className="mt-1 text-[11px] text-[var(--text-muted)] animate-in fade-in duration-150">{['ai-structure-plans-v5', 'ai-structure-plans-v6', 'ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9', 'ai-structure-plans-v10'].includes(plans.version ?? '') ? <><p>本轮已处理 {plans.coverage.total - plans.coverage.remainingIds.length}/{plans.coverage.total} 个开头</p>{!!plans.coverage.remainingIds.length && <p className="mt-1">待补充 {plans.coverage.remainingIds.length} 个开头</p>}{plans.coverage.openingCovered != null && plans.coverage.openingCovered < plans.coverage.total && <p className="mt-1">其中 {plans.coverage.total - plans.coverage.openingCovered} 个开头暂未生成可用方案</p>}</> : <><p>开头已覆盖 {plans.coverage.covered}/{plans.coverage.total}</p>{plans.coverage.remainingIds.length > 0 ? <p className="mt-1">还有 {plans.coverage.remainingIds.length} 个开头未生成有效方案</p> : plans.coverage.total > 0 && <p className="mt-1">全部可用开头已有有效方案</p>}</>}</div>}
+          {plans?.status === 'unavailable' && <p role="alert" className="mb-1.5 text-[var(--warn)]">暂时不能拼结构：{plans.issues?.[0]?.message ?? '当前话术信息不足，请在左侧商品卡点「分析」或点击「版本」徽标核对历史版本'}</p>}
+          <div className="flex items-center gap-2">
+            <div role="status" aria-label="开头覆盖进度" className="min-w-0 flex-1 truncate text-[12px] font-medium">
+              {readingPlans ? '正在读取已有方案…' : <>
+                {groups.length} 个开头 · {plans?.plans.length ?? 0} 条方案
+                {plans?.coverage && (plans.coverage.remainingIds.length > 0
+                  ? <span className="ml-1 font-normal text-[var(--warn)]">· 待补 {plans.coverage.remainingIds.length} 个开头</span>
+                  : plans.coverage.openingCovered != null && plans.coverage.openingCovered < plans.coverage.total
+                    ? <span className="ml-1 font-normal text-[var(--warn)]">· {plans.coverage.total - plans.coverage.openingCovered} 个开头无可用方案</span>
+                    : null)}
+              </>}
+            </div>
+            <button type="button" className={`${button} flex h-7 w-7 shrink-0 items-center justify-center p-0`} disabled={working} aria-label="刷新读取" title="刷新读取" onClick={() => void refreshPlans(scope)}>
+              <RefreshCw size={13} className={readingPlans ? 'animate-spin' : ''} />
+            </button>
+          </div>
           {needsStructureGeneration(plans) && <button className={`${button} mt-2 w-full border-transparent bg-[var(--accent)] text-[var(--accent-text,#fff)] hover:brightness-110`} disabled={working || switching} onClick={() => void compose(scope)}>{working ? '正在读取…' : plans?.status === 'idle' ? '拼结构' : '继续拼结构'}</button>}
-          {canUpgradeStructureRules(plans) && <button className={`${button} mt-2 w-full`} disabled={working || switching} onClick={() => void requestLatestRules()}>按当前规则重拼</button>}
-          {canFillMissingOpenings(plans) && <button className={`${button} mt-2 w-full`} disabled={working || switching} onClick={() => void requestMissingOpenings()}>补充未出方案的开头</button>}
+          {(canUpgradeStructureRules(plans) || canFillMissingOpenings(plans)) && <div className="mt-2 flex flex-wrap gap-1.5">
+            {canUpgradeStructureRules(plans) && <button type="button" className="inline-flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[11px] text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40" disabled={working || switching} onClick={() => void requestLatestRules()}>按当前规则重拼{rulesShortTag ? `（${rulesShortTag}）` : ''}</button>}
+            {canFillMissingOpenings(plans) && <button type="button" className="inline-flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[11px] text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40" disabled={working || switching} onClick={() => void requestMissingOpenings()}>补充未出方案的开头{missingOpeningsCount > 0 ? `（${missingOpeningsCount} 个）` : ''}</button>}
+          </div>}
           {plans?.status === 'busy' && <p className="mt-2">公共任务正在处理或等待恢复，未重复生成</p>}
           {plans?.status === 'running' && <p className="mt-2 text-[var(--text-muted)]">AI 正在拼结构，返回后自动保存；切换或重开只读取进度，不重复发送</p>}
           {plans?.status === 'failed' && <p role="alert" className="mt-2 text-[var(--warn)]">本次生成失败，已有方案已保留</p>}
-          {plans?.status === 'failed' && plans.recoverable && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.recoverStructurePlans(projectId, selected, version); if (token === generation.current) acceptPlans(next, version); } catch (e) { if (token === generation.current) { if (isSelectionChanged(e)) { try { const { message } = await handleSelectionChanged(selected, version); if (token === generation.current) setError(message); } catch (err) { if (token === generation.current) setError(String(err)); } } else setError(String(e)); } } finally { if (token === generation.current) setWorking(false); } }}>恢复已保存返回</button>}
-          {plans?.status === 'failed' && plans.retryable && plans.taskKey && <button className={`${button} mt-2 ml-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.retryStructurePlans(projectId, selected, plans.taskKey!, version); if (token === generation.current) { acceptPlans(next, version); if (next.confirmation?.retry) setConfirmation({ scope: selected, plan: next.confirmation }); } } catch (e) { if (token === generation.current) { if (isSelectionChanged(e)) { try { const { message } = await handleSelectionChanged(selected, version); if (token === generation.current) setError(message); } catch (err) { if (token === generation.current) setError(String(err)); } } else setError(String(e)); } } finally { if (token === generation.current) setWorking(false); } }}>重试失败批次</button>}
+          {plans?.status === 'failed' && plans.recoverable && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.recoverStructurePlans(projectId, selected, version); if (token === generation.current) acceptPlans(next, version); } catch (e) { if (token === generation.current && !await recoverSelectionChangedError(e, selected, version, () => token === generation.current)) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>恢复已保存返回</button>}
+          {plans?.status === 'failed' && plans.retryable && plans.taskKey && <button className={`${button} mt-2 ml-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.retryStructurePlans(projectId, selected, plans.taskKey!, version); if (token === generation.current) { acceptPlans(next, version); if (next.confirmation?.retry) setConfirmation({ scope: selected, plan: next.confirmation }); } } catch (e) { if (token === generation.current && !await recoverSelectionChangedError(e, selected, version, () => token === generation.current)) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>重试失败批次</button>}
           {plans?.status === 'publish-pending' && <p className="mt-2 text-[var(--warn)]">本机结果已保留，公共保存尚未完成；补存只保存已有结果</p>}
           {plans?.status === 'publish-pending' && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, token = ++generation.current; setWorking(true); try { await api.publishStructurePlans(projectId, selected.sourceId, plans.taskKey!); if (token === generation.current) await refreshPlans(selected); } catch (e) { if (token === generation.current) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>补存已有公共结果</button>}
         </>}
         {error && <p role="alert" className="mt-2 text-[var(--warn)]">{error}</p>}
         {(error || ['failed', 'unavailable', 'publish-pending'].includes(plans?.status ?? '')) && <button className={`${button} mt-2`} onClick={() => requestFeedback([error || '结构方案未完成', ...(plans?.issues ?? []).map(issue => issue.message)].join('\n'), 'structure')}>反馈问题</button>}
-        {scope && <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-          <span>{plans?.plans.length && plans.plans.every(plan => plan.speed === 1) ? '原速 · 保留完整表达' : '1.3 倍速 · 30～40 秒'}</span>
-          <button className={button} disabled={working} onClick={() => void refreshPlans(scope)}>刷新读取</button>
-        </div>}
         {openingTypes.length > 1 && <select aria-label="按开头类型筛选" className="mt-2 w-full rounded bg-[var(--surface)] p-1 transition" value={openingTypeFilter} onChange={event => setOpeningTypeFilter(event.target.value)}><option value="">全部开头 · {groups.length} 组</option>{openingTypes.map(type => <option key={type} value={type}>{type} · {groups.filter(group => structurePlanCard(group.plans[0]!).openingType === type).length} 组</option>)}</select>}
       </div>
-      {!!plans?.plans.length && <div className="flex shrink-0 items-center gap-2 px-3 pb-2 text-[11px]">
-        <button className={button} disabled={switching || !usablePlans.length} onClick={() => setSelectedPlans(new Set(usablePlans.map(plan => plan.id)))}>全选全部方案</button>
-        {openingTypeFilter && <button className={button} disabled={switching || !usableShown.length} onClick={() => setSelectedPlans(previous => new Set([...previous, ...usableShown.map(plan => plan.id)]))}>全选筛选结果</button>}
-        <button className={button} disabled={switching || !selectedIds.length} onClick={() => setSelectedPlans(new Set())}>清空选择</button>
+      {!!plans?.plans.length && <div className="flex shrink-0 items-center justify-between gap-2 px-3 pb-2 text-[11px]">
+        <label className="flex cursor-pointer items-center gap-2 text-[var(--text-muted)] transition hover:text-[var(--text)]">
+          <input ref={selectAllRef} type="checkbox" aria-label="全选方案" className="h-3.5 w-3.5 accent-[var(--accent)]" disabled={switching || !usableShown.length} checked={allShownSelected} onChange={() => {
+            if (allShownSelected) {
+              const removeIds = new Set(usableShown.map(plan => plan.id));
+              setSelectedPlans(previous => new Set([...previous].filter(id => !removeIds.has(id))));
+            } else {
+              setSelectedPlans(previous => new Set([...previous, ...usableShown.map(plan => plan.id)]));
+            }
+          }} />
+          <span>{openingTypeFilter ? `全选筛选结果（${usableShown.length}）` : `全选全部方案（${usablePlans.length}）`}</span>
+        </label>
+        {selectedIds.length > 0 && <span className="tabular-nums text-[var(--accent)]">已选 {selectedIds.length}</span>}
       </div>}
       <div ref={listContainer} className="min-h-0 flex-1 px-3 pb-3">
         <VirtualList label="结构方案列表" items={rows} itemKey={row => row.key} estimateHeight={row => row.kind === 'opening' ? 62 : 190} gap={8} maxHeight={listHeight} renderItem={row => {
@@ -471,10 +491,8 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           </article>;
         }} />
       </div>
-      <div className="shrink-0 border-t border-[var(--border)] p-3 text-[11px]">
-        <p aria-live="polite" className="mb-2">已选 {selectedIds.length} 条</p>
-        <p className="text-[var(--text-muted)]">{batchPreparing ? '正在保存并固定版本…' : '勾选或全选后，点击右上角「导出」命名并导出'}</p>
-        <p className="mt-1 text-[var(--text-muted)]">优先使用个人草稿 · 可分别导出或合并到一个工程</p>
+      <div className="shrink-0 border-t border-[var(--border)] px-3 py-2 text-[11px] text-[var(--text-muted)]" aria-live="polite">
+        {batchPreparing ? `正在保存并固定已选 ${selectedIds.length} 条方案版本…` : `已选 ${selectedIds.length} 条 · 优先用个人草稿，点右上角「导出」`}
       </div>
       <StructureExportBatches projectId={projectId} revision={batchRevision} />
     </aside>

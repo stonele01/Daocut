@@ -1,25 +1,31 @@
 import { readFile } from 'node:fs/promises';
 import { providersFile as defaultProvidersFile, providerKey } from './keys.mjs';
 import { transcribeProductSource } from './product-transcription.mjs';
-import doubao from './providers/doubao.mjs';
-import { serviceUrl } from './providers/common.mjs';
+import doubao, { DOUBAO_FLASH_ENDPOINT, DOUBAO_STANDARD_QUERY_ENDPOINT, DOUBAO_STANDARD_SUBMIT_ENDPOINT, resolveDoubaoAsrConfig } from './providers/doubao.mjs';
 import { DEEPSEEK_TEXT_POLICY, DEEPSEEK_COMPOSITION_POLICY } from './text-structure.mjs';
 export { createDeepSeekTextClient } from './text-structure.mjs';
 
-const ENDPOINT = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash';
-const transcriptionInfo = { provider: 'doubao', name: '豆包录音转写', endpoint: ENDPOINT, model: 'volc.bigasr.auc_turbo' };
+const defaultInfo = (config) => ({ provider: 'doubao', name: '豆包录音转写', endpoint: config.endpoint, model: config.model, mode: config.mode });
 
 /** Normal desktop wiring. Construction and inspection never submit a service request. */
-export function createDesktopAnalysisServices({ textBridge, providersFile = defaultProvidersFile, env = process.env, readAudio, runProvider, mediaReview, visualReview } = {}) {
+export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSettings, providersFile = defaultProvidersFile, env = process.env, readAudio, runProvider, mediaReview, visualReview } = {}) {
   async function audioConfig() {
     let settings;
     try { settings = JSON.parse(await readFile(typeof providersFile === 'function' ? providersFile() : providersFile, 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw new Error('转写设置无法读取'); settings = {}; }
     // Same key precedence/off semantics as Providers, without readSettings' permission changes.
     settings = { ...settings, keys: settings.keys ?? {}, off: settings.off ?? [] };
+    const companySettings = typeof getCompanyAsrSettings === 'function' ? await getCompanyAsrSettings().catch(() => null) : null;
+    const useCompany = companySettings && (companySettings.updatedAt || companySettings.doubaoAsrMode === 'standard');
+    const asrConfig = resolveDoubaoAsrConfig(useCompany
+      ? { mode: companySettings.doubaoAsrMode, resourceId: companySettings.doubaoAsrResourceId }
+      : settings.asrOptions ?? {});
     const key = providerKey(doubao, settings, env)?.key;
-    const enabled = settings.use?.asr === 'doubao' && !!key && (runProvider || serviceUrl('DOUBAO', ENDPOINT) === ENDPOINT);
-    return { info: { ...transcriptionInfo, enabled: !!enabled, ...(!enabled ? { error: '请在设置的服务中选择豆包转写并配置密钥' } : {}) }, key };
+    const officialUrls = asrConfig.mode === 'standard'
+      ? asrConfig.submitEndpoint === DOUBAO_STANDARD_SUBMIT_ENDPOINT && asrConfig.queryEndpoint === DOUBAO_STANDARD_QUERY_ENDPOINT
+      : asrConfig.endpoint === DOUBAO_FLASH_ENDPOINT;
+    const enabled = settings.use?.asr === 'doubao' && !!key && (runProvider || officialUrls);
+    return { info: { ...defaultInfo(asrConfig), enabled: !!enabled, ...(!enabled ? { error: '请在设置的服务中选择豆包转写并配置密钥' } : {}) }, key, asrConfig };
   }
   const publicText = async () => await textBridge({ operation: 'public-config' });
   const identity = (config, purpose) => config ? { provider: 'deepseek', endpoint: `${config.baseUrl.replace(/\/$/, '')}/responses`, model: config.model, ...(purpose === 'curated-composition' ? DEEPSEEK_COMPOSITION_POLICY : DEEPSEEK_TEXT_POLICY), configurationId: config.id } : null;
@@ -39,11 +45,20 @@ export function createDesktopAnalysisServices({ textBridge, providersFile = defa
     const check = async () => {
       const current = await audioConfig();
       if (!current.info.enabled || (options.expectedService && ['provider', 'model', 'endpoint'].some(field => options.expectedService[field] !== current.info[field]))) throw Object.assign(new Error('转写服务配置已变化，音频未发送'), { code: 'ASR_NOT_SUBMITTED', reason: 'configuration' });
-      return current.key;
+      return current;
     };
-    await check();
-    return transcribeProductSource(root, source, { retryUncertain: options.retryUncertain === true, getKey: check, onProgress: options.onProgress,
-      ...(readAudio ? { readAudio } : {}), runProvider: async (...args) => { await check(); return (runProvider ?? doubao.run.bind(doubao))(...args); } });
+    const initial = await check();
+    return transcribeProductSource(root, source, {
+      retryUncertain: options.retryUncertain === true,
+      asrConfig: initial.asrConfig,
+      getKey: async () => (await check()).key,
+      onProgress: options.onProgress,
+      ...(readAudio ? { readAudio } : {}),
+      runProvider: async (...args) => {
+        const current = await check();
+        return (runProvider ?? doubao.run.bind(doubao))(args[0], { ...args[1], asrConfig: current.asrConfig }, args[2]);
+      },
+    });
   };
   return {
     sharedAnalysis: { coordinate: (action, body) => textBridge({ operation: 'shared-coordinate', action, body }) },
@@ -51,7 +66,7 @@ export function createDesktopAnalysisServices({ textBridge, providersFile = defa
     // visual evidence remains readable; an injected adapter is for legacy callers.
     liveAnalysis: { transcribe, modelClient, mediaReview, ...(visualReview ? { visualReview } : {}) }, productDiscovery: { modelClient }, requireAnalysisPlan: true,
     analysisServices: async () => {
-      const [audio, text] = await Promise.all([audioConfig().catch(() => ({ info: { ...transcriptionInfo, enabled: false, error: '转写设置无法读取' } })), publicText()]);
+      const [audio, text] = await Promise.all([audioConfig().catch(() => ({ info: { ...defaultInfo(resolveDoubaoAsrConfig()), enabled: false, error: '转写设置无法读取' } })), publicText()]);
       return { transcription: audio.info, text: text ? { ...identity(text), name: 'DeepSeek 文字分析', enabled: true, configId: text.id, ...(text.pricing ? { pricing: text.pricing } : {}) } : { provider: 'deepseek', name: 'DeepSeek 文字分析', enabled: false, error: '请在模型设置中选择一个直播文字分析模型（多个模型时需明确选择）' } };
     },
   };

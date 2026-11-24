@@ -1,8 +1,9 @@
 /** Freeze selected structure edits before any large-media copy or queued export starts. */
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { filmHtml, readFilmFile } from '../../src/film-doc.mjs';
 import { inspectMediaReference, mediaContentHash, SAMPLED_MEDIA_IDENTITY } from '../../src/shared-media-reference.mjs';
 import { readable } from './files.mjs';
@@ -21,8 +22,31 @@ const inside = (root, path) => { const back = relative(resolve(root), resolve(pa
 const safeAsset = value => typeof value === 'string' && value.startsWith('assets/') && !/[\\:\0]/.test(value) && value.split('/').every(part => part && part !== '.' && part !== '..' && !part.startsWith('.'));
 const identity = info => ({ size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, ino: info.ino, dev: info.dev });
 const sameIdentity = (left, right) => ['size', 'mtimeMs', 'ctimeMs', 'ino', 'dev'].every(key => left[key] === right[key]);
+const abortError = () => Object.assign(new Error('已取消'), { name: 'AbortError', code: 'ABORT_ERR' });
+const checkAborted = signal => { if (signal?.aborted) throw abortError(); };
 const optional = async path => fs.lstat(path).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-const fileHash = async path => { const h = createHash('sha256'); for await (const part of createReadStream(path)) h.update(part); return h.digest('hex'); };
+const fileHash = async (path, signal) => {
+  checkAborted(signal);
+  const h = createHash('sha256');
+  try {
+    for await (const part of createReadStream(path, signal ? { signal } : undefined)) {
+      checkAborted(signal);
+      h.update(part);
+    }
+  } catch (error) {
+    if (error?.name === 'AbortError' || signal?.aborted) throw abortError();
+    throw error;
+  }
+  return h.digest('hex');
+};
+async function copyFileAbortable(src, dest, signal) {
+  checkAborted(signal);
+  if (!signal) { await fs.copyFile(src, dest, constants.COPYFILE_EXCL); return; }
+  await pipeline(createReadStream(src, { signal }), createWriteStream(dest, { flags: 'wx' }), { signal }).catch((error) => {
+    if (error?.name === 'AbortError' || signal.aborted) throw abortError();
+    throw error;
+  });
+}
 
 function publicFilm(plan, analysis, parentFilm) {
   if (!plan?.id || !Array.isArray(plan.clips) || !plan.clips.length || ![1, 1.3].includes(plan.speed)) fail('公共方案缺少完整片段或播放速度无效');
@@ -134,22 +158,29 @@ export async function captureStructureExport(project, { plan, itemRoot }) {
   } finally { if (inside(dirname(output), stage)) await fs.rm(stage, { recursive: true, force: true }); }
 }
 
-async function validateSnapshot(snapshot) {
+async function validateSnapshot(snapshot, signal) {
+  checkAborted(signal);
   if (!snapshot || ![1, 2].includes(snapshot.version) || !isAbsolute(snapshot.root) || !/^[a-f0-9]{64}$/.test(snapshot.revision ?? '')) fail('导出快照身份无效');
   const stored = JSON.parse(await fs.readFile(join(snapshot.root, SNAPSHOT), 'utf8'));
   const captured = { ...snapshot }; delete captured.frozenMedia;
   if (JSON.stringify(stored) !== JSON.stringify(captured)) fail('导出快照记录已变化');
-  for (const file of snapshot.files) if (!inside(snapshot.root, join(snapshot.root, file.path)) || hash(await fs.readFile(join(snapshot.root, file.path))) !== file.sha256) fail('导出快照内容已变化，未使用新的修改');
+  for (const file of snapshot.files) {
+    checkAborted(signal);
+    if (!inside(snapshot.root, join(snapshot.root, file.path)) || hash(await fs.readFile(join(snapshot.root, file.path))) !== file.sha256) fail('导出快照内容已变化，未使用新的修改');
+  }
 }
 
-async function frozenMedia(source, mediaRoot) {
+async function frozenMedia(source, mediaRoot, signal) {
   const check = async () => {
+    checkAborted(signal);
     const info = await fs.stat(source.sourcePath);
     if (!info.isFile() || !sameIdentity(identity(info), source.identity)) fail(`原片在排队期间发生变化：${source.assetPath}`);
   };
   await check();
   const verify = async (path, sha256) => {
-    const expected = source.sha256 && !source.identityKind ? source.sha256 : await fileHash(source.sourcePath);
+    checkAborted(signal);
+    const expected = source.sha256 && !source.identityKind ? source.sha256 : await fileHash(source.sourcePath, signal);
+    checkAborted(signal);
     if (sha256 !== expected || (source.identityKind && await mediaContentHash(path, { identityKind: source.identityKind }) !== source.sha256)) fail(`原片内容与保存的身份不一致：${source.assetPath}`);
     await check();
   };
@@ -157,10 +188,11 @@ async function frozenMedia(source, mediaRoot) {
   const existing = await optional(target);
   if (existing) {
     if (!existing.isFile() || existing.isSymbolicLink() || existing.size !== source.identity.size) fail('已冻结素材发生变化');
-    const sha256 = await fileHash(target);
+    const sha256 = await fileHash(target, signal);
     await verify(target, sha256);
     return { path: target, sha256, identity: identity(await fs.stat(target)) };
   }
+  checkAborted(signal);
   const space = await fs.statfs(mediaRoot), available = Number(space.bavail) * Number(space.bsize);
   if (available < source.identity.size) {
     const gb = bytes => (bytes / 1e9).toFixed(2);
@@ -168,34 +200,40 @@ async function frozenMedia(source, mediaRoot) {
   }
   const part = `${target}.copying-${randomUUID()}`;
   try {
-    await fs.copyFile(source.sourcePath, part, constants.COPYFILE_EXCL);
-    const copied = await fs.stat(part), sha256 = await fileHash(part);
+    await copyFileAbortable(source.sourcePath, part, signal);
+    checkAborted(signal);
+    const copied = await fs.stat(part), sha256 = await fileHash(part, signal);
     await check();
     if (copied.size !== source.identity.size) fail(`原片内容与保存的身份不一致：${source.assetPath}`);
     await verify(part, sha256);
+    checkAborted(signal);
     await fs.rename(part, target);
     return { path: target, sha256, identity: identity(await fs.stat(target)) };
   } finally { await fs.rm(part, { force: true }); }
 }
 
 /** Materialize persistent media once per batch; hard links always point at our copy, never an original. */
-export async function materializeStructureExport(snapshot, { mediaRoot, mediaCache = new Map() }) {
-  await validateSnapshot(snapshot);
-  if (snapshot.version === 2) return materializeSelectedMedia(snapshot, { mediaRoot, mediaCache, validateSnapshot });
+export async function materializeStructureExport(snapshot, { mediaRoot, mediaCache = new Map(), signal, onProgress, encodeTimeoutMs }) {
+  checkAborted(signal);
+  await validateSnapshot(snapshot, signal);
+  if (snapshot.version === 2) return materializeSelectedMedia(snapshot, { mediaRoot, mediaCache, validateSnapshot, signal, onProgress, encodeTimeoutMs });
   const root = resolve(mediaRoot); await fs.mkdir(root, { recursive: true });
   const frozen = [];
   for (const source of snapshot.media) {
+    checkAborted(signal);
     if (!safeAsset(source.assetPath) || !STATIC_MEDIA.test(source.assetPath) || !isAbsolute(source.sourcePath)) fail('导出素材引用无效');
     const info = await fs.stat(source.sourcePath);
     if (!sameIdentity(identity(info), source.identity)) fail(`原片在排队期间发生变化：${source.assetPath}`);
     const key = JSON.stringify([root, source.sourcePath, source.identity, source.sha256, source.identityKind]);
     let work = mediaCache.get(key);
     if (!work) {
-      work = frozenMedia(source, root); mediaCache.set(key, work);
+      work = frozenMedia(source, root, signal); mediaCache.set(key, work);
       // Keep ENOSPC for this batch; an explicit retry creates a fresh cache.
       void work.catch(error => { if (error.code !== 'ENOSPC' && mediaCache.get(key) === work) mediaCache.delete(key); });
     }
-    const copied = await work, output = join(snapshot.root, source.assetPath), cacheInfo = await fs.stat(copied.path);
+    const copied = await work;
+    checkAborted(signal);
+    const output = join(snapshot.root, source.assetPath), cacheInfo = await fs.stat(copied.path);
     // Linking changes ctime, but must never change the copied file's identity, size or contents timestamp.
     if (['size', 'mtimeMs', 'ino', 'dev'].some(key => cacheInfo[key] !== copied.identity[key]) || (source.sha256 && !source.identityKind && source.sha256 !== copied.sha256)) fail('已冻结素材发生变化或与原片身份不一致');
     await fs.mkdir(dirname(output), { recursive: true });
@@ -208,6 +246,6 @@ export async function materializeStructureExport(snapshot, { mediaRoot, mediaCac
     }
     frozen.push({ assetPath: source.assetPath, sha256: copied.sha256, path: output });
   }
-  await validateSnapshot(snapshot);
+  await validateSnapshot(snapshot, signal);
   return { ...snapshot, frozenMedia: frozen };
 }

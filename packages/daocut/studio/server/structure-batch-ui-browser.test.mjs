@@ -126,20 +126,20 @@ test('batch UI exports only explicit checked plans and flushes private saves bef
     await dialog.waitFor();
     assert.equal(await dialog.getByText('已选 0 条方案', { exact: true }).count(), 0, 'no selection preserves the ordinary export dialog');
     await dialog.getByRole('button', { name: '关闭', exact: true }).click();
-    assert.equal(await panel.getByText('已选 0 条', { exact: true }).count(), 1);
+    assert.equal(await panel.getByText(/^已选 0 条/).count(), 1);
     const initialRendered = await panel.locator('[data-structure-plan]').count();
     assert.ok(initialRendered > 0 && initialRendered < 30, `256 plans must virtualize; rendered ${initialRendered}`);
     assert.equal(batchRequests.length, 0);
-    await panel.getByRole('button', { name: '全选全部方案', exact: true }).click();
-    await panel.getByText('已选 256 条', { exact: true }).waitFor();
+    await panel.getByRole('checkbox', { name: '全选方案', exact: true }).check();
+    await panel.getByText(/^已选 256 条/).waitFor();
     assert.equal(batchRequests.length, 0, 'select-all alone must not export');
     await exportButton.click();
     await dialog.getByText('已选 256 条方案', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: '关闭', exact: true }).click();
-    await panel.getByText('已选 256 条', { exact: true }).waitFor();
+    await panel.getByText(/^已选 256 条/).waitFor();
     assert.equal(batchRequests.length, 0, 'closing the dialog preserves selection without exporting');
-    await panel.getByRole('button', { name: '清空选择', exact: true }).click();
-    await panel.getByText('已选 0 条', { exact: true }).waitFor();
+    await panel.getByRole('checkbox', { name: '全选方案', exact: true }).uncheck();
+    await panel.getByText(/^已选 0 条/).waitFor();
 
     await first.getByRole('checkbox', { name: '选择方案 1 导出', exact: true }).check();
     await first.getByRole('button', { name: '预览方案 1', exact: true }).click();
@@ -148,7 +148,7 @@ test('batch UI exports only explicit checked plans and flushes private saves bef
     await virtualList.evaluate(element => { element.scrollTop = element.scrollHeight; });
     const last = panel.locator('[data-structure-plan="batch-ui-plan-256"]'); await last.waitFor();
     await last.getByRole('checkbox', { name: '选择方案 256 导出', exact: true }).check();
-    await panel.getByText('已选 2 条', { exact: true }).waitFor();
+    await panel.getByText(/^已选 2 条/).waitFor();
     assert.ok(await panel.locator('[data-structure-plan]').count() < 30);
     await exportButton.click();
     await dialog.getByText('已选 2 条方案', { exact: true }).waitFor();
@@ -165,7 +165,7 @@ test('batch UI exports only explicit checked plans and flushes private saves bef
     await dialog.getByText('随行杯测试_方案001', { exact: true }).waitFor();
     await dialog.getByText('随行杯测试_方案256', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: '批量导出 2 份剪映草稿', exact: true }).click();
-    await page.waitForFunction(() => [...document.querySelectorAll('aside[aria-label="公共结构方案"] p')].some(x => x.textContent === '已选 0 条'));
+    await page.waitForFunction(() => [...document.querySelectorAll('aside[aria-label="公共结构方案"] [aria-live="polite"]')].some(x => x.textContent?.startsWith('已选 0 条')));
     assert.equal(batchRequests.length, 1);
     assert.deepEqual(batchRequests[0].body.planIds, ['batch-ui-plan-1', 'batch-ui-plan-256']);
     assert.equal(batchRequests[0].path, `/api/projects/${project.id}/structure-exports`);
@@ -199,7 +199,7 @@ test('batch UI exports only explicit checked plans and flushes private saves bef
     assert.equal(await page.locator('[data-active-structure-draft]').getAttribute('data-active-structure-draft'), draft.project.id);
     assert.equal(await first.getByRole('checkbox').isChecked(), true, 'selection survives a failed save');
     rejectStyleSave = false; await dialog.getByRole('button', { name: '批量导出 1 份剪映草稿', exact: true }).click();
-    await panel.getByText('已选 0 条', { exact: true }).waitFor();
+    await panel.getByText(/^已选 0 条/).waitFor();
     assert.equal(batchRequests.length, 2); assert.deepEqual(batchRequests[1].body.planIds, ['batch-ui-plan-1']);
     assert.equal(batchRequests[1].path, `/api/projects/${project.id}/structure-exports`, 'private timeline still submits its parent batch');
     await panel.getByRole('button', { name: '打开文件夹', exact: true }).first().click();

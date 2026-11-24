@@ -9,16 +9,18 @@ import { ProductSharedVersions } from './ProductSharedVersions';
 const button = 'rounded border border-[var(--border)] px-2 py-1 text-[11px] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40';
 
 /** Transcription stops after saving text; product discovery is a separate explicit action. */
-export function ProductPreparation({ wholeVideoAction, projectId, source, onReady, refreshKey = 0, reviewRequest = 0, onLocate, primaryAction = true }: {
+export function ProductPreparation({ wholeVideoAction, projectId, source, onReady, refreshKey = 0, reviewRequest = 0, onLocate, primaryAction = true, externalStatus, hideVersions = false }: {
   projectId: string; source: ProductAnalysis['sources'][number]; onReady: () => Promise<void>; refreshKey?: number | string; reviewRequest?: number;
   onLocate: (sourceId: string, ms: number, candidateId?: string, play?: boolean) => void;
   primaryAction?: boolean; wholeVideoAction?: (sourceId: string) => React.ReactNode;
+  externalStatus?: ProductWorkflowStatus | null; hideVersions?: boolean;
 }) {
-  const [state, setState] = React.useState<ProductWorkflowStatus | null>(null);
+  const [fetchedState, setFetchedState] = React.useState<ProductWorkflowStatus | null>(null);
+  const [tick, setTick] = React.useState(0);
+  const state = externalStatus !== undefined && tick === 0 ? externalStatus : fetchedState;
   const [error, setError] = React.useState('');
   const [confirm, setConfirm] = React.useState<ProductWorkflowRequest | null>(null);
   const [binding, setBinding] = React.useState(false);
-  const [tick, setTick] = React.useState(0);
   const [publishing, setPublishing] = React.useState(false);
   const [published, setPublished] = React.useState('');
   const refreshed = React.useRef(false);
@@ -29,22 +31,23 @@ export function ProductPreparation({ wholeVideoAction, projectId, source, onRead
     if (previousSource.current === sourceKey) return;
     previousSource.current = sourceKey;
     refreshed.current = false;
-    setState(null); setConfirm(null); setError(''); setPublished('');
+    setFetchedState(null); setConfirm(null); setError(''); setPublished('');
     setBinding(false); setPublishing(false);
   }, [sourceKey]);
   React.useEffect(() => {
+    if (externalStatus !== undefined && tick === 0) return;
     let cancelled = false, timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
       try {
         const next = await api.productWorkflowStatus(projectId, source.id);
         if (cancelled) return;
-        setState(next); setError('');
+        setFetchedState(next); setError('');
         if (next.discoveryReady && !refreshed.current) { refreshed.current = true; await onReadyRef.current(); }
         if (!cancelled && (next.busy || next.shared?.mode === 'busy' || next.transcription.status === 'running' || next.discovery.status === 'running')) timer = setTimeout(load, next.shared?.mode === 'busy' ? 3000 : 1000);
       } catch (reason) { if (!cancelled) setError(String((reason as Error).message ?? reason)); }
     };
     void load(); return () => { cancelled = true; if (timer) clearTimeout(timer); };
-  }, [projectId, source.id, tick, refreshKey]);
+  }, [projectId, source.id, tick, refreshKey, externalStatus !== undefined]);
   const busy = state?.busy || publishing || state?.shared?.mode === 'busy' || state?.transcription.status === 'running' || state?.discovery.status === 'running';
   const publishPending = state?.shared?.mode === 'publish-pending';
   // The original analyst can continue with a complete local correction. Coworkers without it must wait.
@@ -92,7 +95,7 @@ export function ProductPreparation({ wholeVideoAction, projectId, source, onRead
     </>}
     <ExistingAnalysisSharing key={`existing:${projectId}:${source.id}`} projectId={projectId} sourceId={source.id} sourcePath={source.assetPath} durationMs={source.durationMs} refreshKey={`${refreshKey}:${tick}`} onLocate={onLocate} onChanged={async () => { setTick(n => n + 1); await onReadyRef.current(); }} />
     <TranscriptSeamReview key={`${projectId}:${source.id}`} projectId={projectId} sourceId={source.id} refreshKey={`${refreshKey}:${tick}:${state?.transcription.status ?? ''}`} openRequest={reviewRequest} onLocate={onLocate} onSaved={async () => { setTick(n => n + 1); await onReadyRef.current(); }} />
-    <ProductSharedVersions key={`versions:${projectId}:${source.id}`} projectId={projectId} sourceId={source.id} refreshKey={`${refreshKey}:${tick}:${state?.transcription.status ?? ''}`} onChanged={async () => { setTick(n => n + 1); await onReadyRef.current(); }} />
+    {!hideVersions && <ProductSharedVersions key={`versions:${projectId}:${source.id}`} projectId={projectId} sourceId={source.id} refreshKey={`${refreshKey}:${tick}:${state?.transcription.status ?? ''}`} onChanged={async () => { setTick(n => n + 1); await onReadyRef.current(); }} />}
     {confirm && confirm.sourceId === source.id && <ProductWorkflowConfirmation key={`${projectId}:${JSON.stringify(confirm)}`} projectId={projectId} request={confirm} preparingProducts onClose={() => { setConfirm(null); setTick(n => n + 1); }} onDone={async () => { setTick(n => n + 1); await onReadyRef.current(); }} />}
     {error && <p role="alert" className="text-red-400">{error} <button type="button" className={button} onClick={() => setTick(n => n + 1)}>重试读取素材状态</button></p>}
   </section>;
