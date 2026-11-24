@@ -211,7 +211,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     const prompt = known.includes(attempt.prompt) && textStructureCachePrompt(attempt.prompt) === textStructureCachePrompt(version.prompt) ? attempt.prompt : version.prompt;
     return { ...version, prompt };
   }
-  async function view(root, id, requestedIntervalId, requestedProductId, expected) {
+  async function view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments = true } = {}) {
     const { source, analysis: storedAnalysis } = await sourceFor(root, id);
     const scope = frozenScope(source, storedAnalysis, requestedIntervalId, requestedProductId, expected);
     const state = await load(root, id);
@@ -229,8 +229,10 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       readable = true;
       if (transcription.status === 'complete' && (!transcript || state.transcription.sourceFingerprint !== fingerprint || state.transcription.transcriptHash !== transcriptDigest)) Object.assign(transcription, { status: 'idle', error: '素材或字幕已变化，请重新检查转写' });
       if (transcript) {
-        // The chat task only needs status; do not send the full source transcript to it.
-        transcription.segments = scope ? [] : segmentsOf(transcript);
+        // The chat task and polled status omit bulk segments; preserve count for labels.
+        const allSegments = segmentsOf(transcript);
+        transcription.segmentCount = allSegments.length;
+        transcription.segments = scope || !includeSegments ? [] : allSegments;
         if (transcription.status === 'idle' || (!active && transcript.cached === true && transcription.code !== 'ASR_BOUNDARY_REVIEW') || ((transcript.localReconciled || transcript.recoveredFromResponse) && state.transcription.status !== 'running')) {
           transcription.status = 'complete';
           delete transcription.code; delete transcription.error; delete transcription.localReviewRequired; delete transcription.retryBlocked;
@@ -645,7 +647,8 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     if (rest === 'live-analysis' && req.method === 'GET') {
       const params = new URL(req.url, 'http://localhost').searchParams;
       const expected = expectedSelection({ lectureOnly: params.get('lectureOnly') === 'true', ...(params.has('startMs') ? { startMs: Number(params.get('startMs')) } : {}), ...(params.has('endMs') ? { endMs: Number(params.get('endMs')) } : {}) });
-      json(res, 200, await view(root, params.get('sourceId'), params.get('intervalId') ?? undefined, params.get('productId') ?? undefined, expected)); return true;
+      const includeSegments = params.get('segments') !== '0';
+      json(res, 200, await view(root, params.get('sourceId'), params.get('intervalId') ?? undefined, params.get('productId') ?? undefined, expected, { includeSegments })); return true;
     }
     if (rest === 'live-analysis/review-media' && req.method === 'POST') {
       json(res, 200, await reviewMedia(root, await readJson(req))); return true;

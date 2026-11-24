@@ -1,5 +1,33 @@
 # Daocut 当前交接
 
+## 2026-11-24 Phase 1：P0 拼结构死锁全量修复（F1–F9）与 S4/U1 性能优化（`feat/p0-ui-perf-0.2.90`）
+
+- **工作树与基线**：`D:\CodexWork\Daocut\.feat-0290`，分支 `feat/p0-ui-perf-0.2.90`，基于 `4c15d08`（`4c15d08b7bf14238d87b9747046c18b870c44768`）。
+- **核心改动**：
+  - **P0 死锁修复 F1–F9**：
+    - [packages/daocut/studio/server/shared-analysis.mjs](packages/daocut/studio/server/shared-analysis.mjs)：`prepareExisting()` 对远端 `failed`/`uncertain` 暴露 `retryableRemote: true`（F5），对 `allowRetry: true` 下非活动自研 `claimed`/`submitted`/`uncertain` 本地记录返回 `mode: 'retry-required'`（F6）。
+    - [packages/daocut/studio/server/ai-structure-plans.mjs](packages/daocut/studio/server/ai-structure-plans.mjs)：修复中断 `'running'` 变体轮次可显式重试（F1）、`material()` 默认版本跳过 `readError` 并发出非阻塞 `readWarnings`（F3）、非可恢复失败旧轮次不再阻断当前规则升级（F4）、同伴确认重试传递 `confirmation.retry`（F5）、`persistClaimedRound()` 持久化失败回滚轮次并调用 `sharedAnalysis?.fail`（F7）、支持 `fillMissingOpenings` 仅补充 0 方案开头（F8），并移除 `retryOne()` 误拦 `409` 输入不一致报错（F9）。
+    - [packages/daocut/studio/ui/src/lib/structure-workspace.ts](packages/daocut/studio/ui/src/lib/structure-workspace.ts)、[packages/daocut/studio/ui/src/api.ts](packages/daocut/studio/ui/src/api.ts)、[packages/daocut/studio/ui/src/components/StructureWorkspace.tsx](packages/daocut/studio/ui/src/components/StructureWorkspace.tsx)：新增 `canUpgradeStructureRules` /「按当前规则重拼」（F2）与 `canFillMissingOpenings` /「补充未出方案的开头」（F8）。
+  - **S4 转写分句按需懒加载**：
+    - [packages/daocut/studio/server/live-analysis.mjs](packages/daocut/studio/server/live-analysis.mjs) 与 [packages/daocut/studio/server/product-workflow.mjs](packages/daocut/studio/server/product-workflow.mjs) 支持 `segments=0` / `includeSegments: false` 并返回 `segmentCount`。
+    - [packages/daocut/studio/ui/src/components/ProductPanel.tsx](packages/daocut/studio/ui/src/components/ProductPanel.tsx) 与 [packages/daocut/studio/ui/src/components/ProjectView.tsx](packages/daocut/studio/ui/src/components/ProjectView.tsx) 状态轮询仅拉取 `{ segments: false }`；「转写文本」展开时按序号校验按需拉取，且非 `complete` 时清空旧缓存。
+  - **U1 消除 `StructureWorkspace` 轮询重绘**：
+    - `ProjectView` 包装为 `React.memo`，并稳定 `bridge`、`onProjectStable`、`onLeaveStable`。
+    - `StructureWorkspace.tsx` 增加 `planPollKey` 状态去重（含完整 `confirmation`、`currentRulesVersion`、`savedVersions`）、可见性感知轮询（单调 `pollSeq` 丢弃乱序响应，前 4 次不变保持 1s 后平滑退避至 2s/5s）。
+- **回归测试补强**：新增 [packages/daocut/studio/server/phase1-p0-deadlocks.test.mjs](packages/daocut/studio/server/phase1-p0-deadlocks.test.mjs)（F3–F8），并扩展 `ai-structure-variant-workflow.test.mjs`（F1/F9）、`live-analysis.test.mjs` & `product-workflow-server.test.mjs`（S4）、`structure-workspace.test.ts` & `structure-rules-entry-browser.test.mjs`（F2/F8）。
+- **独立只读 Codex MCP 审查（`gpt-5.6-terra`, `cwd: D:\CodexWork\Daocut\.feat-0290`）**：
+  - 初轮指出 2 Medium（`ProductPanel.tsx` 同源重转写缓存失效、`StructureWorkspace.tsx` 可见性切换并发轮询序号保护）+ 2 Low（`planPollKey` 纳入完整 `confirmation`、`structure-rules-entry-browser.test.mjs` 末尾空行），已全部修复并经二次只读复核确认无残留阻塞缺陷。
+- **末次修改后隔离实测（`D:\CodexWork\Daocut\.feat-0290\.tmp\`）**：
+  - `git diff --check HEAD`：退出码 `0`
+  - `npx pnpm@9.15.9 typecheck`：退出码 `0`
+  - `npx pnpm@9.15.9 build`：退出码 `0`
+  - `node --test --test-concurrency=1`（13 个服务端/UI 专项测试文件）：**232/232 通过，0 失败**
+  - `node --test --test-concurrency=1 studio/server/structure-rules-entry-browser.test.mjs`：**6/6 通过，0 失败**
+  - `npm --prefix apps/company-service test`：**46/46 通过，0 失败**
+- **后续待办（Phase 2）**：P1-A（22 条顶栏/状态提示精准化与商品归属命名）与 P1-B/C（左侧栏低频折叠清理、版本切换入口上移及主工作区精简重构），待用户确认后继续推进。
+
+---
+
 ## 2026-11-24 修复 `company-service` 失败任务重试 `SHARED_INPUT_CONFLICT` 死锁（`fix/production-0.2.86`）
 
 - **问题原因**：`apps/company-service/src/shared-analysis.mjs` 的 `retry()` 原先在状态校验前直接调用 `sameInput(row, body.inputHash)`。当某次共享分析/拆品中途终止为 `failed` 或 `uncertain`（无有效结果）后，新版客户端以新 `inputHash` 显式确认重试时会被 `409 SHARED_INPUT_CONFLICT` 拦截，既无法基于旧失败任务发布 `newVersion`，也无法沿原 `taskKey` 重试，形成死锁。

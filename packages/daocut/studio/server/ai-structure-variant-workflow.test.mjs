@@ -116,7 +116,7 @@ test('explicit failed-batch retry preserves history, sends once, and does not re
   assert.equal(f.calls.length, 3);
 });
 
-test('interrupted and legacy failures do not advertise an unsupported paid retry', async t => {
+test('interrupted variant rounds stay passive on read while allowing explicit retry, and legacy failures stay non-retryable', async t => {
   const f = await fixture(t, { seed: false, respond: () => ({ wrong: true }) }), service = f.make();
   await f.generate(service); await service.wait();
   const failed = await service.status(f.root, f.request);
@@ -124,7 +124,7 @@ test('interrupted and legacy failures do not advertise an unsupported paid retry
   saved.rounds.at(-1).status = 'running';
   await writeFile(file, JSON.stringify(saved));
   const interrupted = await f.make().status(f.root, f.request);
-  assert.equal(interrupted.status, 'failed'); assert.equal(interrupted.retryable, false);
+  assert.equal(interrupted.status, 'failed'); assert.equal(interrupted.retryable, true);
   assert.equal(f.calls.length, 1, 'reading an interrupted task never resends it');
   const legacy = await fixture(t), record = structuredClone(legacy.oldRecord);
   record.rounds.at(-1).status = 'failed';
@@ -507,4 +507,72 @@ test('an unfinished shared pass imports an available batch once and leaves the r
   assert.equal(next.confirmation?.openingCount, 4); assert.equal(next.complete, false);
   assert.equal(await readFile(file, 'utf8'), importedBytes); assert.equal(f.calls.length, 0);
   const saved = JSON.parse(importedBytes); assert.equal(saved.rounds.length, 1); assert.equal(saved.pass.number, 1);
+});
+
+test('explicit retry clears an interrupted running variant round without stalling (F1)', async t => {
+  const f = await fixture(t, { count: 2, seed: false, respond: () => ({ wrong: true }) });
+  const service = f.make();
+  await f.generate(service); await service.wait();
+  const interruptedStatus = await service.status(f.root, f.request);
+  const file = join(f.root, '.film/ai-structure-plans', `${interruptedStatus.taskKey}.json`);
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  saved.rounds.at(-1).status = 'running';
+  await writeFile(file, JSON.stringify(saved));
+
+  let attempts = 0;
+  const recovered = f.make({
+    modelClient: async args => {
+      attempts++;
+      const body = JSON.parse(args.input);
+      f.calls.push({ body, system: args.system, input: args.input });
+      return output(body.openingIds.flatMap(id => alternative(body, id).slice(0, 1)));
+    },
+  });
+  const passive = await recovered.status(f.root, f.request);
+  assert.equal(passive.status, 'failed');
+  assert.equal(passive.retryable, true);
+  assert.equal(attempts, 0);
+
+  const req = { ...f.request, taskKey: passive.taskKey };
+  const confirmation = (await recovered.retry(f.root, req)).confirmation;
+  assert.equal(confirmation?.retry, true);
+  await recovered.retry(f.root, { ...req, confirmed: true, confirmationId: confirmation.id });
+  await recovered.wait();
+  const done = await recovered.status(f.root, f.request);
+  assert.equal(done.status, 'complete');
+  assert.equal(done.complete, false);
+  assert.equal(done.plans.length, 1);
+  assert.deepEqual(done.coverage.remainingIds, ['speech-1']);
+  assert.equal(attempts, 1);
+
+  await f.generate(recovered, true); await recovered.wait();
+  const completed = await recovered.status(f.root, f.request);
+  assert.equal(completed.status, 'complete');
+  assert.equal(completed.complete, true);
+  assert.equal(completed.plans.length, 2);
+});
+
+test('explicit retry proceeds when rebuilt request input changed after a failed batch (F9)', async t => {
+  let failOnce = true;
+  const f = await fixture(t, {
+    count: 2,
+    seed: false,
+    respond: body => failOnce ? ({ wrong: true }) : output(body.openingIds.flatMap(id => alternative(body, id).slice(0, 1))),
+  });
+  const service = f.make();
+  await f.generate(service); await service.wait();
+  const failed = await service.status(f.root, f.request);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.retryable, true);
+
+  f.input.visualReview = { status: 'complete', entries: [{ startMs: 0, endMs: 13000, observation: '补查画面细节' }] };
+  failOnce = false;
+  const req = { ...f.request, taskKey: failed.taskKey };
+  const confirmState = await service.retry(f.root, req);
+  assert.equal(confirmState.confirmation?.enabled, true);
+  await service.retry(f.root, { ...req, confirmed: true, confirmationId: confirmState.confirmation.id });
+  await service.wait();
+  const done = await service.status(f.root, req);
+  assert.equal(done.status, 'complete');
+  assert.equal(done.plans.length, 1);
 });

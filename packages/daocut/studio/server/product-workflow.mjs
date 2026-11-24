@@ -82,9 +82,9 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
       return { kind: 'cache', assetPath: source.assetPath, durationMs: source.durationMs, cueCount: cues.length, coverage: cues.map(cue => [cue.startMs, cue.endMs]), identity: hash({ source: current, value }) };
     } catch { return undefined; }
   }
-  async function status(root, sourceId) {
+  async function status(root, sourceId, { includeSegments = true } = {}) {
     const { source, analysis } = await sourceFor(root, sourceId);
-    const [live, split] = await Promise.all([liveAnalysis.view(root, sourceId), discovery.view(root, sourceId)]);
+    const [live, split] = await Promise.all([liveAnalysis.view(root, sourceId, undefined, undefined, undefined, { includeSegments }), discovery.view(root, sourceId)]);
     const ready = analysis.intervals.some(item => item.sourceId === sourceId);
     const applied = !!split.runId && (analysis.discoveryApplied ?? []).some(item => item.sourceId === sourceId && item.runId === split.runId);
     // A manually assigned range permits editing, but is not evidence that discovery ran.
@@ -588,7 +588,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
       const body = await readJson(req), operation = rest.endsWith('/existing-publication-plan') ? existingPublication.plan : rest.endsWith('/publish-existing') ? existingPublication.publish : existingPublication.importResult;
       json(res, 200, await operation(root, body)); return true;
     }
-    if (req.method === 'GET' && rest === 'product-workflow/status') { json(res, 200, await status(root, params.sourceId)); return true; }
+    if (req.method === 'GET' && rest === 'product-workflow/status') { json(res, 200, await status(root, params.sourceId, { includeSegments: false })); return true; }
     if (req.method === 'GET' && rest === 'product-workflow/plan') { json(res, 200, await plan(root, params)); return true; }
     if (req.method === 'GET' && rest === 'product-workflow/shared-versions') { json(res, 200, await sharedVersions(root, params.sourceId)); return true; }
     if (req.method === 'POST' && rest === 'product-workflow/adopt-shared') { json(res, 200, await adoptShared(root, await readJson(req))); return true; }

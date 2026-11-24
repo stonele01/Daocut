@@ -94,7 +94,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     // Discover those exact published rounds before an old analysis is rejected
     // for not containing the new opening-selection metadata. No model is called.
     if (!explicit && current.blocked && input.visibility === 'shared' && !variants.blocked && !variants.saved && !variants.readError) {
-      const oldWorkspace = { ...variants, versions };
+      const oldWorkspace = { ...variants, versions, lock: lockKey(root, request) };
       try {
         await importPublishedVariants(oldWorkspace);
         if (oldWorkspace.saved) return oldWorkspace;
@@ -102,27 +102,33 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         return { ...oldWorkspace, blocked: true, issues: [...oldWorkspace.issues, errorIssue(`已有公共方案读取未完成：${error.message}`)] };
       }
     }
-    const selected = explicit ?? (current.seed ? current : versions.find(item => item.saved || item.readError)) ?? current;
-    const attach = m => ({ ...m, versions });
+    const selected = explicit ?? (current.seed ? current : versions.find(item => item.saved)) ?? current;
+    const readWarnings = versions.filter(item => item !== selected && item.readError).map(item => errorIssue(`历史方案 ${item.version} 无法读取：${item.readError}；已跳过`));
+    const lock = lockKey(root, request);
+    const attach = m => ({ ...m, versions, lock, ...(readWarnings.length ? { issues: [...m.issues, ...readWarnings] } : {}) });
     const blockedUpgrade = (legacy, message, status = legacy.saved?.rounds?.at(-1)?.status ?? 'unknown') => ({ ...attach(current), blocked: true,
       blockedBy: { version: legacy.version, taskKey: legacy.key, status },
-      issues: [...current.issues, { code: 'AI_STRUCTURE_LEGACY_UNAVAILABLE', message: `${message}；请先恢复或补存已有结果，未发起新版模型请求` }] });
-    const absentLegacy = legacy => ({ ...attach(legacy), blocked: true, issues: [...legacy.issues, { code: 'AI_STRUCTURE_LEGACY_READ_ONLY', message: '没有已保存的旧版方案；旧版仅供查看、恢复及已有轮次续跑，新建请使用当前规则' }] });
+      issues: [...current.issues, ...readWarnings, { code: 'AI_STRUCTURE_LEGACY_UNAVAILABLE', message: `${message}；请先恢复或补存已有结果，未发起新版模型请求` }] });
+    const absentLegacy = legacy => ({ ...attach(legacy), blocked: true, issues: [...(readWarnings.length ? [...legacy.issues, ...readWarnings] : legacy.issues), { code: 'AI_STRUCTURE_LEGACY_READ_ONLY', message: '没有已保存的旧版方案；旧版仅供查看、恢复及已有轮次续跑，新建请使用当前规则' }] });
     // Listing another version never changes its bytes, and an unreadable unrelated
     // historical record must not hide a saved current result or its recovery.
-    if (selected.readError) return { ...attach(selected), blocked: true, issues: [...selected.issues, errorIssue(selected.readError)] };
+    if (selected.readError) return { ...attach(selected), blocked: true, issues: [...selected.issues, ...readWarnings, errorIssue(selected.readError)] };
     if (selected.saved || selected.seed || selected.blocked && selected !== current) return attach(selected);
     if (explicit === current && !current.blocked && input.visibility === 'shared') {
       // Reusing a colleague's current result is not a new paid upgrade.
       try {
         current.prepared = await nextRound(current);
         if (current.prepared.descriptor?.mode !== 'publish') { current.publicExists = true; return attach(current); }
-      } catch (error) { return { ...attach(current), blocked: true, issues: [...current.issues, errorIssue(error.message)] }; }
+      } catch (error) { return { ...attach(current), blocked: true, issues: [...current.issues, ...readWarnings, errorIssue(error.message)] }; }
     }
     if (selected === current) for (const legacy of historical) {
-      if (legacy.readError) return blockedUpgrade(legacy, `旧方案结果无法读取：${legacy.readError}`);
+      if (legacy.readError) continue;
       const last = legacy.saved?.rounds?.at(-1);
-      if (legacy.saved && (last?.status !== 'complete' || !last.result)) return blockedUpgrade(legacy, '旧拼结构任务未完成，结果或费用状态仍不明确');
+      if (legacy.saved && last && (['publish-pending', 'running', 'unknown'].includes(last.status)
+        || (last.status === 'complete' && !last.result)
+        || (last.status === 'failed' && canRecoverReply(last)))) {
+        return blockedUpgrade(legacy, '旧拼结构任务未完成，结果或费用状态仍不明确');
+      }
     }
     // A colleague may have no local record. Read the exact old public identity
     // before offering a paid upgrade; preparing does not claim or send a request.
@@ -231,9 +237,25 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   const orderCoverage = m => isVariants(m) ? variantCoverage(m)
     : m.version === AI_STRUCTURE_ORDER_VERSION ? getAiOrderCoverage(m.input, previous(m.saved)) : undefined;
   const finished = m => isOrdered(m) ? orderCoverage(m).remainingIds.length === 0 : m.saved?.rounds.at(-1)?.result?.modelComplete === true;
+  const wantsMissingOnly = request => request?.fillMissingOpenings === true || request?.fillMissingOpenings === 'true';
+  function missingOpeningsCoverage(m) {
+    const coverage = orderCoverage(m);
+    const uncoveredIds = coverage.perOpening.filter(item => item.distinctCount === 0).map(item => item.openingId);
+    return { ...coverage, covered: coverage.total - uncoveredIds.length, remainingIds: uncoveredIds, remainingVariants: uncoveredIds.length,
+      perOpening: coverage.perOpening.map(item => ({ ...item, remaining: item.distinctCount === 0 ? 1 : 0 })) };
+  }
   const requestCoverage = m => isVariants(m) && finished(m) ? variantCoverage(m, true) : orderCoverage(m);
   const initializeSaved = m => m.saved ??= { version: m.version, key: m.key, sourceId: m.input.source.id,
     ...(isVariants(m) && m.seed ? { seed: m.seed } : {}), rounds: [] };
+  async function persistClaimedRound(m, round, descriptor, attemptId) {
+    m.saved.rounds.push(round);
+    try { await persist(m.root, m.key, m.saved); }
+    catch (error) {
+      m.saved.rounds.pop();
+      if (descriptor && attemptId) await sharedAnalysis?.fail?.(descriptor, attemptId).catch(() => {});
+      throw error;
+    }
+  }
   function markProcessed(m, openingIds) {
     initializeSaved(m);
     m.saved.pass ??= { number: 1, openingIds: m.inspected.openingIds, processedOpeningIds: [] };
@@ -280,7 +302,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     } } : {}) });
   async function nextRound(m, options) {
     if (m.prepared && !options) return m.prepared;
-    const coverage = isVariants(m) ? requestCoverage(m) : orderCoverage(m);
+    const coverage = options?.coverage ?? (isVariants(m) ? requestCoverage(m) : orderCoverage(m));
     const budget = isVariants(m) ? variantBudget(m, coverage, await identity(m)) : undefined;
     const openingIds = options?.openingIds ?? (isVariants(m) ? budget.batches[0]?.openingIds : coverage?.remainingIds.slice(0, OPENING_BATCH_SIZE));
     const feedback = options?.feedback ?? (m.version === AI_STRUCTURE_ORDER_VERSION ? m.saved?.rounds.at(-1)?.result?.issues ?? [] : []);
@@ -303,6 +325,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   }
   function view(m, status, extra = {}) {
     const rounds = m.saved?.rounds ?? [], last = rounds.at(-1);
+    const interrupted = !!(m.lock && last?.status === 'running' && !jobs.has(m.lock));
     const plans = [...new Map(plansFor(m).map(p => [p.id, p])).values()];
     const savedVersions = [...new Map([...(m.versions ?? []).filter(item => item.saved || item.readError || item.publicExists), ...(m.saved ? [m] : [])].map(item => [item.version, { version: item.version, taskKey: item.key }])).values()];
     const coverage = m.inspected?.ready ? orderCoverage(m) : undefined;
@@ -322,7 +345,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
       issues: [...m.issues, ...rounds.flatMap(r => effectiveResult(m, r)?.issues ?? []), ...(last?.error ? [errorIssue(last.error)] : []), ...(m.saved?.operationError ? [errorIssue(m.saved.operationError)] : [])],
       canContinue: status === 'complete' && (isPriced(m.version) ? coverage?.perOpening.some(item => item.distinctCount < MAX_OPENING_VARIANTS) : isVariants(m) ? (coverage?.total ?? 0) > 0 : coverage ? coverage.remainingIds.length > 0 : last?.result?.modelComplete === false),
       recoverable: status === 'failed' && canRecoverReply(last),
-      retryable: status === 'failed' && !m.blocked && isVariants(m) && last?.status === 'failed' && !!last?.request,
+      retryable: status === 'failed' && !m.blocked && isVariants(m) && (last?.status === 'failed' || interrupted) && !!last?.request,
       requestCount: rounds.filter(r => r.submitted).length, mediaReview: m.input.mediaReview, mediaReviewOrigin: m.input.mediaReviewOrigin,
       visualReview: m.input.visualReview, visualReviewOrigin: m.input.visualReviewOrigin, visualReviewStale: m.input.visualReviewStale, ...extra };
   }
@@ -435,16 +458,18 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     try { await imported(m, prepared); return view(m, 'complete'); }
     catch (error) { return view(m, fallback, { issues: [...m.issues, errorIssue(`已有公共方案无法读取或补存：${error.message}；原记录保留，未重新请求模型`)] }); }
   }
-  async function confirmation(m, prepared, model = undefined) {
+  async function confirmation(m, prepared, model = undefined, options = {}) {
     if (prepared.lookupOnly) return { enabled: false, rulesVersion: m.version, message: '旧版请求超出发送预算，仅可查询或恢复已有结果，不会重新发送' };
     model ??= await identity(m);
     if (!model || typeof modelClient !== 'function') return { enabled: false, rulesVersion: m.version, message: '请先配置拼结构使用的文字模型；已有分析和草稿保留' };
-    const coverage = isVariants(m) ? requestCoverage(m) : orderCoverage(m);
+    const fillMissingOpenings = options.fillMissingOpenings === true;
+    const coverage = options.coverage ?? (isVariants(m) ? requestCoverage(m) : orderCoverage(m));
     const variantPlan = isVariants(m) ? variantBudget(m, coverage, model) : null;
     const batchCount = variantPlan ? variantPlan.batches.length : coverage ? Math.ceil(coverage.remainingIds.length / OPENING_BATCH_SIZE) : 1;
     const budget = coverage ? { openingCount: coverage.remainingIds.length, batchCount, requestCount: batchCount * OPENING_BATCH_ATTEMPTS,
       ...(variantPlan ? { existingPlanCount: plansFor(m).length, batchBasis: variantPlan.basis } : {}) } : { requestCount: 1 };
-    return { enabled: true, id: sharedHash({ key: m.key, request: prepared.request, model, ...(isVariants(m) ? { passNumber: prepared.passNumber } : {}), ...(coverage ? { budget, openingIds: coverage.remainingIds } : {}) }), rulesVersion: m.version, service: publicModel(model), ...budget,
+    return { enabled: true, id: sharedHash({ key: m.key, request: prepared.request, model, ...(isVariants(m) ? { passNumber: prepared.passNumber } : {}), ...(coverage ? { budget, openingIds: coverage.remainingIds } : {}), ...(fillMissingOpenings ? { fillMissingOpenings: true } : {}) }), rulesVersion: m.version, service: publicModel(model), ...budget,
+      ...(fillMissingOpenings ? { fillMissingOpenings: true } : {}),
       candidateCount: m.input.engineInput.candidates.length, transcriptSegments: m.input.engineInput.cues.length,
       continuation: !!(m.saved?.rounds.length || m.seed?.plans?.length), visibility: m.input.visibility };
   }
@@ -467,12 +492,23 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     catch (error) { return view(m, plansFor(m).length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(`公共方案读取未完成：${error.message}；已有结果保留，未请求模型`)] }); }
     if (last && finished(m) && !isVariants(m)) return view(m, 'complete');
     if (jobs.has(lockKey(root, request))) return view(m, 'busy', { issues: [...m.issues, errorIssue('当前这次讲解已有拼结构请求执行中，请等待已有任务完成，未启动另一个版本')] });
+    const fillMissing = wantsMissingOnly(request) && isVariants(m) && finished(m);
+    const missingCoverage = fillMissing ? missingOpeningsCoverage(m) : undefined;
+    if (fillMissing && !missingCoverage.remainingIds.length) return view(m, 'complete');
+    const nextOpts = fillMissing ? { coverage: missingCoverage } : undefined;
+    const confOpts = fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true } : {};
     let prepared;
-    try { prepared = await nextRound(m); } catch (e) { return view(m, last || m.seed?.plans?.length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(e.message)] }); }
+    try { prepared = await nextRound(m, nextOpts); } catch (e) { return view(m, last || m.seed?.plans?.length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(e.message)] }); }
     if (prepared.descriptor?.mode === 'reuse') return reuse(m, prepared);
     if (m.publicReadError) return view(m, m.saved?.rounds.length || m.seed?.plans?.length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(m.publicReadError)] });
+    if (prepared.descriptor?.mode === 'busy' && prepared.descriptor.retryableRemote) {
+      return view(m, last || m.seed?.plans?.length ? 'complete' : 'idle', {
+        confirmation: { ...(await confirmation(m, prepared, undefined, confOpts)), retry: true },
+        issues: [...m.issues, errorIssue('上次共享拼结构未完成，核查记录后可明确重试')],
+      });
+    }
     if (prepared.descriptor && prepared.descriptor.mode !== 'publish') return view(m, last || m.seed?.plans?.length ? 'complete' : 'busy', { issues: [...m.issues, errorIssue('此公共任务已有提交，请等待或恢复已有结果；未重复请求')] });
-    return view(m, m.saved?.rounds.length || m.seed?.plans?.length ? 'complete' : 'idle', { confirmation: await confirmation(m, prepared) });
+    return view(m, m.saved?.rounds.length || m.seed?.plans?.length ? 'complete' : 'idle', { confirmation: await confirmation(m, prepared, undefined, confOpts) });
   }
   async function finish(m, round, response) {
     round.response = response; await persist(m.root, m.key, m.saved);
@@ -488,24 +524,35 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   async function generateOne(root, request) {
     const m = await material(root, request);
     if (m.blocked) return view(m, 'unavailable');
-    if (jobs.has(lockKey(root, request))) return view(m, 'busy', { issues: [...m.issues, errorIssue('当前这次讲解已有拼结构请求执行中，请等待已有任务完成，未启动另一个版本')] });
+    const key = lockKey(root, request);
+    if (jobs.has(key)) return view(m, 'busy', { issues: [...m.issues, errorIssue('当前这次讲解已有拼结构请求执行中，请等待已有任务完成，未启动另一个版本')] });
     const last = m.saved?.rounds.at(-1);
-    if (m.saved && (!last || !last.result || last.status !== 'complete' || !isVariants(m) && finished(m) || request.continue !== true)) return status(root, request);
+    const fillMissing = wantsMissingOnly(request) && isVariants(m) && finished(m);
+    if (m.saved && (!last || !last.result || last.status !== 'complete' || !isVariants(m) && finished(m) || (request.continue !== true && !fillMissing))) return status(root, request);
     if (await importPublishedVariants(m)) return status(root, request);
     if (m.publicReadError) throw new HttpError(409, m.publicReadError);
-    const prepared = await nextRound(m);
+    const missingCoverage = fillMissing ? missingOpeningsCoverage(m) : undefined;
+    if (fillMissing && !missingCoverage.remainingIds.length) return status(root, request);
+    const nextOpts = fillMissing ? { coverage: missingCoverage } : undefined;
+    const confOpts = fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true } : {};
+    let prepared = await nextRound(m, nextOpts);
+    const retryableRemote = prepared.descriptor?.mode === 'busy' && prepared.descriptor.retryableRemote === true;
     if (prepared.descriptor?.mode === 'reuse') return withReviewed(m, await reuse(m, prepared));
-    if (prepared.descriptor && prepared.descriptor.mode !== 'publish') return view(m, 'busy');
-    const model = await identity(m), plan = await confirmation(m, prepared, model);
+    if (prepared.descriptor && prepared.descriptor.mode !== 'publish' && !retryableRemote) return view(m, 'busy');
+    const model = await identity(m), plan = { ...(await confirmation(m, prepared, model, confOpts)), ...(retryableRemote ? { retry: true } : {}) };
     if (!plan.enabled || request.confirmed !== true || request.confirmationId !== plan.id) throw new HttpError(409, '请确认本次 AI 拼结构请求；素材、范围或模型可能已变化，未发送');
-    if (isVariants(m)) return generateVariants(m, request, model, prepared);
+    if (retryableRemote) {
+      prepared = await nextRound(m, { ...nextOpts, retry: true });
+      if (prepared.descriptor?.mode === 'reuse') return withReviewed(m, await reuse(m, prepared));
+      if (prepared.descriptor && prepared.descriptor.mode !== 'retry-required') return view(m, 'busy');
+    }
+    if (isVariants(m)) return generateVariants(m, request, model, prepared, confOpts);
     if (m.version === AI_STRUCTURE_ORDER_VERSION) return generateOpenings(m, request, model, prepared);
-    let claim;
-    if (prepared.descriptor) claim = await sharedAnalysis.acquire(prepared.descriptor);
+    const claim = prepared.descriptor ? await sharedAnalysis.acquire(prepared.descriptor, { retryAcknowledged: prepared.descriptor.mode === 'retry-required' }) : undefined;
     m.saved ??= { version: m.version, key: m.key, sourceId: m.input.source.id, rounds: [] };
+    delete m.saved.operationError; storageErrors.delete(key);
     const round = { status: 'running', request: prepared.request, descriptor: prepared.descriptor, attemptId: claim?.attemptId, model, submitted: true };
-    m.saved.rounds.push(round); await persist(root, m.key, m.saved);
-    const key = lockKey(root, request);
+    await persistClaimedRound(m, round, prepared.descriptor, claim?.attemptId);
     const job = Promise.resolve().then(async () => {
       try {
         const response = await modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
@@ -534,11 +581,11 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const baseIdentity = sharedHash(createAiStructureRequest(m.input, { version: m.version, openingIds: pendingIds }));
     // Claim and persist the first round before reporting running. Another user
     // must observe a failed claim rather than a job that never owned the request.
-    const firstClaim = initialPrepared.descriptor ? await sharedAnalysis.acquire(initialPrepared.descriptor) : undefined;
+    const firstClaim = initialPrepared.descriptor ? await sharedAnalysis.acquire(initialPrepared.descriptor, { retryAcknowledged: initialPrepared.descriptor.mode === 'retry-required' }) : undefined;
     let firstRound = { status: 'running', request: initialPrepared.request, descriptor: initialPrepared.descriptor,
       attemptId: firstClaim?.attemptId, model, submitted: true, openingIds: groups[0] };
     delete m.saved.operationError; storageErrors.delete(key);
-    m.saved.rounds.push(firstRound); await persist(root, m.key, m.saved);
+    await persistClaimedRound(m, firstRound, initialPrepared.descriptor, firstClaim?.attemptId);
     const job = Promise.resolve().then(async () => {
       for (const group of groups) for (let attempt = 0; attempt < OPENING_BATCH_ATTEMPTS; attempt++) {
         const missing = new Set(orderCoverage(m).remainingIds), targets = group.filter(id => missing.has(id));
@@ -554,7 +601,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
           if (prepared.descriptor && prepared.descriptor.mode !== 'publish') throw new Error('本批公共任务已有提交，已暂停；请读取或恢复已有结果');
           const claim = prepared.descriptor ? await sharedAnalysis.acquire(prepared.descriptor) : undefined;
           round = { status: 'running', request: prepared.request, descriptor: prepared.descriptor, attemptId: claim?.attemptId, model, submitted: true, openingIds: targets };
-          m.saved.rounds.push(round); await persist(root, m.key, m.saved);
+          await persistClaimedRound(m, round, prepared.descriptor, claim?.attemptId);
         }
         try {
           const response = await modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model, onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } });
@@ -576,8 +623,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     jobs.set(key, job);
     return view(m, 'running');
   }
-  async function generateVariants(m, request, model, initialPrepared) {
-    const root = m.root, key = lockKey(root, request), coverage = requestCoverage(m);
+  async function generateVariants(m, request, model, initialPrepared, { coverage: overrideCoverage, fillMissingOpenings = false } = {}) {
+    const root = m.root, key = lockKey(root, request), coverage = overrideCoverage ?? requestCoverage(m);
     const groups = variantBudget(m, coverage, model).batches.map(batch => batch.openingIds);
     const requestLimit = groups.length * OPENING_BATCH_ATTEMPTS;
     const pendingIds = coverage.remainingIds;
@@ -585,14 +632,16 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const baseIdentity = sharedHash(createAiStructureRequest(m.input, { version: m.version, openingIds: pendingIds }));
     // Claim before returning a running task, and persist the exact first request
     // before contacting the model. The original v4 record is never modified.
-    const firstClaim = initialPrepared.descriptor ? await sharedAnalysis.acquire(initialPrepared.descriptor) : undefined;
+    const firstClaim = initialPrepared.descriptor ? await sharedAnalysis.acquire(initialPrepared.descriptor, { retryAcknowledged: initialPrepared.descriptor.mode === 'retry-required' }) : undefined;
     const restartPass = !m.saved?.pass || finished(m);
     initializeSaved(m);
-    if (restartPass) m.saved.pass = { number: initialPrepared.passNumber, openingIds: coverage.openingIds, processedOpeningIds: [] };
+    const fullIds = orderCoverage(m).openingIds;
+    const processedBaseline = fillMissingOpenings ? fullIds.filter(id => !pendingIds.includes(id)) : [];
+    if (restartPass) m.saved.pass = { number: initialPrepared.passNumber, openingIds: fullIds, processedOpeningIds: processedBaseline };
     let firstRound = { status: 'running', request: initialPrepared.request, descriptor: initialPrepared.descriptor,
       attemptId: firstClaim?.attemptId, model, submitted: true, openingIds: groups[0], passNumber: initialPrepared.passNumber };
     delete m.saved.operationError; storageErrors.delete(key);
-    m.saved.rounds.push(firstRound); await persist(root, m.key, m.saved);
+    await persistClaimedRound(m, firstRound, initialPrepared.descriptor, firstClaim?.attemptId);
     const job = Promise.resolve().then(async () => {
       let requestCount = 0;
       while (orderCoverage(m).remainingIds.length) {
@@ -619,7 +668,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
             const claim = prepared.descriptor ? await sharedAnalysis.acquire(prepared.descriptor) : undefined;
             round = { status: 'running', request: prepared.request, descriptor: prepared.descriptor,
               attemptId: claim?.attemptId, model, submitted: true, openingIds: targets, passNumber: initialPrepared.passNumber, correction: attempt > 0 };
-            m.saved.rounds.push(round); await persist(root, m.key, m.saved);
+            await persistClaimedRound(m, round, prepared.descriptor, claim?.attemptId);
           }
           try {
             requestCount++;
@@ -645,7 +694,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   }
   function generate(root, request) {
     const key = lockKey(root, request);
-    const selector = JSON.stringify([request.rulesVersion ?? null, request.taskKey ?? null, request.continue === true]);
+    const selector = JSON.stringify([request.rulesVersion ?? null, request.taskKey ?? null, request.continue === true, wantsMissingOnly(request)]);
     const starting = starts.get(key);
     if (starting) return starting.selector === selector ? starting.pending : starting.pending.then(() => generate(root, request), () => generate(root, request));
     const pending = generateOne(root, request).finally(() => starts.delete(key)); starts.set(key, { selector, pending }); return pending;
@@ -655,11 +704,11 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   async function retryOne(root, request) {
     const m = await material(root, request), key = lockKey(root, request), last = m.saved?.rounds.at(-1);
     if (jobs.has(key)) return view(m, 'running');
-    if (m.blocked || !isVariants(m) || !last || last.status !== 'failed' || request.taskKey !== m.key) throw new HttpError(409, '没有可重试的失败批次，请刷新当前方案');
+    const interrupted = last?.status === 'running';
+    if (m.blocked || !isVariants(m) || !last || !(last.status === 'failed' || interrupted) || request.taskKey !== m.key) throw new HttpError(409, '没有可重试的失败批次，请刷新当前方案');
     const body = JSON.parse(last.request.input);
     const options = { openingIds: body.openingIds, passNumber: last.passNumber, correction: last.correction === true, feedback: body.feedback ?? [], retry: true };
     let prepared = await nextRound(m, options);
-    if (sharedHash(prepared.request) !== sharedHash(last.request)) throw new HttpError(409, '失败批次的输入已变化，未重新发送');
     const existing = savedReply(last);
     let valid = false, retryFeedback;
     if (existing !== undefined) {
@@ -685,13 +734,17 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     if (!plan.enabled || request.confirmationId !== plan.id) throw new HttpError(409, '重试确认已失效，请重新核对失败批次，未发送');
     // A locally saved valid reply must be recovered without another paid call.
     if (valid) return recover(root, request);
+    if (interrupted) {
+      last.status = 'failed';
+      last.error ??= storageErrors.get(key) ?? '上次拼结构中断，已确认重试';
+    }
     const claim = prepared.descriptor ? await sharedAnalysis.acquire(prepared.descriptor, { retryAcknowledged: true }) : undefined;
     const round = { status: 'running', request: prepared.request, descriptor: prepared.descriptor, attemptId: claim?.attemptId,
       model, submitted: true, openingIds: body.openingIds, passNumber: last.passNumber, correction: last.correction === true,
       ...(retryFeedback || last.retryFeedback ? { retryFeedback: retryFeedback ?? last.retryFeedback } : {}),
       retryOf: { roundIndex: m.saved.rounds.length - 1, requestHash: sharedHash(last.request) } };
-    m.saved.rounds.push(round); delete m.saved.operationError; storageErrors.delete(key);
-    await persist(root, m.key, m.saved);
+    delete m.saved.operationError; storageErrors.delete(key);
+    await persistClaimedRound(m, round, prepared.descriptor, claim?.attemptId);
     const job = Promise.resolve().then(async () => {
       try {
         const response = await modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
@@ -716,14 +769,28 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const pending = retryOne(root, request).finally(() => starts.delete(key)); starts.set(key, { selector, pending }); return pending;
   }
   async function recover(root, request) {
-    const m = await material(root, request), round = m.saved?.rounds.at(-1);
-    if (!round || m.blocked || jobs.has(lockKey(root, request)) || round.status === 'complete') return status(root, request);
+    const m = await material(root, request), key = lockKey(root, request), round = m.saved?.rounds.at(-1);
+    if (!round || m.blocked || jobs.has(key) || round.status === 'complete') return status(root, request);
     try {
       const response = round.response ?? recoverDeepSeekTextResponse(round.receipt, round.request);
-      if (response === undefined) return withReviewed(m, view(m, 'failed', { issues: [...m.issues, errorIssue('没有完整且匹配输入的已保存返回，请核查请求记录；不会重发模型')] }));
+      if (response === undefined) {
+        const message = '没有完整且匹配输入的已保存返回，请核查请求记录；不会重发模型';
+        if (round.status === 'running') {
+          round.status = 'failed'; round.error = storageErrors.get(key) ?? message;
+          await persist(root, m.key, m.saved);
+          if (round.descriptor && round.attemptId) await sharedAnalysis?.fail?.(round.descriptor, round.attemptId).catch(() => {});
+        }
+        return withReviewed(m, view(m, 'failed', { issues: [...m.issues, errorIssue(message)] }));
+      }
       await finish(m, round, response);
-      storageErrors.delete(lockKey(root, request));
-    } catch (e) { round.error = failureMessage(e); await persist(root, m.key, m.saved); }
+      storageErrors.delete(key);
+    } catch (e) {
+      if (round.status === 'running') {
+        round.status = 'failed';
+        if (round.descriptor && round.attemptId) await sharedAnalysis?.fail?.(round.descriptor, round.attemptId).catch(() => {});
+      }
+      round.error = failureMessage(e); await persist(root, m.key, m.saved);
+    }
     return withReviewed(m, view(m, round.status === 'running' ? 'failed' : round.status));
   }
   async function publish(root, request) {

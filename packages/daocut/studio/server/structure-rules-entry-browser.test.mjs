@@ -234,3 +234,95 @@ test('editor feedback entry and failure button open the company form and submit 
   assert.equal(requests.filter(request => request.method === 'POST').length, 0);
 }, { recoverOld: true, feedbackScenario: true }));
 
+test('explicit F2 rules upgrade and F8 missing-openings actions confirm explicitly and forward expected payload flags', { timeout: 60000 }, async () => fixture(async ({ page }) => {
+  const posted = [];
+  let plansMode = 'v9-partial';
+  const scope = { sourceId: 's', productId: 'p', intervalId: 'i', startMs: 0, endMs: 12000 };
+  const samplePlan = {
+    id: 'p1',
+    version: 'ai-structure-plans-v9',
+    scope,
+    speed: 1.3,
+    durationMs: 32000,
+    coreIds: ['c1'],
+    clips: [{ sourceId: 's', assetPath: 'assets/synthetic.mp4', candidateId: 'o1', startMs: 0, endMs: 8000, text: '模拟开头', roles: ['hook'], coreIds: [] }],
+  };
+  await page.route('**/structure-plans**', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (req.method() === 'POST' && url.pathname.endsWith('/generate')) {
+      const body = req.postDataJSON();
+      posted.push(body);
+      if (body.rulesVersion === 'ai-structure-plans-v10' && !body.fillMissingOpenings) plansMode = 'v10-partial';
+      if (body.fillMissingOpenings) plansMode = 'v10-complete';
+      return route.fulfill({ status: 200, json: {
+        version: plansMode === 'v9-partial' ? 'ai-structure-plans-v9' : 'ai-structure-plans-v10',
+        currentRulesVersion: 'ai-structure-plans-v10',
+        savedVersions: plansMode === 'v9-partial' ? [{ version: 'ai-structure-plans-v9', taskKey: 't9' }] : [{ version: 'ai-structure-plans-v9', taskKey: 't9' }, { version: 'ai-structure-plans-v10', taskKey: 't10' }],
+        status: 'complete',
+        complete: true,
+        canContinue: true,
+        taskKey: plansMode === 'v9-partial' ? 't9' : 't10',
+        plans: [samplePlan],
+        usablePlanIds: ['p1'],
+        coverage: { total: 4, covered: plansMode === 'v10-complete' ? 4 : 2, openingCovered: plansMode === 'v10-complete' ? 4 : 2, remainingIds: [], processedOpeningIds: ['o1', 'o2', 'o3', 'o4'], openingIds: ['o1', 'o2', 'o3', 'o4'], excluded: [], perOpening: [] },
+        confirmation: { enabled: true, id: 'confirm-after', rulesVersion: plansMode === 'v9-partial' ? 'ai-structure-plans-v9' : 'ai-structure-plans-v10', service: { provider: 'mock', model: 'mock', name: '模拟 DeepSeek' }, requestCount: 1, openingCount: 4, estimated: true },
+        issues: [],
+      } });
+    }
+    if (req.method() === 'GET' && !url.pathname.endsWith('/generate')) {
+      const wantFill = url.searchParams.get('fillMissingOpenings') === 'true';
+      const reqRules = url.searchParams.get('rulesVersion');
+      const isUpgradeLookup = reqRules === 'ai-structure-plans-v10' && !wantFill && plansMode === 'v9-partial';
+      return route.fulfill({ status: 200, json: {
+        version: isUpgradeLookup ? 'ai-structure-plans-v10' : plansMode === 'v9-partial' ? 'ai-structure-plans-v9' : 'ai-structure-plans-v10',
+        currentRulesVersion: 'ai-structure-plans-v10',
+        savedVersions: plansMode === 'v9-partial' ? [{ version: 'ai-structure-plans-v9', taskKey: 't9' }] : [{ version: 'ai-structure-plans-v9', taskKey: 't9' }, { version: 'ai-structure-plans-v10', taskKey: 't10' }],
+        status: isUpgradeLookup ? 'idle' : 'complete',
+        complete: !isUpgradeLookup,
+        canContinue: true,
+        taskKey: plansMode === 'v9-partial' ? 't9' : 't10',
+        plans: isUpgradeLookup ? [] : [samplePlan],
+        usablePlanIds: isUpgradeLookup ? [] : ['p1'],
+        coverage: { total: 4, covered: plansMode === 'v10-complete' ? 4 : 2, openingCovered: plansMode === 'v10-complete' ? 4 : 2, remainingIds: [], processedOpeningIds: ['o1', 'o2', 'o3', 'o4'], openingIds: ['o1', 'o2', 'o3', 'o4'], excluded: [], perOpening: [] },
+        confirmation: {
+          enabled: true,
+          id: wantFill ? 'confirm-fill' : isUpgradeLookup ? 'confirm-v10' : 'confirm-continue',
+          rulesVersion: reqRules || (plansMode === 'v9-partial' ? 'ai-structure-plans-v9' : 'ai-structure-plans-v10'),
+          service: { provider: 'mock', model: 'mock', name: '模拟 DeepSeek' },
+          requestCount: 1,
+          openingCount: wantFill ? 2 : 4,
+          estimated: true,
+          ...(wantFill ? { fillMissingOpenings: true } : {}),
+        },
+        issues: [],
+      } });
+    }
+    return route.continue();
+  });
+
+  const panel = page.getByRole('complementary', { name: '公共结构方案' });
+  await panel.getByRole('button', { name: '刷新读取', exact: true }).click();
+  await panel.getByRole('button', { name: '按当前规则重拼', exact: true }).waitFor();
+  await panel.getByRole('button', { name: '补充未出方案的开头', exact: true }).waitFor();
+
+  // F2: click upgrade -> opens dialog without POST -> confirm sends POST /generate
+  await panel.getByRole('button', { name: '按当前规则重拼', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '确认 AI 拼结构' });
+  await dialog.waitFor();
+  assert.equal(posted.length, 0);
+  await dialog.getByRole('button', { name: '确认 AI 拼结构', exact: true }).click();
+  await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length === 0);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].rulesVersion, 'ai-structure-plans-v10');
+  assert.equal(posted[0].fillMissingOpenings, undefined);
+
+  // F8: click fill missing -> opens dialog without POST -> confirm sends fillMissingOpenings: true
+  await panel.getByRole('button', { name: '补充未出方案的开头', exact: true }).click();
+  await dialog.waitFor();
+  assert.equal(posted.length, 1);
+  await dialog.getByRole('button', { name: '确认 AI 拼结构', exact: true }).click();
+  await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length === 0);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[1].fillMissingOpenings, true);
+}, { latestVersion: V6, initialVersion: V5, colleagueSaved: true, variantScenario: true, variantPassComplete: true }));

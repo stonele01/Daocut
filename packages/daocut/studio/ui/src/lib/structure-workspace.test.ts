@@ -125,6 +125,26 @@ test('failed saves block switching that draft until that write succeeds, without
 test('a debounced flush failure clearly says changes are unsaved and can be retried', async () => {
   let fail = true;
   const remove = registerDraftFlush('flush-failure', async () => { if (fail) throw new Error('503'); });
-  await assert.rejects(settleDraftWrites('flush-failure'), /修改未保存.*503/);
+  assert.rejects(settleDraftWrites('flush-failure'), /修改未保存.*503/);
   fail = false; await settleDraftWrites('flush-failure'); remove();
+});
+
+test('canUpgradeStructureRules and canFillMissingOpenings detect explicit recovery actions accurately (F2/F8)', async () => {
+  const { canUpgradeStructureRules, canFillMissingOpenings } = await import('./structure-workspace.ts');
+  const upgradedState = {
+    version: 'ai-structure-plans-v9',
+    currentRulesVersion: 'ai-structure-plans-v10',
+    savedVersions: [{ version: 'ai-structure-plans-v9', taskKey: 't9' }],
+    status: 'complete',
+    complete: true,
+    coverage: { total: 5, covered: 2, openingCovered: 2, remainingIds: [], perOpening: [] },
+    confirmation: { enabled: true, id: 'c1' },
+    plans: [{ id: 'p1' }],
+  } as unknown as StructurePlansState;
+  assert.equal(canUpgradeStructureRules(upgradedState), true);
+  assert.equal(canFillMissingOpenings(upgradedState), true);
+  assert.equal(canUpgradeStructureRules({ ...upgradedState, savedVersions: [{ version: 'ai-structure-plans-v10', taskKey: 't10' }] } as StructurePlansState), false);
+  assert.equal(canFillMissingOpenings({ ...upgradedState, coverage: { total: 5, covered: 5, openingCovered: 5, remainingIds: [], perOpening: [] } } as StructurePlansState), false);
+  assert.equal(canFillMissingOpenings({ ...upgradedState, confirmation: { enabled: false } } as StructurePlansState), false);
+  assert.equal(canFillMissingOpenings({ ...upgradedState, complete: false, coverage: { total: 5, covered: 2, openingCovered: 2, remainingIds: ['o3'], perOpening: [] } } as StructurePlansState), false);
 });

@@ -343,3 +343,22 @@ test('status distinguishes a missing source, a readable saved transcript and a p
     assert.equal(calls, 0);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('live-analysis?segments=0 omits transcription segments while keeping segmentCount (S4)', async () => {
+  const root = await setup();
+  try {
+    const route = createLiveAnalysis({ readTranscript: async () => transcript });
+    const slim = await request(route, root, 'GET', 'live-analysis?sourceId=s&segments=0'.replace('?sourceId=s&', '?').includes('?') ? 'live-analysis' : 'live-analysis');
+    assert.equal(slim.transcription.segments.length, 1);
+    const req = Readable.from([]);
+    req.method = 'GET';
+    req.url = '/api/projects/p/live-analysis?sourceId=s&segments=0';
+    let body;
+    const res = { writeHead(status) { this.status = status; }, end(text) { body = JSON.parse(text); } };
+    assert.equal(await route(req, res, root, 'live-analysis'), true);
+    assert.equal(res.status, 200);
+    assert.deepEqual(body.transcription.segments, []);
+    assert.equal(body.transcription.segmentCount, 1);
+    assert.equal(body.transcription.status, 'complete');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

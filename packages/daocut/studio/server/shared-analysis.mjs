@@ -163,8 +163,10 @@ export function createSharedAnalysis({ coordinate, settings = () => readPrefs().
     if (saved?.outbox) return { ...descriptor, mode: 'publish-pending' };
     if (response.task?.status === 'complete') return { ...descriptor, mode: 'reuse', result: response.task.result };
     if (allowRetry && ['uncertain', 'failed'].includes(response.task?.status)) return { ...descriptor, mode: 'retry-required', attemptId: response.task.attemptId, status: response.task.status };
+    if (allowRetry && saved?.attemptId === response.task?.attemptId && saved?.descriptor?.inputHash === descriptor.inputHash && ['claimed', 'submitted'].includes(response.task?.status) && ['uncertain', 'claiming', 'claimed', 'submitted'].includes(saved.status) && !active.has(taskKey)) return { ...descriptor, mode: 'retry-required', attemptId: saved.attemptId, status: response.task.status };
     if (saved?.attemptId === response.task?.attemptId && saved?.descriptor?.inputHash === descriptor.inputHash && ['claimed', 'submitted'].includes(response.task?.status)) return { ...descriptor, mode: 'publish-resume', attemptId: saved.attemptId };
     if (saved?.status === 'claiming' && saved.clientAttemptId && saved.descriptor?.inputHash === descriptor.inputHash && response.task?.status === 'claimed') return { ...descriptor, mode: 'publish-resume', attemptId: response.task.attemptId };
+    if (['uncertain', 'failed'].includes(response.task?.status)) return { ...descriptor, mode: 'busy', retryableRemote: true, attemptId: response.task.attemptId, status: response.task.status, reason: '共享保存尚未完成，请检查原发布记录；不会请求模型' };
     if (response.task) return { ...descriptor, mode: 'busy', reason: '共享保存尚未完成，请检查原发布记录；不会请求模型' };
     return { ...descriptor, mode: 'publish' };
   }

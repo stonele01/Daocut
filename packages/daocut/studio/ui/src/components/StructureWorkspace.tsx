@@ -4,7 +4,7 @@ import { ArrowUpRight, ChevronDown, ListVideo, Play, X } from 'lucide-react';
 import { api, ApiError } from '@/api';
 import { requestFeedback } from '@/lib/feedback-request';
 import { useHostPanel } from '@/lib/host';
-import { groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type StructurePlan, type StructurePlansState, type StructureScope, type StructureWorkspaceState } from '@/lib/structure-workspace';
+import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type StructurePlan, type StructurePlansState, type StructureScope, type StructureWorkspaceState } from '@/lib/structure-workspace';
 import { sourceTime } from '@/lib/product-analysis';
 import { structureDraftLabel, structurePlanCard } from '@/lib/structure-plan-card';
 import { ProjectView } from './ProjectView';
@@ -25,6 +25,12 @@ export interface StructureEditorBridge {
 }
 const button = 'rounded border border-[var(--border)] px-2 py-1 text-[12px] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40';
 const scopeKey = (scope: StructureScope | null) => scope ? `${scope.sourceId}:${scope.productId}:${scope.intervalId}:${scope.startMs ?? ''}:${scope.endMs ?? ''}` : '';
+const planPollKey = (state: StructurePlansState | null) => state ? JSON.stringify([
+  state.status, state.version, state.currentRulesVersion, state.taskKey, state.complete, state.recoverable, state.retryable, state.canContinue,
+  state.savedVersions?.map(item => `${item.version}:${item.taskKey}`),
+  state.plans.map(plan => plan.id), state.coverage?.covered, state.coverage?.openingCovered, state.coverage?.remainingIds,
+  state.usablePlanIds, state.issues?.map(issue => [issue.code, issue.message]), state.confirmation, state.context?.visibility,
+]) : '';
 
 function StructureComposeConfirmation({ plan, onConfirm, onClose }: { plan: NonNullable<StructurePlansState['confirmation']>; onConfirm: () => void; onClose: () => void }) {
   const dialog = React.useRef<HTMLDivElement>(null), cancel = React.useRef<HTMLButtonElement>(null);
@@ -59,11 +65,12 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     setPreview(plan);
   };
   const closePreview = React.useCallback(() => setPreview(null), []);
-  const acceptPlans = (next: StructurePlansState, requestedVersion?: string) => {
+  const acceptPlans = React.useCallback((next: StructurePlansState, requestedVersion?: string) => {
     const version = next.version ?? requestedVersion;
     if (currentRules.current !== version) { setPreview(null); setOpeningTypeFilter(''); }
-    currentRules.current = version; setRulesVersion(version); setPlans(next);
-  };
+    currentRules.current = version; setRulesVersion(version);
+    setPlans(previous => planPollKey(previous) === planPollKey(next) ? previous : next);
+  }, []);
   const [folder, setFolder] = React.useState('');
   const [projectTitle, setProjectTitle] = React.useState('结构视频');
   const [error, setError] = React.useState(''), [working, setWorking] = React.useState(false), [switching, setSwitching] = React.useState(false);
@@ -172,22 +179,46 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   }, [projectId, scopeKey(scope)]);
   // Once submitted, polling and reopening only read progress; they never resubmit AI work.
   React.useEffect(() => {
+    const key = scopeKey(scope);
     if (!scope || plans?.status !== 'running') return;
-    let alive = true, timer: ReturnType<typeof setTimeout>;
+    let alive = true, timer: ReturnType<typeof setTimeout> | undefined, delay = 1000, unchanged = 0, pollSeq = 0;
+    let lastKey = planPollKey(plans);
+    const schedule = (ms: number) => { clearTimeout(timer); if (alive && document.visibilityState !== 'hidden') timer = setTimeout(poll, ms); };
     const poll = async () => {
-      try { const next = await api.structurePlans(projectId, scope, rulesVersion); if (!alive || currentRules.current !== rulesVersion || scopeKey(currentScope.current) !== scopeKey(scope)) return; acceptPlans(next, rulesVersion); if (next.status === 'running') timer = setTimeout(poll, 1000); }
-      catch (e) {
-        if (!alive) return;
+      if (!alive || document.visibilityState === 'hidden') return;
+      const seq = ++pollSeq;
+      try {
+        const next = await api.structurePlans(projectId, scope, rulesVersion);
+        if (!alive || seq !== pollSeq || currentRules.current !== rulesVersion || scopeKey(currentScope.current) !== key) return;
+        const nextKey = planPollKey(next);
+        if (nextKey === lastKey) {
+          unchanged += 1;
+          delay = unchanged < 4 ? 1000 : unchanged < 6 ? 2000 : 5000;
+        } else {
+          unchanged = 0;
+          delay = 1000;
+        }
+        lastKey = nextKey;
+        acceptPlans(next, rulesVersion);
+        if (next.status === 'running') schedule(delay);
+      } catch (e) {
+        if (!alive || seq !== pollSeq) return;
         if (isSelectionChanged(e)) {
-          try { const { message } = await handleSelectionChanged(scope, rulesVersion); if (alive) setError(message); }
-          catch (readError) { if (alive) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+          try { const { message } = await handleSelectionChanged(scope, rulesVersion); if (alive && seq === pollSeq) setError(message); }
+          catch (readError) { if (alive && seq === pollSeq) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
           return;
         }
         setError(e instanceof Error ? e.message : String(e));
       }
     };
-    timer = setTimeout(poll, 1000); return () => { alive = false; clearTimeout(timer); };
-  }, [projectId, scopeKey(scope), plans?.status, rulesVersion]);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') schedule(0);
+      else { clearTimeout(timer); pollSeq += 1; }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    schedule(delay);
+    return () => { alive = false; clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); };
+  }, [projectId, scopeKey(scope), plans?.status, rulesVersion, acceptPlans]);
   const compose = async (selected: StructureScope, generate = true) => {
     showPlans(); setError('');
     // A card click carries the exact lecture even if React has not yet applied its selection.
@@ -211,12 +242,54 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     }
     finally { if (generation.current === token) { setWorking(false); setReadingPlans(false); } }
   };
+  const requestLatestRules = async () => {
+    const selected = scope, latest = plans?.currentRulesVersion;
+    if (!selected || !latest) return;
+    const token = ++generation.current; request.current += 1; setWorking(true); setError('');
+    try {
+      const next = await api.structurePlans(projectId, selected, latest);
+      if (generation.current !== token || scopeKey(currentScope.current) !== scopeKey(selected)) return;
+      if (next.status === 'idle' && next.confirmation?.enabled) setConfirmation({ scope: selected, plan: next.confirmation });
+      else if (next.confirmation && !next.confirmation.enabled && next.confirmation.message) setError(next.confirmation.message);
+      else acceptPlans(next, latest);
+    } catch (e) {
+      if (generation.current !== token) return;
+      if (isSelectionChanged(e)) {
+        try { const { message } = await handleSelectionChanged(selected, latest); if (generation.current === token) setError(message); }
+        catch (readError) { if (generation.current === token) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
+    finally { if (generation.current === token) setWorking(false); }
+  };
+  const requestMissingOpenings = async () => {
+    const selected = scope, version = currentRules.current;
+    if (!selected) return;
+    const token = ++generation.current; request.current += 1; setWorking(true); setError('');
+    try {
+      const next = await api.structurePlans(projectId, selected, version, { fillMissingOpenings: true });
+      if (generation.current !== token || scopeKey(currentScope.current) !== scopeKey(selected)) return;
+      if (next.confirmation?.enabled) setConfirmation({ scope: selected, plan: next.confirmation });
+      else if (next.confirmation?.message) setError(next.confirmation.message);
+      else acceptPlans(next, version);
+    } catch (e) {
+      if (generation.current !== token) return;
+      if (isSelectionChanged(e)) {
+        try { const { message } = await handleSelectionChanged(selected, version); if (generation.current === token) setError(message); }
+        catch (readError) { if (generation.current === token) setError(`范围或版本已变化，重新读取失败：${readError instanceof Error ? readError.message : String(readError)}`); }
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
+    finally { if (generation.current === token) setWorking(false); }
+  };
   const confirmComposition = async () => {
     if (!confirmation?.plan.id || submitLock.current) return;
     submitLock.current = true;
     const selected = confirmation.scope, plan = confirmation.plan, version = plan.rulesVersion ?? currentRules.current, token = ++generation.current;
     setConfirmation(null); setWorking(true); setError('');
-    try { const next = plan.retry && plan.taskKey ? await api.retryStructurePlans(projectId, selected, plan.taskKey, version, plan.id!) : await api.generateStructurePlans(projectId, selected, plan.id!, !!plan.continuation, version); if (generation.current === token) acceptPlans(next, version); }
+    try { const next = plan.retry && plan.taskKey ? await api.retryStructurePlans(projectId, selected, plan.taskKey, version, plan.id!) : await api.generateStructurePlans(projectId, selected, plan.id!, !!plan.continuation, version, !!plan.fillMissingOpenings); if (generation.current === token) acceptPlans(next, version); }
     catch (e) {
       if (generation.current === token) {
         if (isSelectionChanged(e)) {
@@ -300,10 +373,38 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   };
   const activeDraft = workspace?.drafts.find(item => item.projectId === active);
   const draftLabel = activeDraft ? structureDraftLabel(activeDraft.planId, plans?.plans ?? []) : undefined;
-  const bridge: StructureEditorBridge = { ownerId: projectId, scope, rightWidth: plansVisible ? 350 : 0, preview, previewRequest, previewFolder: folder, onScope, onCompose: (selected, generate) => void compose(selected, generate), onClosePreview: closePreview, onShowPlans: showPlans, registerSave, registerProductRefresh, onReturnToProject: () => void switchTo(null), onAnalysisUpdated: () => { const selected = currentScope.current; if (selected) void refreshPlans(selected); }, draftLabel,
-    batchExport: selectedIds.length ? { projectId, title: projectTitle, ordinals: (plans?.plans ?? []).flatMap((plan, index) => selectedIds.includes(plan.id) ? [index + 1] : []), onExport: exportSelected } : undefined };
+  const composeRef = React.useRef(compose); composeRef.current = compose;
+  const switchToRef = React.useRef(switchTo); switchToRef.current = switchTo;
+  const refreshRef = React.useRef(refreshPlans); refreshRef.current = refreshPlans;
+  const exportRef = React.useRef(exportSelected); exportRef.current = exportSelected;
+  const onComposeStable = React.useCallback((selected: StructureScope, generate?: boolean) => void composeRef.current(selected, generate), []);
+  const onReturnStable = React.useCallback(() => void switchToRef.current(null), []);
+  const onAnalysisUpdatedStable = React.useCallback(() => { const selected = currentScope.current; if (selected) void refreshRef.current(selected); }, []);
+  const onExportStable = React.useCallback((options: StructureBatchExportOptions) => exportRef.current(options), []);
+  const bridgeOrdinals = React.useMemo(() => {
+    if (!selectedIds.length) return null;
+    const idSet = new Set(selectedIds);
+    return (plans?.plans ?? []).flatMap((plan, index) => idSet.has(plan.id) ? [index + 1] : []);
+  }, [plans?.plans, selectedIds]);
+  const batchExport = React.useMemo<StructureBatchExportSelection | undefined>(
+    () => bridgeOrdinals ? { projectId, title: projectTitle, ordinals: bridgeOrdinals, onExport: onExportStable } : undefined,
+    [projectId, projectTitle, bridgeOrdinals, onExportStable],
+  );
+  const onProjectRef = React.useRef(onProject);
+  onProjectRef.current = onProject;
+  const onLeaveRef = React.useRef(onLeave);
+  onLeaveRef.current = onLeave;
+  const onProjectStable = React.useCallback((id: string) => onProjectRef.current(id), []);
+  const onLeaveStable = React.useCallback(() => onLeaveRef.current(), []);
+  const rightWidth = plansVisible ? 350 : 0;
+  const bridge = React.useMemo<StructureEditorBridge>(() => ({
+    ownerId: projectId, scope, rightWidth, preview, previewRequest, previewFolder: folder,
+    onScope, onCompose: onComposeStable, onClosePreview: closePreview, onShowPlans: showPlans,
+    registerSave, registerProductRefresh, onReturnToProject: onReturnStable, onAnalysisUpdated: onAnalysisUpdatedStable,
+    draftLabel, batchExport,
+  }), [projectId, scope, rightWidth, preview, previewRequest, folder, onScope, onComposeStable, closePreview, showPlans, registerSave, registerProductRefresh, onReturnStable, onAnalysisUpdatedStable, draftLabel, batchExport]);
   return <div data-active-structure-draft={active} inert={!!confirmation}>
-    {workspace && <div inert={switching} aria-busy={switching}><ProjectView key={active} projectId={active} onProject={onProject} onLeave={onLeave} structure={bridge} /></div>}
+    {workspace && <div inert={switching} aria-busy={switching}><ProjectView key={active} projectId={active} onProject={onProjectStable} onLeave={onLeaveStable} structure={bridge} /></div>}
     {!workspace && <div className="p-6 text-[13px]">正在读取工程与个人草稿…</div>}
     <aside aria-label={localPlans ? '本机结构方案' : '公共结构方案'} className={`fixed z-40 flex flex-col rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] text-[var(--text)] shadow-lg transition-all duration-200 ${plansVisible ? 'opacity-100' : 'pointer-events-none translate-x-4 opacity-0'}`} style={{ top: 40, right: 8, bottom: 8, width: 334 }} aria-hidden={!plansVisible} inert={!plansVisible}>
       <div className="flex items-center gap-2 border-b border-[var(--border)] p-3"><ListVideo size={16} /><strong className="flex-1 text-[13px]">{planTitle}</strong><button aria-label="收起方案" className={button} onClick={() => setPlansOpen(false)}><X size={14} /></button></div>
@@ -316,6 +417,8 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           <p className="font-medium" role="status">{readingPlans ? '正在读取已有方案…' : `${groups.length} 个开头 · ${plans?.plans.length ?? 0} 条方案`}</p>
           {plans?.coverage && <div role="status" aria-label="开头覆盖进度" className="mt-1 text-[11px] text-[var(--text-muted)] animate-in fade-in duration-150">{['ai-structure-plans-v5', 'ai-structure-plans-v6', 'ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9', 'ai-structure-plans-v10'].includes(plans.version ?? '') ? <><p>本轮已处理 {plans.coverage.total - plans.coverage.remainingIds.length}/{plans.coverage.total} 个开头</p>{!!plans.coverage.remainingIds.length && <p className="mt-1">待补充 {plans.coverage.remainingIds.length} 个开头</p>}{plans.coverage.openingCovered != null && plans.coverage.openingCovered < plans.coverage.total && <p className="mt-1">其中 {plans.coverage.total - plans.coverage.openingCovered} 个开头暂未生成可用方案</p>}</> : <><p>开头已覆盖 {plans.coverage.covered}/{plans.coverage.total}</p>{plans.coverage.remainingIds.length > 0 ? <p className="mt-1">还有 {plans.coverage.remainingIds.length} 个开头未生成有效方案</p> : plans.coverage.total > 0 && <p className="mt-1">全部可用开头已有有效方案</p>}</>}</div>}
           {needsStructureGeneration(plans) && <button className={`${button} mt-2 w-full border-transparent bg-[var(--accent)] text-[var(--accent-text,#fff)] hover:brightness-110`} disabled={working || switching} onClick={() => void compose(scope)}>{working ? '正在读取…' : plans?.status === 'idle' ? '拼结构' : '继续拼结构'}</button>}
+          {canUpgradeStructureRules(plans) && <button className={`${button} mt-2 w-full`} disabled={working || switching} onClick={() => void requestLatestRules()}>按当前规则重拼</button>}
+          {canFillMissingOpenings(plans) && <button className={`${button} mt-2 w-full`} disabled={working || switching} onClick={() => void requestMissingOpenings()}>补充未出方案的开头</button>}
           {plans?.status === 'busy' && <p className="mt-2">公共任务正在处理或等待恢复，未重复生成</p>}
           {plans?.status === 'running' && <p className="mt-2 text-[var(--text-muted)]">AI 正在拼结构，返回后自动保存；切换或重开只读取进度，不重复发送</p>}
           {plans?.status === 'failed' && <p role="alert" className="mt-2 text-[var(--warn)]">本次生成失败，已有方案已保留</p>}

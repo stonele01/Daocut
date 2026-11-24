@@ -212,7 +212,7 @@ function clipIdAt(film: Film | null, loc: string): string | null {
   return at ? film?.tracks[at.track]?.clips[at.clip]?.id ?? null : null;
 }
 
-export function ProjectView({ projectId, onProject, onLeave, structure }: {
+export const ProjectView = React.memo(function ProjectView({ projectId, onProject, onLeave, structure }: {
   projectId: string;
   structure?: StructureEditorBridge;
   /** go to another project */
@@ -1567,7 +1567,7 @@ export function ProjectView({ projectId, onProject, onLeave, structure }: {
     setAiRuns({});
     const load = async () => {
       const results = await Promise.all(ids.map(async (id) => {
-        try { const state = await api.liveAnalysis(analysisProjectId, id); return [id, { ...state.analysis, analyses: state.analyses }] as const; }
+        try { const state = await api.liveAnalysis(analysisProjectId, id, undefined, { segments: false }); return [id, { ...state.analysis, analyses: state.analyses }] as const; }
         catch { return [id, { stale: true }] as const; }
       }));
       if (cancelled) return;
@@ -3734,7 +3734,7 @@ export function ProjectView({ projectId, onProject, onLeave, structure }: {
       <Toast toast={toast.current} />
     </div>
   );
-}
+});
 
 interface GeometryStore {
   get: () => StageGeometry | null;

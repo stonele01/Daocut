@@ -16,7 +16,7 @@ export interface StructurePlansState {
   generationMethod?: 'ai'; canContinue?: boolean; recoverable?: boolean; retryable?: boolean;
   usablePlanIds?: string[];
   coverage?: { total: number; covered: number; openingCovered?: number; remainingIds: string[]; openingIds: string[]; excluded: { id: string; reason: string; startMs?: number; endMs?: number; text?: string }[]; targetVariants?: number | null; targetCounts?: Record<string, number>; totalVariants?: number; totalDistinctVariants?: number; remainingVariants?: number; perOpening?: { openingId: string; savedCount: number; distinctCount: number; remaining: number }[] };
-  confirmation?: { enabled: boolean; retry?: boolean; taskKey?: string; id?: string; rulesVersion?: string; message?: string; service?: { model?: string; provider?: string; endpoint?: string }; requestCount?: number; candidateCount?: number; transcriptSegments?: number; openingCount?: number; batchCount?: number; batchBasis?: string; continuation?: boolean; visibility?: string; targetVariants?: number | null; existingPlanCount?: number; plannedNewVariants?: number };
+  confirmation?: { enabled: boolean; retry?: boolean; fillMissingOpenings?: boolean; taskKey?: string; id?: string; rulesVersion?: string; message?: string; service?: { model?: string; provider?: string; endpoint?: string }; requestCount?: number; candidateCount?: number; transcriptSegments?: number; openingCount?: number; batchCount?: number; batchBasis?: string; continuation?: boolean; visibility?: string; targetVariants?: number | null; existingPlanCount?: number; plannedNewVariants?: number };
   mediaReview?: ProductMediaReview;
   mediaReviewOrigin?: 'shared' | 'local';
   visualReview?: ProductVisualReview;
@@ -30,6 +30,18 @@ export interface StructureWorkspaceState { ownerId: string; activeProjectId: str
 export function needsStructureGeneration(state: StructurePlansState | null): boolean {
   return state?.status === 'idle' || !!(state?.status === 'complete' && state.canContinue && state.complete === false
     && (state.requestCount ?? 0) > 0 && state.coverage?.remainingIds.length);
+}
+
+export function canUpgradeStructureRules(state: StructurePlansState | null): boolean {
+  return !!(state?.currentRulesVersion && state.version && state.version !== state.currentRulesVersion
+    && !state.savedVersions?.some(item => item.version === state.currentRulesVersion)
+    && !['running', 'busy'].includes(state.status));
+}
+
+export function canFillMissingOpenings(state: StructurePlansState | null): boolean {
+  return !!(state?.status === 'complete' && state.complete === true && state.coverage
+    && state.coverage.openingCovered != null && state.coverage.openingCovered < state.coverage.total
+    && state.confirmation?.enabled);
 }
 
 export { isSavedStructurePlanUsable } from '../../../server/structure-plan-availability.mjs';

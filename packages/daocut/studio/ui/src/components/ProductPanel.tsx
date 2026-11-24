@@ -36,6 +36,10 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
   const selectedRange = ranges.find(r => r.id === intervalId);
   const [state, setState] = React.useState<LiveAnalysisState | null>(null);
   const [preparation, setPreparation] = React.useState<ProductWorkflowStatus | null>(null);
+  const [transcriptSegments, setTranscriptSegments] = React.useState<LiveAnalysisState['transcription']['segments'] | null>(null);
+  const [loadingSegments, setLoadingSegments] = React.useState(false);
+  const sourceKeyRef = React.useRef(`${projectId}:${sourceId}`);
+  sourceKeyRef.current = `${projectId}:${sourceId}`;
   const [error, setError] = React.useState('');
   const [confirm, setConfirm] = React.useState<'transcribe' | 'analyze' | 'rerun' | null>(null);
   const [starting, setStarting] = React.useState(false);
@@ -62,8 +66,9 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
       try {
-        const [next, prepared] = await Promise.all([api.liveAnalysis(projectId, sourceId).then(next => { if (!cancelled) setState(next); return next; }), api.productWorkflowStatus(projectId, sourceId)]);
+        const [next, prepared] = await Promise.all([api.liveAnalysis(projectId, sourceId, undefined, { segments: false }).then(next => { if (!cancelled) setState(next); return next; }), api.productWorkflowStatus(projectId, sourceId)]);
         if (cancelled) return;
+        if (next.transcription.status !== 'complete') setTranscriptSegments(null);
         setState(next); setPreparation(prepared); setError('');
         await refreshCompleted(next);
         const splitKey = prepared.discovery.runId && `discovery:${prepared.discovery.runId}`;
@@ -82,7 +87,7 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
     const submittedScope = scope;
     setStarting(true); setError('');
     try {
-      const next = await api.liveAnalysis(projectId, sourceId);
+      const next = await api.liveAnalysis(projectId, sourceId, undefined, { segments: false });
       await refreshCompleted(next);
       if (currentSource.current !== sourceKey) return;
       setState(next);
@@ -92,7 +97,34 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
     } catch (e) { if (currentScope.current === submittedScope) { setError(e instanceof Error ? e.message : String(e)); setConfirm(null); } }
     finally { setStarting(false); }
   };
-  React.useEffect(() => { setState(null); setPreparation(null); }, [projectId, sourceId]);
+  const segmentsSeqRef = React.useRef(0);
+  const loadSegments = React.useCallback(async () => {
+    const key = `${projectId}:${sourceId}`;
+    const seq = ++segmentsSeqRef.current;
+    if (!sourceId) return;
+    setLoadingSegments(true);
+    try {
+      const full = await api.liveAnalysis(projectId, sourceId);
+      if (sourceKeyRef.current === key && segmentsSeqRef.current === seq) {
+        setTranscriptSegments(full.transcription.segments);
+      }
+    } catch (e) {
+      if (sourceKeyRef.current === key && segmentsSeqRef.current === seq) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (sourceKeyRef.current === key && segmentsSeqRef.current === seq) {
+        setLoadingSegments(false);
+      }
+    }
+  }, [projectId, sourceId]);
+  React.useEffect(() => {
+    segmentsSeqRef.current += 1;
+    setState(null);
+    setPreparation(null);
+    setTranscriptSegments(null);
+    setLoadingSegments(false);
+  }, [projectId, sourceId]);
   const selectedAnalysis = state?.analyses?.[intervalId] ?? (state?.analysis.intervalId === intervalId ? state.analysis : undefined);
   const runningAnalysis = Object.values(state?.analyses ?? { selected: state?.analysis }).find(a => a?.status === 'running');
   const status = (s: string) => ({ idle: '未开始', running: '进行中', complete: '已完成', failed: '失败' }[s] ?? s);
@@ -131,6 +163,8 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
       request={{ sourceId, action: confirm === 'transcribe' ? needsTranscript ? 'transcription' : 'discovery' : 'analysis', ...(confirm === 'transcribe' && !needsTranscript ? { prepare: true } : {}), ...(confirm !== 'transcribe' && selectedRange ? { productId: selectedRange.productId, intervalId: selectedRange.id } : {}), rerun: confirm === 'rerun', retry: confirm === 'transcribe' ? needsTranscript ? state.transcription.status === 'failed' : preparation?.discovery.status === 'failed' : confirm !== 'rerun' && selectedAnalysis?.status === 'failed' }}
       onDone={requestFinished} onClose={() => { setConfirm(null); setTick(n => n + 1); }} />}
   </>;
+  const segmentCount = state?.transcription.segmentCount ?? state?.transcription.segments.length ?? 0;
+  const visibleSegments = state?.transcription.segments.length ? state.transcription.segments : (transcriptSegments ?? []);
   const details = <details className="text-[11px] text-[var(--text-muted)]">
       <summary className="cursor-pointer transition-colors hover:text-[var(--accent)]">分析详情</summary>
     {sources.length > 0 ? <select aria-label="分析来源视频" value={sourceId} disabled={starting || !!confirm} onChange={(e) => onSelectSource(e.target.value)} className="mt-2 w-full rounded bg-[var(--dock-pane)] p-1">{sources.map((s) => <option key={s.id} value={s.id}>{s.assetPath}</option>)}</select> : <p className="mt-2">请先选择有关联视频的商品。</p>}
@@ -141,7 +175,7 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
       <p className="mt-2">文字分析：{status(selectedAnalysis?.status === 'complete' && !selectedComplete ? 'idle' : selectedAnalysis?.status ?? 'idle')}{selectedAnalysis?.error ? ` · ${selectedAnalysis?.error}` : ''}</p>
       {selectedAnalysis?.progress && <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">已完成 {selectedAnalysis?.progress.completedWindows}/{selectedAnalysis?.progress.totalWindows} 段 · 复用 {selectedAnalysis?.progress.resumedWindows} 段 · 请求 {selectedAnalysis?.progress.requestAttempts} 次 · {Math.round(selectedAnalysis?.progress.elapsedMs / 1000)} 秒</p>}
       {selectedAnalysis?.status === 'failed' && <p className="mt-1 text-[10.5px] text-[var(--warn)]">显式重试会复用已完成分段；失败或提交不确定的分段再次请求可能计费。</p>}
-      {state.transcription.segments.length > 0 && <details className="mt-2"><summary className="cursor-pointer">转写文本 · {state.transcription.segments.length} 条</summary><div className="mt-1 max-h-52 overflow-y-auto">{state.transcription.segments.map((s, i) => <button key={`${s.startMs}-${i}`} className="block w-full border-t border-[var(--border)] py-1 text-left" onClick={() => onLocate(sourceId, s.startMs)}><span className="text-[var(--text-muted)]">{sourceTime(s.startMs)} – {sourceTime(s.endMs)}</span><span className="block">{s.text}</span></button>)}</div></details>}
+      {segmentCount > 0 && <details className="mt-2" onToggle={e => { if (e.currentTarget.open && !state.transcription.segments.length && !loadingSegments) void loadSegments(); }}><summary className="cursor-pointer">转写文本 · {segmentCount} 条</summary><div className="mt-1 max-h-52 overflow-y-auto">{loadingSegments && !visibleSegments.length ? <p className="py-1">正在加载转写文本…</p> : visibleSegments.map((s, i) => <button key={`${s.startMs}-${i}`} className="block w-full border-t border-[var(--border)] py-1 text-left" onClick={() => onLocate(sourceId, s.startMs)}><span className="text-[var(--text-muted)]">{sourceTime(s.startMs)} – {sourceTime(s.endMs)}</span><span className="block">{s.text}</span></button>)}</div></details>}
     </>}
   </details>;
   return children({ action, transcription, feedback, details });
