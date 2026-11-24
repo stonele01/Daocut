@@ -301,6 +301,37 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
   assert.equal(executedRetry, false, 'uncertain retry never auto-executes without explicit retryAcknowledged');
   assert.equal(guardProgress.status, 'failed');
   assert.equal(guardProgress.products.p_fail.analyze.status, 'retry_required');
+
+  // Cooperative pause stops scheduling remaining items at safe boundaries, then resumes without re-running completed work.
+  const pauseCalls = [];
+  let releaseFirst;
+  const firstEntered = new Promise(r => { releaseFirst = r; });
+  let continueFirst;
+  const holdFirst = new Promise(r => { continueFirst = r; });
+  const pausePipe = createWholeLivePipeline({
+    productWorkflow: {
+      status: async () => ({ transcription: { status: 'complete' }, discoveryReady: true }),
+      plan: async (_r, req) => ({ enabled: true, req }),
+      execute: async (_r, { plan }) => {
+        pauseCalls.push(plan.req.productId);
+        if (plan.req.productId === 'p_fail') { releaseFirst(); await holdFirst; }
+      },
+      wait: async () => {},
+    },
+    liveAnalysis: { view: async () => ({ transcription: { status: 'complete' }, analysis: { status: 'idle', stale: false } }) },
+    discovery: { view: async () => ({ status: 'complete', stale: false }) },
+    structurePlans,
+  });
+  await pausePipe.start(root, { confirmed: true, maxConcurrency: 1 });
+  await firstEntered;
+  const duringPause = await pausePipe.pause(root);
+  assert.equal(duringPause.pauseRequested, true);
+  continueFirst();
+  await pausePipe.wait(root);
+  const pausedState = await pausePipe.status(root);
+  assert.equal(pausedState.status, 'paused');
+  assert.equal(pausedState.resumable, true);
+  assert.deepEqual(pauseCalls, ['p_fail'], 'second product must not dispatch after pause requested');
 });
 
 test('1.4 reopening same live folder prefers existing analyzed project instead of opening empty duplicate', async () => {

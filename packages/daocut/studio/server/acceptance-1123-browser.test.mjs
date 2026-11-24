@@ -35,7 +35,7 @@ test('11.23 browser E2E: home/project counters, whole-live no auto-export, 6 ope
 
   let studio, browser, page;
   const pageErrors = [], forbiddenExports = [], structureRequests = [], wholeLiveCalls = [];
-  let wholeLiveDone = false;
+  let wholeLivePhase = 'idle'; // 'idle' | 'running' | 'paused' | 'complete'
   let exportStarted = false;
   let unfinishedExportFiles = 0;
   let refillSubmitted = false;
@@ -120,7 +120,7 @@ test('11.23 browser E2E: home/project counters, whole-live no auto-export, 6 ope
     ];
     const overviewPayload = () => ({
       productsTotal: 2,
-      productsWithoutFirstPlan: wholeLiveDone ? 0 : 1,
+      productsWithoutFirstPlan: wholeLivePhase === 'complete' ? 0 : 1,
       unusedCandidateOpenings: refillSubmitted ? 4 : 5,
       openingStatusCounts: { used: refillSubmitted ? 2 : 1, unsubmitted: refillSubmitted ? 0 : 1, submitted_pending: 1, request_failed: 1, model_empty: 1, rule_rejected: 1 },
       exportStarted,
@@ -160,10 +160,34 @@ test('11.23 browser E2E: home/project counters, whole-live no auto-export, 6 ope
       const url = new URL(route.request().url());
       wholeLiveCalls.push({ method: route.request().method(), path: url.pathname });
       if (url.pathname.endsWith('/start')) {
-        wholeLiveDone = true;
-        return route.fulfill({ json: { version: 1, id: 'wl-1', status: 'complete', sources: { s1: { transcribe: 'complete', discover: 'complete' } }, products: { p1: { productId: 'p1', name: '豆浆', sourceId: 's1', intervalIds: ['i1'], analyze: { status: 'complete' }, compose: { status: 'complete', planCount: 1 } } } } });
+        wholeLivePhase = wholeLivePhase === 'idle' ? 'running' : 'complete';
+        return route.fulfill({ json: {
+          version: 1,
+          id: 'wl-1',
+          status: wholeLivePhase,
+          active: wholeLivePhase === 'running',
+          sources: { s1: { transcribe: 'complete', discover: 'complete' } },
+          products: { p1: { productId: 'p1', name: '豆浆', sourceId: 's1', intervalIds: ['i1'], analyze: { status: wholeLivePhase === 'complete' ? 'complete' : 'running', completedIntervals: [], failedIntervals: {} }, compose: { status: wholeLivePhase === 'complete' ? 'complete' : 'idle', planCount: wholeLivePhase === 'complete' ? 1 : 0 } } },
+        } });
       }
-      return route.fulfill({ json: { status: wholeLiveDone ? 'complete' : 'idle', active: false, sources: {}, products: {} } });
+      if (url.pathname.endsWith('/pause')) {
+        wholeLivePhase = 'paused';
+        return route.fulfill({ json: {
+          version: 1,
+          id: 'wl-1',
+          status: 'paused',
+          active: false,
+          resumable: true,
+          sources: { s1: { transcribe: 'complete', discover: 'complete' } },
+          products: { p1: { productId: 'p1', name: '豆浆', sourceId: 's1', intervalIds: ['i1'], analyze: { status: 'paused', completedIntervals: [], failedIntervals: {} }, compose: { status: 'paused', planCount: 0 } } },
+        } });
+      }
+      return route.fulfill({ json: {
+        status: wholeLivePhase,
+        active: wholeLivePhase === 'running',
+        sources: wholeLivePhase === 'idle' ? {} : { s1: { transcribe: 'complete', discover: 'complete' } },
+        products: wholeLivePhase === 'idle' ? {} : { p1: { productId: 'p1', name: '豆浆', sourceId: 's1', intervalIds: ['i1'], analyze: { status: wholeLivePhase === 'complete' ? 'complete' : 'running', completedIntervals: [], failedIntervals: {} }, compose: { status: wholeLivePhase === 'complete' ? 'complete' : 'idle', planCount: wholeLivePhase === 'complete' ? 1 : 0 } } },
+      } });
     });
     await page.route('**/live-analysis**', route => route.fulfill({
       json: { transcription: { status: 'complete', segments: [] }, analysis: { status: 'complete', intervalId: 'i1', productId: 'p1', rangeStartMs: 0, rangeEndMs: 25000, stale: false, currentRunId: 'run-1' } },
@@ -233,16 +257,38 @@ test('11.23 browser E2E: home/project counters, whole-live no auto-export, 6 ope
     await homeOverview.locator('..').locator('button').first().click();
     await homeOverview.waitFor({ state: 'hidden' });
 
-    // 2) Verify project topbar counters & whole-live button without auto-export
+    // 2) Verify project topbar counters, confirmation interception, cooperative pause & resume without auto-export
     const counters = page.getByTestId('project-overview-counters');
     await counters.waitFor();
     assert.match(await counters.innerText(), /待出首条方案商品\s*1/);
     assert.match(await counters.innerText(), /未用候选开头\s*5/);
     assert.equal(await page.getByTestId('unfinished-export-counter').count(), 0, 'unfinished export counter hidden before export starts');
 
-    await page.locator('button[data-action="whole-live-analyze"]').click();
+    const startBtn = page.locator('button[data-action="whole-live-analyze"]');
+    await startBtn.click();
+    const wlDialog = page.getByRole('dialog', { name: '确认整场分析' });
+    await wlDialog.waitFor();
+    assert.equal(wholeLiveCalls.filter(c => c.path.endsWith('/start')).length, 0, 'must open confirmation dialog before calling /start');
+    await wlDialog.getByRole('button', { name: '取消', exact: true }).click();
+    await wlDialog.waitFor({ state: 'hidden' });
+    assert.equal(wholeLiveCalls.filter(c => c.path.endsWith('/start')).length, 0, 'cancelling confirmation sends 0 /start requests');
+
+    await startBtn.click();
+    await wlDialog.waitFor();
+    await wlDialog.getByRole('button', { name: '确认开始', exact: true }).click();
+    const pauseBtn = page.locator('button[data-action="whole-live-pause"]');
+    await pauseBtn.waitFor();
+    assert.match(await page.getByTestId('whole-live-progress-pill').innerText(), /分析 0\/1 · 拼结构 0\/1/);
+
+    await pauseBtn.click();
+    await page.waitForFunction(() => document.querySelector('button[data-action="whole-live-analyze"]')?.textContent?.includes('继续整场分析'));
+    assert.ok(wholeLiveCalls.some(c => c.method === 'POST' && c.path.endsWith('/whole-live/pause')));
+
+    await startBtn.click();
+    await wlDialog.waitFor();
+    await wlDialog.getByRole('button', { name: '确认继续', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('[data-testid="project-overview-counters"]')?.textContent?.includes('待出首条方案商品 0'));
-    assert.ok(wholeLiveCalls.some(c => c.method === 'POST' && c.path.endsWith('/whole-live/start')));
+    assert.equal(wholeLiveCalls.filter(c => c.method === 'POST' && c.path.endsWith('/whole-live/start')).length, 2);
     assert.equal(forbiddenExports.length, 0, 'whole-live completion must never trigger auto-export');
 
     // 3) Inspect StructureWorkspace: 6 opening statuses, short/dedup badges, prioritized unsubmitted refill

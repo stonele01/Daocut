@@ -27,6 +27,7 @@ async function writeProgress(root, state) {
 export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discovery, structurePlans, authorizeTask = async () => {} } = {}) {
   const activeRuns = new Map();
   const startingRuns = new Map();
+  const pauseRequests = new Set();
   const stateLocks = new Map();
 
   const updateProgress = async (root, mutator) => {
@@ -44,16 +45,28 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
   async function status(root) {
     const saved = await readProgress(root);
     const active = activeRuns.has(root);
-    if (!saved) return { status: 'idle', active: false, sources: {}, products: {} };
+    const pauseRequested = Boolean(saved?.pauseRequested || pauseRequests.has(root));
+    if (!saved) return { status: 'idle', active: false, pauseRequested, sources: {}, products: {} };
     if (saved.status === 'running' && !active) {
-      return { ...saved, status: 'interrupted', active: false, resumable: true };
+      return { ...saved, status: 'interrupted', active: false, pauseRequested: false, resumable: true };
     }
-    return { ...saved, active };
+    return { ...saved, active, ...(active ? { pauseRequested } : {}) };
+  }
+
+  async function pause(root) {
+    if (!activeRuns.has(root) && !startingRuns.has(root)) return status(root);
+    pauseRequests.add(root);
+    await updateProgress(root, s => {
+      if (s.status === 'running') s.pauseRequested = true;
+    }).catch(() => {});
+    return status(root);
   }
 
   async function runSourcePrepare(root, sourceId, { retryAcknowledged = false } = {}) {
+    if (pauseRequests.has(root)) return false;
     const wf = await productWorkflow.status(root, sourceId);
     if (wf.transcription.status !== 'complete') {
+      if (pauseRequests.has(root)) return false;
       await updateProgress(root, s => {
         s.sources[sourceId] = { ...(s.sources[sourceId] ?? {}), transcribe: 'running' };
       });
@@ -63,6 +76,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
         if (plan.retryRequired === true && retryAcknowledged !== true) {
           throw new HttpError(409, '转写任务状态不明确，需人工确认重试，未自动重发');
         }
+        if (pauseRequests.has(root)) return false;
         await productWorkflow.execute(root, { confirmed: true, plan, retryAcknowledged: retryAcknowledged === true });
         await productWorkflow.wait(root, sourceId);
         const after = await productWorkflow.status(root, sourceId);
@@ -78,8 +92,10 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
       await updateProgress(root, s => { s.sources[sourceId] = { ...(s.sources[sourceId] ?? {}), transcribe: 'complete' }; });
     }
 
+    if (pauseRequests.has(root)) return false;
     const afterTranscribe = await productWorkflow.status(root, sourceId);
     if (!afterTranscribe.discoveryReady) {
+      if (pauseRequests.has(root)) return false;
       await updateProgress(root, s => { s.sources[sourceId] = { ...(s.sources[sourceId] ?? {}), discover: 'running' }; });
       try {
         const dView = await discovery.view(root, sourceId);
@@ -89,6 +105,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
           if (plan.retryRequired === true && retryAcknowledged !== true) {
             throw new HttpError(409, '拆品任务状态不明确，需人工确认重试，未自动重发');
           }
+          if (pauseRequests.has(root)) return false;
           await productWorkflow.execute(root, { confirmed: true, plan, retryAcknowledged: retryAcknowledged === true });
           await productWorkflow.wait(root, sourceId);
         }
@@ -108,9 +125,11 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     } else {
       await updateProgress(root, s => { s.sources[sourceId] = { ...(s.sources[sourceId] ?? {}), discover: 'complete' }; });
     }
+    return true;
   }
 
   async function processProduct(root, product, intervals, { retryAcknowledged = false } = {}) {
+    if (pauseRequests.has(root)) return;
     const sourceId = intervals[0].sourceId;
     const intervalIds = intervals.map(i => i.id);
     await updateProgress(root, s => {
@@ -123,7 +142,9 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     const completedIntervals = [];
     const failedIntervals = {};
     let analyzeRetryRequired = false;
+    let pausedEarly = false;
     for (const interval of intervals) {
+      if (pauseRequests.has(root)) { pausedEarly = true; break; }
       try {
         const live = await liveAnalysis.view(root, sourceId, interval.id, product.id);
         if (live.analysis.status === 'complete' && live.analysis.stale === false) {
@@ -139,6 +160,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
           analyzeRetryRequired = true;
           throw new HttpError(409, '话术分析任务状态不明确，需人工确认重试，未自动重发');
         }
+        if (pauseRequests.has(root)) { pausedEarly = true; break; }
         await productWorkflow.execute(root, { confirmed: true, plan, retryAcknowledged: retryAcknowledged === true });
         await productWorkflow.wait(root, sourceId, product.id, interval.id);
         const after = await liveAnalysis.view(root, sourceId, interval.id, product.id);
@@ -155,10 +177,20 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
         };
       });
     }
-    const analyzeStatus = completedIntervals.length === intervals.length ? 'complete' : (completedIntervals.length > 0 ? 'partial' : (analyzeRetryRequired ? 'retry_required' : 'failed'));
+    const analyzeStatus = pausedEarly && completedIntervals.length < intervals.length ? 'paused'
+      : completedIntervals.length === intervals.length ? 'complete'
+      : (completedIntervals.length > 0 ? 'partial' : (analyzeRetryRequired ? 'retry_required' : 'failed'));
     await updateProgress(root, s => {
       s.products[product.id].analyze = { status: analyzeStatus, completedIntervals, failedIntervals };
     });
+    if (pausedEarly || pauseRequests.has(root)) {
+      if (!completedIntervals.length) {
+        await updateProgress(root, s => {
+          s.products[product.id].compose = { status: 'paused', planCount: s.products[product.id].compose?.planCount ?? 0 };
+        });
+      }
+      return;
+    }
     if (!completedIntervals.length) {
       await updateProgress(root, s => {
         s.products[product.id].compose = { status: 'skipped', planCount: 0, error: analyzeRetryRequired ? '话术分析需人工确认重试' : '没有已完成的话术分析区间' };
@@ -178,6 +210,12 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
       if (current.status === 'failed' && current.recoverable) {
         current = await structurePlans.recover(root, { ...composeReq, taskKey: current.taskKey });
       }
+      if (pauseRequests.has(root)) {
+        await updateProgress(root, s => {
+          s.products[product.id].compose = { status: current.plans?.length ? 'complete' : 'paused', planCount: current.plans?.length ?? 0 };
+        });
+        return;
+      }
       if (current.status === 'failed' && current.retryable && current.confirmation?.enabled) {
         if (retryAcknowledged !== true) {
           await updateProgress(root, s => {
@@ -193,6 +231,12 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
         if (current.confirmation.retry === true && retryAcknowledged !== true) {
           await updateProgress(root, s => {
             s.products[product.id].compose = { status: 'retry_required', planCount: current.plans?.length ?? 0, error: '上次拼结构结果或费用状态不明确，需人工确认重试，未自动重发' };
+          });
+          return;
+        }
+        if (pauseRequests.has(root)) {
+          await updateProgress(root, s => {
+            s.products[product.id].compose = { status: current.plans?.length ? 'complete' : 'paused', planCount: current.plans?.length ?? 0 };
           });
           return;
         }
@@ -223,6 +267,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     if (activeRuns.has(root)) return status(root);
     const existingStart = startingRuns.get(root);
     if (existingStart) return existingStart;
+    pauseRequests.delete(root);
 
     const boot = (async () => {
       if (activeRuns.has(root)) return status(root);
@@ -235,6 +280,9 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
       await updateProgress(root, s => {
         s.id = runId;
         s.status = 'running';
+        delete s.error;
+        delete s.pauseRequested;
+        delete s.resumable;
         s.startedAt = s.startedAt ?? new Date().toISOString();
         delete s.finishedAt;
         s.sources ??= {};
@@ -244,36 +292,50 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
       const job = (async () => {
         try {
           for (const source of targetSources) {
-            await runSourcePrepare(root, source.id, { retryAcknowledged });
+            if (pauseRequests.has(root)) break;
+            const prepared = await runSourcePrepare(root, source.id, { retryAcknowledged });
+            if (!prepared) break;
           }
-          const latest = (await readProductAnalysis(root)).analysis;
-          const productsBySource = [];
-          for (const source of targetSources) {
-            const visibleProducts = latest.products.filter(p => !p.sharedLayoutHidden && !p.joinedInto && p.sourceIds.includes(source.id));
-            for (const product of visibleProducts) {
-              const intervals = latest.intervals
-                .filter(i => i.sourceId === source.id && i.productId === product.id && !i.sharedLayoutHidden && !i.joinedScopeIds?.length)
-                .sort((a, b) => a.startMs - b.startMs);
-              if (intervals.length) productsBySource.push({ product, intervals });
+          if (!pauseRequests.has(root)) {
+            const latest = (await readProductAnalysis(root)).analysis;
+            const productsBySource = [];
+            for (const source of targetSources) {
+              const visibleProducts = latest.products.filter(p => !p.sharedLayoutHidden && !p.joinedInto && p.sourceIds.includes(source.id));
+              for (const product of visibleProducts) {
+                const intervals = latest.intervals
+                  .filter(i => i.sourceId === source.id && i.productId === product.id && !i.sharedLayoutHidden && !i.joinedScopeIds?.length)
+                  .sort((a, b) => a.startMs - b.startMs);
+                if (intervals.length) productsBySource.push({ product, intervals });
+              }
             }
+            // Prioritize products without a first plan yet.
+            const saved = await readProgress(root);
+            productsBySource.sort((a, b) => {
+              const aPlans = saved?.products?.[a.product.id]?.compose?.planCount ?? 0;
+              const bPlans = saved?.products?.[b.product.id]?.compose?.planCount ?? 0;
+              return (aPlans > 0 ? 1 : 0) - (bPlans > 0 ? 1 : 0);
+            });
+            const concurrency = Math.max(1, Math.min(8, Number(maxConcurrency) || 3));
+            let cursor = 0;
+            const worker = async () => {
+              while (cursor < productsBySource.length) {
+                if (pauseRequests.has(root)) return;
+                const next = productsBySource[cursor++];
+                if (next) await processProduct(root, next.product, next.intervals, { retryAcknowledged });
+              }
+            };
+            await Promise.all(Array.from({ length: Math.min(concurrency, productsBySource.length) }, () => worker()));
           }
-          // Prioritize products without a first plan yet.
-          const saved = await readProgress(root);
-          productsBySource.sort((a, b) => {
-            const aPlans = saved?.products?.[a.product.id]?.compose?.planCount ?? 0;
-            const bPlans = saved?.products?.[b.product.id]?.compose?.planCount ?? 0;
-            return (aPlans > 0 ? 1 : 0) - (bPlans > 0 ? 1 : 0);
-          });
-          const concurrency = Math.max(1, Math.min(8, Number(maxConcurrency) || 3));
-          let cursor = 0;
-          const worker = async () => {
-            while (cursor < productsBySource.length) {
-              const next = productsBySource[cursor++];
-              if (next) await processProduct(root, next.product, next.intervals, { retryAcknowledged });
-            }
-          };
-          await Promise.all(Array.from({ length: Math.min(concurrency, productsBySource.length) }, () => worker()));
+          const wasPaused = pauseRequests.has(root);
+          pauseRequests.delete(root);
           await updateProgress(root, s => {
+            delete s.pauseRequested;
+            if (wasPaused) {
+              s.status = 'paused';
+              s.resumable = true;
+              s.finishedAt = new Date().toISOString();
+              return;
+            }
             const productEntries = Object.values(s.products ?? {});
             const anySuccess = productEntries.some(p => p.compose?.status === 'complete' || p.analyze?.status === 'complete');
             const anyIncomplete = productEntries.some(p => p.analyze?.status !== 'complete' || (p.compose?.status && p.compose.status !== 'complete'));
@@ -281,7 +343,13 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
             s.finishedAt = new Date().toISOString();
           });
         } catch (error) {
-          await updateProgress(root, s => { s.status = 'failed'; s.error = error.message; s.finishedAt = new Date().toISOString(); });
+          pauseRequests.delete(root);
+          await updateProgress(root, s => {
+            delete s.pauseRequested;
+            s.status = 'failed';
+            s.error = error.message;
+            s.finishedAt = new Date().toISOString();
+          });
         } finally {
           activeRuns.delete(root);
         }
@@ -308,11 +376,16 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
       json(res, 200, await start(root, body));
       return true;
     }
+    if (rest === 'whole-live/pause' && req.method === 'POST') {
+      json(res, 200, await pause(root));
+      return true;
+    }
     return false;
   };
 
   return Object.assign(route, {
     start,
+    pause,
     status,
     busy: root => activeRuns.has(root),
     wait: async root => { await activeRuns.get(root); },

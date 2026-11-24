@@ -3166,35 +3166,87 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
   const [overviewSummary, setOverviewSummary] = React.useState<ProjectOverviewSummary | null>(null);
   const [wholeLive, setWholeLive] = React.useState<WholeLiveProgress | null>(null);
   const [wholeLiveStarting, setWholeLiveStarting] = React.useState(false);
+  const [wholeLivePausing, setWholeLivePausing] = React.useState(false);
+  const [wholeLiveConfirmOpen, setWholeLiveConfirmOpen] = React.useState(false);
+  const [wholeLiveDetailOpen, setWholeLiveDetailOpen] = React.useState(false);
+  const prevWholeLiveStatusRef = React.useRef<WholeLiveProgress['status'] | null>(null);
   const refreshOverview = React.useCallback(async () => {
     try { setOverviewSummary(await api.overviewSummary(ownerProjectId)); } catch { /* Keep existing counters if summary is momentarily unavailable. */ }
   }, [ownerProjectId]);
+  const acceptWholeLive = React.useCallback((next: WholeLiveProgress, notifyOnFinish: boolean) => {
+    const prev = prevWholeLiveStatusRef.current;
+    prevWholeLiveStatusRef.current = next.status;
+    setWholeLive(next);
+    if (notifyOnFinish && prev === 'running' && next.status !== 'running') {
+      void refreshOverview();
+      structure?.onAnalysisUpdated?.();
+      if (next.status === 'complete') toast.show('整场分析与拼结构已完成（未自动导出）');
+      else if (next.status === 'partial') toast.show('整场分析部分完成，请点进度标签查看失败或待确认项');
+      else if (next.status === 'paused') toast.show('整场分析已暂停，已完成进度已保留');
+      else if (next.status === 'failed') toast.showError(next.error || '整场分析未完成');
+    }
+  }, [refreshOverview, structure, toast]);
   React.useEffect(() => {
+    prevWholeLiveStatusRef.current = null;
     void refreshOverview();
-    void api.wholeLiveStatus(ownerProjectId).then(setWholeLive).catch(() => {});
-  }, [ownerProjectId, refreshOverview]);
+    void api.wholeLiveStatus(ownerProjectId).then(next => acceptWholeLive(next, false)).catch(() => {});
+  }, [ownerProjectId, refreshOverview, acceptWholeLive]);
   React.useEffect(() => {
     if (wholeLive?.status !== 'running') return;
     const timer = window.setInterval(() => {
       void api.wholeLiveStatus(ownerProjectId).then(next => {
-        setWholeLive(next);
+        acceptWholeLive(next, true);
         void refreshOverview();
-        if (next.status !== 'running') structure?.onAnalysisUpdated?.();
       }).catch(() => {});
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [ownerProjectId, wholeLive?.status, refreshOverview, structure]);
-  const triggerWholeLive = async () => {
+  }, [ownerProjectId, wholeLive?.status, refreshOverview, acceptWholeLive]);
+  const wholeLiveProgressText = React.useMemo(() => {
+    if (!wholeLive || wholeLive.status === 'idle') return '';
+    if (wholeLive.pauseRequested) return '暂停中…';
+    if (wholeLive.status === 'paused') return '已暂停';
+    if (wholeLive.status === 'interrupted') return '已中断';
+    const sources = Object.values(wholeLive.sources ?? {});
+    if (wholeLive.status === 'running' && sources.some(s => s.transcribe === 'running')) return '转写中';
+    if (wholeLive.status === 'running' && sources.some(s => s.discover === 'running')) return '拆品中';
+    const prods = Object.values(wholeLive.products ?? {});
+    if (prods.length) {
+      const doneAnalyze = prods.filter(p => p.analyze?.status === 'complete').length;
+      const doneCompose = prods.filter(p => p.compose?.status === 'complete').length;
+      const prefix = wholeLive.status === 'running' ? '' : wholeLive.status === 'complete' ? '完成 · ' : wholeLive.status === 'partial' ? '部分完成 · ' : '未完成 · ';
+      return `${prefix}分析 ${doneAnalyze}/${prods.length} · 拼结构 ${doneCompose}/${prods.length}`;
+    }
+    if (wholeLive.status === 'running') return '准备中…';
+    if (wholeLive.status === 'complete') return '已完成';
+    if (wholeLive.status === 'partial') return '部分完成';
+    return '已失败';
+  }, [wholeLive]);
+  const confirmWholeLive = async () => {
     if (wholeLiveStarting || wholeLive?.status === 'running') return;
+    setWholeLiveConfirmOpen(false);
     setWholeLiveStarting(true);
     try {
       const next = await api.startWholeLive(ownerProjectId);
-      setWholeLive(next);
+      acceptWholeLive(next, false);
+      toast.show('已开始整场分析，已完成的步骤会自动跳过');
       void refreshOverview();
     } catch (e) {
       toast.showError(e instanceof Error ? e.message : String(e));
     } finally {
       setWholeLiveStarting(false);
+    }
+  };
+  const pauseWholeLive = async () => {
+    if (wholeLivePausing || wholeLive?.status !== 'running' || wholeLive.pauseRequested) return;
+    setWholeLivePausing(true);
+    try {
+      const next = await api.pauseWholeLive(ownerProjectId);
+      acceptWholeLive(next, true);
+      toast.show('已请求暂停：当前在途步骤完成后停止，不再发起新请求');
+    } catch (e) {
+      toast.showError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWholeLivePausing(false);
     }
   };
   /* the picture's menu is built before this: it reaches export through a ref */
@@ -3281,9 +3333,19 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
                 <Plus size={13} />
                 <span>添加视频</span>
               </button>
-              <button type="button" data-action="whole-live-analyze" disabled={wholeLiveStarting || wholeLive?.status === 'running'} onClick={() => void triggerWholeLive()} className="flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-50">
-                <span>{wholeLive?.status === 'running' ? '整场分析中…' : '整场分析'}</span>
+              <button type="button" data-action="whole-live-analyze" disabled={wholeLiveStarting || wholeLive?.status === 'running'} onClick={() => setWholeLiveConfirmOpen(true)} className="flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-50">
+                <span>{wholeLive?.status === 'running' ? '整场分析中…' : (wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? '继续整场分析' : '整场分析'}</span>
               </button>
+              {wholeLive?.status === 'running' && (
+                <button type="button" data-action="whole-live-pause" disabled={wholeLivePausing || wholeLive.pauseRequested} onClick={() => void pauseWholeLive()} className="flex h-[26px] shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--text-muted)] transition duration-150 hover:border-[var(--warn)] hover:text-[var(--text)] active:scale-95 disabled:opacity-50">
+                  <span>{wholeLive.pauseRequested ? '暂停中…' : '暂停'}</span>
+                </button>
+              )}
+              {wholeLiveProgressText && (
+                <button type="button" data-testid="whole-live-progress-pill" onClick={() => setWholeLiveDetailOpen(v => !v)} className="flex h-[26px] shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] tabular-nums text-[var(--text-muted)] transition hover:border-[var(--accent)] hover:text-[var(--text)]" title="点击查看整场各商品处理进度">
+                  <span>{wholeLiveProgressText}</span>
+                </button>
+              )}
               {overviewSummary && <div data-testid="project-overview-counters" className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] tabular-nums text-[var(--text-muted)]">
                 <span>待出首条方案商品 <strong className="text-[var(--text)]">{overviewSummary.productsWithoutFirstPlan}</strong></span>
                 <span aria-hidden>·</span>
@@ -3828,6 +3890,57 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
           {mediaPool()}
         </div>
       ) : null}
+      {wholeLiveConfirmOpen && createPortal(
+        <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="确认整场分析" onClick={() => setWholeLiveConfirmOpen(false)}>
+          <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between gap-2 pb-2">
+              <h2 className="text-[14px] font-semibold">{(wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? '确认继续整场分析' : '确认开始整场分析'}</h2>
+              <button type="button" aria-label="关闭" onClick={() => setWholeLiveConfirmOpen(false)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+            </div>
+            <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+              <p>将按顺序执行：<strong className="font-medium text-[var(--text)]">转写 → 拆品 → 并发话术分析 → 逐品拼结构</strong>。</p>
+              <p>已完成的转写、拆品、话术和方案会自动跳过复用，不重复发送付费请求；过程中可随时点击「暂停」，完成后<strong className="font-medium text-[var(--text)]">不会自动导出</strong>视频或剪映草稿。</p>
+              {overviewSummary && (
+                <p className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px] tabular-nums text-[var(--text)]">
+                  当前工程概览：待出首条方案商品 {overviewSummary.productsWithoutFirstPlan} 个 · 未用候选开头 {overviewSummary.unusedCandidateOpenings} 个
+                </p>
+              )}
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button type="button" onClick={() => setWholeLiveConfirmOpen(false)} className="inline-flex h-8 items-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">取消</button>
+              <button type="button" onClick={() => void confirmWholeLive()} className="inline-flex h-8 items-center rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--accent-text,#fff)] hover:brightness-110">{(wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? '确认继续' : '确认开始'}</button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {wholeLiveDetailOpen && wholeLive && createPortal(
+        <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="整场分析进度详情" onClick={() => setWholeLiveDetailOpen(false)}>
+          <div className="flex max-h-[75vh] w-full max-w-lg flex-col rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between gap-2 pb-2">
+              <h2 className="text-[14px] font-semibold">整场分析进度详情 · {wholeLiveProgressText}</h2>
+              <button type="button" aria-label="关闭" onClick={() => setWholeLiveDetailOpen(false)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+            </div>
+            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto text-[12px]">
+              {wholeLive.error && <p role="alert" className="rounded-lg border border-[var(--warn)]/40 bg-[var(--surface)] px-2.5 py-1.5 text-[var(--warn)]">{wholeLive.error}</p>}
+              {Object.entries(wholeLive.products ?? {}).map(([pid, item]) => (
+                <div key={pid} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <strong className="text-[12.5px]">{item.name || pid}</strong>
+                    <span className="text-[11px] text-[var(--text-muted)]">分析：{item.analyze?.status ?? 'idle'} · 拼结构：{item.compose?.status ?? 'idle'}（{item.compose?.planCount ?? 0} 条）</span>
+                  </div>
+                  {item.compose?.error && <p className="mt-1 text-[11px] text-[var(--warn)]">{item.compose.error}</p>}
+                  {Object.entries(item.analyze?.failedIntervals ?? {}).map(([iid, msg]) => (
+                    <p key={iid} className="mt-1 text-[11px] text-[var(--warn)]">区间 {iid}：{msg}</p>
+                  ))}
+                </div>
+              ))}
+              {!Object.keys(wholeLive.products ?? {}).length && <p className="text-[var(--text-muted)]">正在准备视频来源转写与拆品，商品进度将在拆品完成后列出。</p>}
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
       <DesktopDialog open={desktopOpen} onClose={() => setDesktopOpen(false)} />
       <ExportCenter
         open={exportOpen}

@@ -26,8 +26,9 @@ export interface ProjectOverviewSummary {
 }
 export interface WholeLiveProgress {
   id?: string;
-  status: 'idle' | 'running' | 'complete' | 'failed' | 'interrupted';
+  status: 'idle' | 'running' | 'complete' | 'partial' | 'paused' | 'failed' | 'interrupted';
   active?: boolean;
+  pauseRequested?: boolean;
   resumable?: boolean;
   error?: string;
   sources: Record<string, { transcribe?: string; discover?: string; error?: string }>;
