@@ -1,7 +1,7 @@
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const shanghaiToday = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-const state = { user: null, setup: false, users: [], feedback: [], tab: 'users', filter: 'all', usage: null, usageLoading: false, usageError: '', quotas: [], quotaLoading: false, quotaError: '', settings: { doubaoAsrMode: 'flash', doubaoAsrResourceId: '', updatedAt: null }, usageFilters: { from: `${shanghaiToday().slice(0, 7)}-01`, to: shanghaiToday(), userId: '', model: '' } };
+const state = { user: null, setup: false, users: [], feedback: [], tab: 'users', filter: 'all', usage: null, usageLoading: false, usageError: '', quotas: [], quotaLoading: false, quotaError: '', settings: { doubaoAsrMode: 'flash', doubaoAsrResourceId: '', doubaoAsrEnableEmotion: false, doubaoAsrHotwords: '', updatedAt: null }, usageFilters: { from: `${shanghaiToday().slice(0, 7)}-01`, to: shanghaiToday(), userId: '', model: '' } };
 const statusLabels = { new: '待处理', in_progress: '处理中', resolved: '已解决', closed: '已关闭' };
 const categoryLabels = { bug: '问题反馈', suggestion: '改进建议', other: '其他' };
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
@@ -38,7 +38,9 @@ function settingsView() {
   const mode = state.settings?.doubaoAsrMode === 'standard' ? 'standard' : 'flash';
   const defaultId = mode === 'standard' ? 'volc.seedasr.auc' : 'volc.bigasr.auc_turbo';
   const resourceId = state.settings?.doubaoAsrResourceId || defaultId;
-  return `<section class="panel"><div class="panel-header"><div><h2>豆包语音识别（ASR）设置</h2><p>默认保留极速版，仅在管理员切换并保存为标准版 2.0 后，下发给桌面端启用异步大文件接口</p></div><span class="badge blue">${mode === 'standard' ? '标准版 2.0' : '极速版'}</span></div><form class="settings-form" data-form="company-settings"><div class="field"><label for="doubao-asr-mode">豆包服务模式</label><select id="doubao-asr-mode" name="doubaoAsrMode"><option value="flash" ${mode === 'flash' ? 'selected' : ''}>极速版（原有同步接口，默认）</option><option value="standard" ${mode === 'standard' ? 'selected' : ''}>标准版 2.0（异步大文件，volc.seedasr.auc）</option></select><small>所有已填豆包 API Key 的老环境默认继续走极速版，无需重填密钥。</small></div><div class="field"><label for="doubao-asr-resource-id">豆包资源 ID（可选高级项）</label><input id="doubao-asr-resource-id" name="doubaoAsrResourceId" maxlength="128" pattern="[A-Za-z0-9._-]*" value="${esc(resourceId)}" placeholder="${defaultId}"><small>切至标准版 2.0 时自动预置 volc.seedasr.auc，极速版保留原默认 volc.bigasr.auc_turbo；切换模式不会清空任何 API Key。</small></div><div class="form-error" role="alert"></div><div class="settings-actions"><button type="submit" class="primary">保存设置</button></div></form><div class="note">标准版 2.0 使用字节异步 submit / query 接口，单次最长等待 60 分钟；保存后员工桌面端无需重新输入个人密钥，将在下次转写时自动生效。</div></section>`;
+  const enableEmotion = state.settings?.doubaoAsrEnableEmotion === true;
+  const hotwords = state.settings?.doubaoAsrHotwords || '';
+  return `<section class="panel"><div class="panel-header"><div><h2>豆包语音识别（ASR）设置</h2><p>默认保留极速版，仅在管理员切换并保存为标准版 2.0 后，下发给桌面端启用异步大文件接口</p></div><span class="badge blue">${mode === 'standard' ? '标准版 2.0' : '极速版'}</span></div><form class="settings-form" data-form="company-settings"><div class="field"><label for="doubao-asr-mode">豆包服务模式</label><select id="doubao-asr-mode" name="doubaoAsrMode"><option value="flash" ${mode === 'flash' ? 'selected' : ''}>极速版（原有同步接口，默认）</option><option value="standard" ${mode === 'standard' ? 'selected' : ''}>标准版 2.0（异步大文件，volc.seedasr.auc）</option></select><small>所有已填豆包 API Key 的老环境默认继续走极速版，无需重填密钥。</small></div><div class="field"><label for="doubao-asr-resource-id">豆包资源 ID（可选高级项）</label><input id="doubao-asr-resource-id" name="doubaoAsrResourceId" maxlength="128" pattern="[A-Za-z0-9._-]*" value="${esc(resourceId)}" placeholder="${defaultId}"><small>切至标准版 2.0 时自动预置 volc.seedasr.auc，极速版保留原默认 volc.bigasr.auc_turbo；切换模式不会清空任何 API Key。</small></div><div class="field"><label class="checkbox"><input type="checkbox" id="doubao-asr-emotion" name="doubaoAsrEnableEmotion" ${enableEmotion ? 'checked' : ''}> 启用标准版 2.0 情绪与副语言识别（emotion / events）</label><small>仅在标准版 2.0 生效，用于标记高情绪钩子语句。</small></div><div class="field"><label for="doubao-asr-hotwords">上下文热词（可选，逗号或换行分隔）</label><textarea id="doubao-asr-hotwords" name="doubaoAsrHotwords" maxlength="2000" rows="2" placeholder="例如：积雪草, 重组Ⅲ型胶原蛋白, 江南印象, 29块9">${esc(hotwords)}</textarea><small>提升带货专有成分、品名和报价术语识别准确度。</small></div><div class="form-error" role="alert"></div><div class="settings-actions"><button type="submit" class="primary">保存设置</button></div></form><div class="note">标准版 2.0 使用字节异步 submit / query 接口，单次最长等待 60 分钟；保存后员工桌面端无需重新输入个人密钥，将在下次转写时自动生效。</div></section>`;
 }
 function usersView() {
   return `<section class="panel"><div class="panel-header"><div><h2>账号列表</h2><p>停用或重置密码后，原有登录会话立即失效</p></div><span class="badge">${state.users.length} 个账号</span></div><div class="table-wrap"><table><thead><tr><th>姓名 / 账号</th><th>身份</th><th>状态</th><th></th></tr></thead><tbody>${state.users.map((user) => `<tr><td>${esc(user.name)}<small>${esc(user.username)}</small></td><td>${user.role === 'admin' ? '管理员' : '员工'}</td><td><span class="badge ${user.enabled ? 'blue' : 'disabled'}">${user.enabled ? '已启用' : '已停用'}</span></td><td><div class="row-actions"><button class="small" data-action="quota" data-id="${esc(user.id)}">Token 额度</button><button class="small" data-action="reset" data-id="${esc(user.id)}">重置密码</button>${user.id !== state.user.id ? `<button class="small ${user.enabled ? 'danger' : ''}" data-action="status" data-id="${esc(user.id)}">${user.enabled ? '停用' : '启用'}</button>` : '<span class="badge">当前账号</span>'}</div></td></tr>`).join('')}</tbody></table></div><div class="note">员工自行配置 AI 服务 API Key。公司服务管理账号、反馈、Token 用量与额度和应用更新。</div></section>`;
@@ -189,7 +191,16 @@ app.addEventListener('submit', async (event) => {
   try {
     if (type === 'usage') { state.usageFilters = { ...state.usageFilters, ...body }; await loadUsage(); return; }
     if (type === 'company-settings') {
-      const saved = await api('/settings', { method: 'PUT', body: { doubaoAsrMode: body.doubaoAsrMode, doubaoAsrResourceId: String(body.doubaoAsrResourceId ?? '').trim() } });
+      const emotionBox = form.querySelector('#doubao-asr-emotion');
+      const saved = await api('/settings', {
+        method: 'PUT',
+        body: {
+          doubaoAsrMode: body.doubaoAsrMode,
+          doubaoAsrResourceId: String(body.doubaoAsrResourceId ?? '').trim(),
+          doubaoAsrEnableEmotion: Boolean(emotionBox instanceof HTMLInputElement && emotionBox.checked),
+          doubaoAsrHotwords: String(body.doubaoAsrHotwords ?? '').trim(),
+        },
+      });
       state.settings = saved.settings;
       toast('已保存');
       render();

@@ -1,7 +1,12 @@
 import { HttpError } from './http.mjs';
 import { validateTranscriptCues } from './transcription-segments.mjs';
 
-const segment = ({ startMs, endMs, text }) => ({ startMs, endMs, text });
+const segment = ({ startMs, endMs, text, emotion, events, additions }) => ({
+  startMs, endMs, text,
+  ...(emotion ? { emotion } : {}),
+  ...(Array.isArray(events) && events.length ? { events } : {}),
+  ...(additions && typeof additions === 'object' ? { additions } : {}),
+});
 const overlaps = (a, b) => a.startMs < b.endMs && a.endMs > b.startMs;
 const contains = (outer, inner) => inner.startMs >= outer.startMs && inner.endMs <= outer.endMs;
 const joinWords = words => words.reduce((text, word) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(word.text) ? ' ' : '') + word.text, '');
@@ -29,7 +34,14 @@ export function productTranscriptRange(transcript, scope, durationMs) {
     const inRange = cueWords.filter(word => contains(scope, word));
     omittedBoundaryWords += cueWords.filter(word => overlaps(scope, word) && !contains(scope, word)).length;
     if (inRange.length) {
-      segments.push({ startMs: inRange[0].startMs, endMs: inRange.at(-1).endMs, text: joinWords(inRange) });
+      segments.push(segment({
+        startMs: inRange[0].startMs,
+        endMs: inRange.at(-1).endMs,
+        text: joinWords(inRange),
+        emotion: cue.emotion,
+        events: cue.events,
+        additions: cue.additions,
+      }));
       cueIndices.push(index);
     }
   }

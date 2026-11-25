@@ -11,10 +11,10 @@
 import React from 'react';
 import { ChevronRight, ExternalLink, Plus } from 'lucide-react';
 import { useT } from '@/i18n';
-import { AZURE_SERVICES, azureKey, providerGroups, useProviders, type OwnProvider, type ProviderVerb, type ProvidersHook } from '@/lib/providers';
+import { AZURE_SERVICES, azureKey, providerGroups, useProviders, type DoubaoAsrOptions, type OwnProvider, type ProviderVerb, type ProvidersHook } from '@/lib/providers';
 import { customProblem } from './CustomServices';
 import { ProviderMark } from './ProviderMark';
-import { SettingsButton, SettingsField, SettingsGroup, SettingsInset, SettingsItem, SettingsPage, SettingsStatus, settingsError, settingsLink } from './ui';
+import { SettingsButton, SettingsField, SettingsGroup, SettingsInset, SettingsItem, SettingsPage, SettingsSegmented, SettingsStatus, SettingsSwitch, settingsError, settingsLink } from './ui';
 
 /** What a provider can make, in the order Models lists it (listing voices goes without saying with voice-over). */
 const ABILITY_ORDER: ProviderVerb[] = ['tts', 'music', 'sfx', 'asr', 'image', 'image-search', 'video', 'translate', 'web-search'];
@@ -79,6 +79,112 @@ function Connected({ children }: { children?: React.ReactNode }) {
 function abilityPhrase(verbs: readonly ProviderVerb[], t: (key: string) => string) {
   const words = verbs.map((v, i) => (i ? t(`settings.providers.verbs.${v}`).toLowerCase() : t(`settings.providers.verbs.${v}`)));
   return words.length > 1 ? `${words.slice(0, -1).join(', ')} ${t('settings.providers.and')} ${words.at(-1)}` : words[0] ?? '';
+}
+
+/** Compact collapsible Doubao ASR 2.0 options (flash/standard, emotion detection, hotwords). */
+function DoubaoAsrOptionsPanel({ hook }: { hook: ProvidersHook }) {
+  const opts = hook.state?.asrOptions;
+  const [open, setOpen] = React.useState(false);
+  const [mode, setMode] = React.useState<'flash' | 'standard'>(opts?.doubaoMode === 'standard' ? 'standard' : 'flash');
+  const [resourceId, setResourceId] = React.useState(opts?.doubaoResourceId ?? '');
+  const [enableEmotion, setEnableEmotion] = React.useState(Boolean(opts?.doubaoEnableEmotion));
+  const [hotwords, setHotwords] = React.useState(opts?.doubaoHotwords ?? '');
+  const [savedTip, setSavedTip] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!opts) return;
+    setMode(opts.doubaoMode === 'standard' ? 'standard' : 'flash');
+    setResourceId(opts.doubaoResourceId ?? '');
+    setEnableEmotion(Boolean(opts.doubaoEnableEmotion));
+    setHotwords(opts.doubaoHotwords ?? '');
+  }, [opts]);
+
+  const busy = hook.busy === 'doubao-options';
+  const defaultId = mode === 'standard' ? 'volc.seedasr.auc' : 'volc.bigasr.auc_turbo';
+
+  const onModeChange = (next: 'flash' | 'standard') => {
+    setMode(next);
+    if (next === 'standard' && (!resourceId || resourceId === 'volc.bigasr.auc_turbo')) setResourceId('volc.seedasr.auc');
+    if (next === 'flash' && (!resourceId || resourceId === 'volc.seedasr.auc')) setResourceId('volc.bigasr.auc_turbo');
+  };
+
+  const saveOptions = async () => {
+    const payload: DoubaoAsrOptions = {
+      doubaoMode: mode,
+      doubaoResourceId: resourceId.trim(),
+      doubaoEnableEmotion: enableEmotion,
+      doubaoHotwords: hotwords.trim(),
+    };
+    const ok = await hook.saveDoubaoOptions(payload);
+    if (ok) {
+      setSavedTip(true);
+      window.setTimeout(() => setSavedTip(false), 2000);
+    }
+  };
+
+  return (
+    <div className="pl-[34px]">
+      <button type="button" onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1 text-[13px] text-[var(--text-muted)] transition hover:text-[var(--text)]">
+        <ChevronRight size={13} className={`transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden />
+        <span>豆包 2.0 高级识别选项（{mode === 'standard' ? '标准版 2.0' : '极速版'}）</span>
+      </button>
+      {open ? (
+        <div className="mt-2">
+          <SettingsInset>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[13.5px] font-medium text-[var(--text)]">服务模式</span>
+            <SettingsSegmented
+              label="豆包服务模式"
+              value={mode}
+              options={[
+                { value: 'flash', label: '极速版（默认）' },
+                { value: 'standard', label: '标准版 2.0' },
+              ]}
+              onChange={onModeChange}
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-[13px] text-[var(--text-muted)]">资源 ID（可选）</span>
+            <SettingsField
+              value={resourceId}
+              onChange={(e) => setResourceId(e.target.value)}
+              placeholder={defaultId}
+              aria-label="豆包资源 ID"
+              className="font-mono text-[13px] placeholder:font-sans"
+            />
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[13.5px] text-[var(--text)]">情绪与副语言识别</div>
+              <div className="text-[12.5px] text-[var(--text-faint)]">标准版 2.0 透传 emotion/events，辅助挑出高情绪钩子</div>
+            </div>
+            <SettingsSwitch checked={enableEmotion} onChange={setEnableEmotion} label="启用情绪与副语言识别" />
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-[13px] text-[var(--text-muted)]">上下文热词（逗号或换行分隔）</span>
+            <textarea
+              rows={2}
+              value={hotwords}
+              maxLength={2000}
+              onChange={(e) => setHotwords(e.target.value)}
+              placeholder="例如：积雪草, 重组Ⅲ型胶原蛋白, 江南印象, 29块9"
+              aria-label="豆包上下文热词"
+              className="w-full rounded-[8px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[13px] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+          {hook.problem && hook.problemFor === 'doubao-options' ? <p className={settingsError} role="alert">{hook.problem}</p> : null}
+          <div className="flex items-center justify-end gap-2">
+            {savedTip ? <span className="text-[12.5px] text-[var(--ok)]">已保存</span> : null}
+            <SettingsButton variant="primary" disabled={busy} onClick={() => void saveOptions()}>
+              {busy ? '保存中…' : '保存选项'}
+            </SettingsButton>
+          </div>
+          </SettingsInset>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 /** A service paid with the person's own key: connected by pasting one (kept here, or read from the environment). */
@@ -169,6 +275,8 @@ function KeyRow({ provider, hook }: { provider: OwnProvider; hook: ProvidersHook
             </a>
           </SettingsInset>
         </form>
+      ) : provider.id === 'doubao' && provider.source ? (
+        <DoubaoAsrOptionsPanel hook={hook} />
       ) : null}
     >
       {abilityPhrase(ABILITY_ORDER.filter((v) => provider.verbs.includes(v)), t)}

@@ -17,6 +17,24 @@ const STANDARD_SLOW_POLL_INTERVAL_MS = 12_000;
 const AUDIO_FORMATS = new Set(['wav', 'ogg', 'mp3', 'm4a']);
 
 /**
+ * Parse hotword strings or arrays into a clean deduplicated list (max 100).
+ * @param {unknown} raw
+ * @returns {string[]}
+ */
+function parseHotwords(raw) {
+  const parts = Array.isArray(raw)
+    ? raw.flatMap((item) => typeof item === 'string' ? item.split(/[\r\n,;，；]+/u) : [])
+    : typeof raw === 'string' ? raw.split(/[\r\n,;，；]+/u) : [];
+  const seen = new Set();
+  for (const part of parts) {
+    const clean = part.trim();
+    if (clean && clean.length <= 64) seen.add(clean);
+    if (seen.size >= 100) break;
+  }
+  return [...seen];
+}
+
+/**
  * Resolve Flash vs Standard 2.0 configuration with strict backward compatibility ('flash' default).
  * @param {any} [options]
  */
@@ -29,6 +47,8 @@ export function resolveDoubaoAsrConfig(options = {}) {
     : typeof options?.doubaoAsrResourceId === 'string' ? options.doubaoAsrResourceId
     : '';
   const trimmedId = rawId.trim();
+  const enableEmotion = Boolean(options?.enableEmotion ?? options?.doubaoEnableEmotion ?? options?.doubaoAsrEnableEmotion);
+  const hotwords = parseHotwords(options?.hotwords ?? options?.doubaoHotwords ?? options?.doubaoAsrHotwords);
   if (mode === 'standard') {
     const resourceId = trimmedId && trimmedId !== DOUBAO_FLASH_MODEL ? trimmedId : DOUBAO_STANDARD_MODEL;
     const submitEndpoint = serviceUrl('DOUBAO_SUBMIT', options?.submitEndpoint || DOUBAO_STANDARD_SUBMIT_ENDPOINT);
@@ -40,6 +60,8 @@ export function resolveDoubaoAsrConfig(options = {}) {
       endpoint: submitEndpoint,
       submitEndpoint,
       queryEndpoint,
+      enableEmotion,
+      hotwords,
     };
   }
   const resourceId = trimmedId && trimmedId !== DOUBAO_STANDARD_MODEL ? trimmedId : DOUBAO_FLASH_MODEL;
@@ -51,6 +73,8 @@ export function resolveDoubaoAsrConfig(options = {}) {
     endpoint,
     submitEndpoint: endpoint,
     queryEndpoint: null,
+    enableEmotion,
+    hotwords,
   };
 }
 
@@ -87,6 +111,28 @@ function flashQuotaError({ httpStatus, status, requestId }) {
   );
 }
 
+/** Extract optional Seed-ASR 2.0 emotion / paralinguistic additions from an utterance.
+ * @param {any} line */
+function parseUtteranceAdditions(line) {
+  const raw = line?.additions;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const emotion = typeof raw.emotion === 'string' && raw.emotion.trim() ? raw.emotion.trim().toLowerCase() : '';
+  const rawEvents = Array.isArray(raw.events) ? raw.events
+    : Array.isArray(raw.paralinguistic) ? raw.paralinguistic
+    : Array.isArray(raw.sound_events) ? raw.sound_events : [];
+  const events = [...new Set(rawEvents.map((/** @type {any} */ item) => typeof item === 'string' ? item.trim().toLowerCase() : typeof item?.type === 'string' ? item.type.trim().toLowerCase() : '').filter(Boolean))];
+  const speechRate = Number.isFinite(Number(raw.speech_rate)) ? Number(raw.speech_rate) : undefined;
+  const additions = {};
+  if (emotion) additions.emotion = emotion;
+  if (events.length) additions.events = events;
+  if (speechRate !== undefined) additions.speechRate = speechRate;
+  return {
+    ...(emotion ? { emotion } : {}),
+    ...(events.length ? { events } : {}),
+    ...(Object.keys(additions).length ? { additions } : {}),
+  };
+}
+
 /** Convert only actual service timestamps, in milliseconds, to Daocut words in seconds.
  * @param {any} body @param {string | null} status @param {{ allowUtteranceFallback?: boolean }} [options] */
 export function doubaoResult(body, status, options = {}) {
@@ -103,7 +149,10 @@ export function doubaoResult(body, status, options = {}) {
   for (const line of result.utterances) {
     const lineCueValid = !(typeof line?.text !== 'string' || !line.text.trim() || !Number.isFinite(line.start_time) || !Number.isFinite(line.end_time) || line.start_time < 0 || line.end_time <= line.start_time || line.start_time < previousCue || (typeof duration === 'number' && Number.isFinite(duration) && duration > 0 && line.end_time > duration + 150));
     if (!lineCueValid) cuesValid = false;
-    else { cues.push({ text: line.text, startMs: line.start_time, endMs: line.end_time }); previousCue = line.start_time; }
+    else {
+      cues.push({ text: line.text, startMs: line.start_time, endMs: line.end_time, ...parseUtteranceAdditions(line) });
+      previousCue = line.start_time;
+    }
     if (!Array.isArray(line?.words)) {
       if (line?.words === undefined && lineCueValid) {
         const start = line.start_time / 1000, end = line.end_time / 1000;
@@ -173,7 +222,11 @@ async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId
     body: JSON.stringify({
       user: { uid: 'daocut-local' },
       audio: { data: bytes.toString('base64'), format: audioFormat },
-      request: { model_name: 'bigmodel', enable_itn: true, enable_punc: true, enable_ddc: false, show_utterances: true },
+      request: {
+        model_name: 'bigmodel', enable_itn: true, enable_punc: true, enable_ddc: false, show_utterances: true,
+        ...(config.enableEmotion ? { enable_emotion_detection: true } : {}),
+        ...(config.hotwords?.length ? { corpus: { context: JSON.stringify({ hotwords: config.hotwords }) } } : {}),
+      },
     }),
   }), ctx, requestId, 'standard submit ');
 

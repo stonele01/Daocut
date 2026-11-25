@@ -40,7 +40,7 @@ function makeCandidate({ id, sourceId = 's1', productId = 'p1', intervalId = 'i1
 }
 
 test('2.1 cross-interval soy milk composition allows joining return segments while enforcing buy-gift condition', () => {
-  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v11');
+  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v12');
   const cues = [
     { startMs: 0, endMs: 14000, text: '豆浆口感特别丝滑顺口' }, // interval 1 (0-14s)
     { startMs: 14000, endMs: 28000, text: '防脱洗发水插播不属豆浆' }, // interleaved shampoo!

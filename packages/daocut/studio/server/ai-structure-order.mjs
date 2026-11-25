@@ -2,6 +2,8 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { inspectAiCompositionInput } from './structure-composition.mjs';
+import { isPriceComparisonText } from './speech-granularity.mjs';
+import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
 
 export const AI_STRUCTURE_ORDER_VERSION = 'ai-structure-plans-v4';
 // Only the reader of verified historical rows supplies this in-memory set.
@@ -50,7 +52,9 @@ export function inspectAiOrderInput(engineInput) {
     }
   }
   const eligible = reviewItems.filter(item => !item.issues.length);
-  const openingIds = eligible.filter(item => item.review.roles.length && !item.review.roles.includes('purchase') && !item.review.requires.length).map(item => item.candidateId);
+  const openingIds = eligible.filter(item => item.review.roles.length
+    && (!item.review.roles.includes('purchase') || (engineInput.editorGradeRules && item.review.roles.includes('price') && isPriceComparisonText(item.text, item.review.roles)))
+    && !item.review.requires.length).map(item => item.candidateId);
   if (!openingIds.length) issues.push({ code: 'AI_ORDER_OPENING_REQUIRED', message: '没有已确认且无需前置话术的非逼单开头。' });
   if (!eligible.some(item => item.review.roles.includes('core'))) issues.push({ code: 'AI_ORDER_CORE_REQUIRED', message: '没有已确认的完整卖点话术。' });
   if (!engineInput.flexibleClosing && !eligible.some(item => item.review.roles.includes('purchase'))) issues.push({ code: 'AI_ORDER_PURCHASE_REQUIRED', message: '没有已确认的购买逼单结尾。' });
@@ -233,7 +237,10 @@ function checkedSequences(input, sequences, inspected) {
         reject('AI_ORDER_UNIT', !candidate ? `话术编号 ${id} 不属于本次素材。` : notesFor(item ?? {}).join('；') || item?.issues.map(issue => issue.message).join('；') || '这条话术尚未核对完整。', entry.origPart, id); return;
       }
       if (!part && !inspected.openingIds.includes(id) && !(audioDeduped && inspected.openingIds.includes(sequence[0]))) { reject('AI_ORDER_OPENING', '开头必须是已确认、非购买逼单且无需前置话术的完整单元。', entry.origPart, id); return; }
-      if (review.roles.includes('purchase') && part !== activeEntries.length - 1) { reject('AI_ORDER_STRUCTURE', '购买逼单只能放在最后。', entry.origPart, id); return; }
+      const purchaseAfterPrice = Boolean(engine.editorGradeRules && review.roles.includes('purchase')
+        && ((part === 0 && review.roles.includes('price') && isPriceComparisonText(entry.text, review.roles))
+          || (part > 0 && activeEntries[part - 1]?.item?.review?.roles?.includes('price'))));
+      if (review.roles.includes('purchase') && part !== activeEntries.length - 1 && !purchaseAfterPrice) { reject('AI_ORDER_STRUCTURE', '购买逼单只能放在最后，或在价格对比/报价之后顺接。', entry.origPart, id); return; }
       if (clips.some(clip => clip.sourceId === candidate.sourceId && overlaps(clip, entry))) { reject('AI_ORDER_OVERLAP', '同条方案选用了重叠原片范围。', entry.origPart, id); return; }
       if (review.requires.some(required => !chosen.some(previous => previous.candidateId === required))) { reject('AI_ORDER_CONTEXT', '所需前文必须以完整话术放在本段之前。', entry.origPart, id); return; }
       if (review.roles.includes('display') && !(visual?.status === 'complete' && visual.entries?.some(v => within(entry, v)
@@ -259,22 +266,46 @@ function checkedSequences(input, sequences, inspected) {
             : `话术 ${previous.candidateId} 与 ${id} 的已记录条件 ${key} 不同（${JSON.stringify(old)} / ${JSON.stringify(value)}）。`, entry.origPart, id); return;
         }
       }
+      const vt = candidate.details?.visualTag ?? input.lightVisualTags?.[id];
       const coreIds = review.roles.includes('core') ? [`speech-${hash([engine.sourceIdentity ?? scope.sourceId, entry.startMs, entry.endMs, entry.text]).slice(0, 24)}`] : [];
       clips.push({ candidateId: id, parentCandidateId: id, candidateIds: [id], sourceId: candidate.sourceId ?? scope.sourceId,
         ...(nonempty(input.source?.assetPath ?? candidate.assetPath) ? { assetPath: input.source?.assetPath ?? candidate.assetPath } : {}),
         startMs: entry.startMs, endMs: entry.endMs, text: entry.text, tags: unique(review.roles.map(role => tagFor[role])),
         roles: [...review.roles], coreIds, cueRange: [...entry.cueRange], parentCueRange: [...candidate.cueRange], conditions: { ...review.conditions },
+        ...(vt ? { visualTag: vt } : {}),
         ...(entry.trimmed ? { audioTrimmed: true } : {}),
         speed: SPEED, semanticReview: 'ai-selected-unit', continuousActionVerified: false, speechVerified: false });
       chosen.push(item);
     }
+    if (engine.editorGradeRules) {
+      const openingEndIdx = clips.length > 1 && clips[0].roles.includes('price') && clips[1].roles.includes('purchase') ? 2 : 1;
+      const closingStartIdx = clips.length > openingEndIdx && clips.at(-1).roles.includes('purchase') ? clips.length - 1 : clips.length;
+      const isPriceOrOfferOrPurchase = clip => clip.roles.some(r => ['price', 'offer', 'purchase'].includes(r))
+        || Boolean(engine.flexibleClosing && byId.get(clip.candidateId)?.tags?.includes('价格机制'));
+      const midNarrativeBody = clips.slice(openingEndIdx, closingStartIdx).filter(clip => clip.roles.includes('core') || !isPriceOrOfferOrPurchase(clip));
+      for (let idx = 1; idx < midNarrativeBody.length; idx++) {
+        if (midNarrativeBody[idx].sourceId === midNarrativeBody[idx - 1].sourceId && midNarrativeBody[idx].startMs <= midNarrativeBody[idx - 1].startMs) {
+          reject('AI_BODY_CHRONOLOGY_VIOLATION', `中段主体片段必须严格按原片时间升序拼接（${midNarrativeBody[idx - 1].candidateId}@${midNarrativeBody[idx - 1].startMs}ms -> ${midNarrativeBody[idx].candidateId}@${midNarrativeBody[idx].startMs}ms 发生时间倒退跳切）。`, idx, midNarrativeBody[idx].candidateId);
+          return;
+        }
+      }
+      const nonOpeningCores = clips.slice(openingEndIdx, closingStartIdx).filter(clip => clip.roles.includes('core'));
+      for (let idx = 1; idx < nonOpeningCores.length; idx++) {
+        if (nonOpeningCores[idx].sourceId === nonOpeningCores[idx - 1].sourceId && nonOpeningCores[idx].startMs <= nonOpeningCores[idx - 1].startMs) {
+          reject('AI_BODY_CHRONOLOGY_VIOLATION', `中段卖点必须严格按原片时间升序拼接（${nonOpeningCores[idx - 1].candidateId}@${nonOpeningCores[idx - 1].startMs}ms -> ${nonOpeningCores[idx].candidateId}@${nonOpeningCores[idx].startMs}ms 发生倒序跳切）。`);
+          return;
+        }
+      }
+    }
     const coreIds = unique(clips.flatMap(clip => clip.coreIds));
     const needsPurchase = !engine.flexibleClosing || inspected.reviewItems.some(item => !item.issues.length && item.review.roles.includes('purchase'));
+    const hasValidPurchase = clips.at(-1)?.roles.includes('purchase')
+      || (engine.editorGradeRules && clips.some((clip, idx) => clip.roles.includes('purchase') && ((idx === 0 && clip.roles.includes('price')) || (idx > 0 && clips[idx - 1]?.roles.includes('price')))));
     const exceedsCoreLimit = !engine.allowAdditionalCores && coreIds.length > 2 && !input[reviewedCoreSequences]?.has(JSON.stringify(sequence));
-    if ((needsPurchase && !clips.at(-1)?.roles.includes('purchase')) || coreIds.length < 1 || exceedsCoreLimit
+    if ((needsPurchase && !hasValidPurchase) || coreIds.length < 1 || exceedsCoreLimit
       || chosen.some(item => !item.review.roles.length && !chosen.some(other => other.review.requires.includes(item.candidateId)))) {
       const message = engine.allowAdditionalCores
-        ? '至少需要一个完整卖点；有购买逼单时须放在最后，无作用的上下文只能供有明确依赖的后文使用。'
+        ? '至少需要一个完整卖点；有购买逼单时须放在最后或紧接在价格之后，无作用的上下文只能供有明确依赖的后文使用。'
         : '需要1～2个完整卖点及最后的购买逼单；无作用的上下文只能供有明确依赖的后文使用。';
       reject('AI_ORDER_STRUCTURE', message); return;
     }
@@ -295,12 +326,15 @@ function checkedSequences(input, sequences, inspected) {
     const id = `ai-${hash([AI_STRUCTURE_ORDER_VERSION, engine.sourceIdentity ?? scope.sourceId, scope.startMs, scope.endMs, SPEED, playback])}`;
     if (seen.has(id)) return;
     seen.add(id); clips[0].roles = unique(['hook', ...clips[0].roles]);
-    const coreLabels = Object.fromEntries(clips.flatMap(clip => clip.coreIds.map(coreId => [coreId, clip.text.length > 24 ? `${clip.text.slice(0, 24)}…` : clip.text])));
-    plans.push({ id, version: AI_STRUCTURE_ORDER_VERSION, generationMethod: 'ai', inputHash: inspected.inputHash, scope: { ...scope }, clips, coreIds, coreLabels,
+    const visualContinuityScore = engine.editorGradeRules ? scorePlanVisualContinuity(clips) : undefined;
+    const cleanClips = clips.map(({ visualTag, ...rest }) => rest);
+    const coreLabels = Object.fromEntries(cleanClips.flatMap(clip => clip.coreIds.map(coreId => [coreId, clip.text.length > 24 ? `${clip.text.slice(0, 24)}…` : clip.text])));
+    plans.push({ id, version: AI_STRUCTURE_ORDER_VERSION, generationMethod: 'ai', inputHash: inspected.inputHash, scope: { ...scope }, clips: cleanClips, coreIds, coreLabels,
       durationMs, sourceDurationMs, speed: SPEED,
-      ...(engine.wholeLiveRules ? { durationVariant, referenceDuration: durationVariant === 'short' ? 'short' : 'reference', ...(audioDeduped ? { audioDeduped: true } : {}), ...(clips[0].candidateId !== sequence[0] ? { openingId: sequence[0] } : {}) } : { referenceDuration: 'reference' }),
+      ...(engine.wholeLiveRules ? { durationVariant, referenceDuration: durationVariant === 'short' ? 'short' : 'reference', ...(audioDeduped ? { audioDeduped: true } : {}), ...(cleanClips[0].candidateId !== sequence[0] ? { openingId: sequence[0] } : {}) } : { referenceDuration: 'reference' }),
+      ...(visualContinuityScore !== undefined ? { visualContinuityScore } : {}),
       continuousActionVerified: false, speechVerified: false,
-      structure: clips.map(clip => ({ candidateId: clip.candidateId, roles: [...clip.roles], coreIds: [...clip.coreIds] })) });
+      structure: cleanClips.map(clip => ({ candidateId: clip.candidateId, roles: [...clip.roles], coreIds: [...clip.coreIds] })) });
     accepted.push([...sequence]);
   });
   return { plans, sequences: accepted, issues };

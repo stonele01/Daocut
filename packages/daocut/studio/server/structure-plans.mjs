@@ -592,9 +592,16 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       && (!liveRef || liveRef === baseline.result.sha256) ? savedAnalysis.visualReview : undefined;
     const visual = localVisual ?? snapshot.payload.visualReview;
     const visualFields = visual ? { visualReview: validateProductVisualReview(visual, scope), visualReviewOrigin: localVisual ? 'local' : visibility, visualReviewStale: typeof visual.productName === 'string' && visual.productName !== product.name } : {};
-    return { source, scope, context, ...mediaFields, ...visualFields, visibility, analysisVersion: baseline.result.sha256, semanticVersion, baselineDescriptor: baseline.descriptor,
+    const rawLightVisual = visibility !== 'shared' && savedAnalysis?.lightVisualTags?.status === 'complete' ? savedAnalysis.lightVisualTags.tags : null;
+    const lightVisualTags = rawLightVisual ? Object.fromEntries(candidates.flatMap(c => {
+      const vt = rawLightVisual[c.id];
+      const pubId = candidateMap.get(c.id);
+      return vt && pubId ? [[pubId, vt]] : [];
+    })) : undefined;
+    const hasLightVisual = Boolean(lightVisualTags && Object.keys(lightVisualTags).length);
+    return { source, scope, context, ...mediaFields, ...visualFields, ...(hasLightVisual ? { lightVisualTags } : {}), visibility, analysisVersion: baseline.result.sha256, semanticVersion, baselineDescriptor: baseline.descriptor,
       compositionEvidence: { mediaReview: snapshot.payload.mediaReview, visualReview: snapshot.payload.visualReview },
-      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates, cues: selected.segments, cueIndices: selected.cueIndices, semanticReview, ...(analysisIssues.length ? { analysisIssues } : {}) },
+      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates, cues: selected.segments, cueIndices: selected.cueIndices, semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags) } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
       localCandidateIds: Object.fromEntries(candidates.map(c => [candidateMap.get(c.id), c.id])), issues: [] };
   };
 }

@@ -1,7 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
+import { ANALYZE_SPEECH_PROMPT, PREVIOUS_V4_ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
+import { computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, isPriceComparisonText, trimFillerBoundaryCues } from './speech-granularity.mjs';
 
+export const PREVIOUS_V4_TEXT_STRUCTURE_PROMPT = PREVIOUS_V4_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT = PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT = PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT = PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT;
@@ -49,7 +51,7 @@ function hasSalvageableContent(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (Array.isArray(value.candidates) && value.candidates.length > 0) return true;
   if (Array.isArray(value.plans) && value.plans.length > 0) {
-    if (typeof value.schema === 'string' && /v(?:8|9|10)$/u.test(value.schema) && !Array.isArray(value.prices)) return false;
+    if (typeof value.schema === 'string' && /v(?:8|9|10|11|12)$/u.test(value.schema) && !Array.isArray(value.prices)) return false;
     return true;
   }
   if (Array.isArray(value.products) && Array.isArray(value.ranges) && (value.products.length > 0 || value.ranges.length > 0)) return true;
@@ -408,28 +410,39 @@ function completeSpeechDetails(item, tags, lines, openingPolicy, subjectRequired
   if (roles.includes('price') && !price) subjectReview.push('价格机制尚未区分实际成交价、参考价和拟改价');
   if (item.opening !== undefined && (!record(item.opening) || Object.keys(item.opening).some(key => !['group', 'followup'].includes(key))
     || !['group', 'followup'].every(key => typeof item.opening[key] === 'string' && item.opening[key].trim()))) throw failure('MODEL_CONSTRAINT', '优选开头需要具体诉求和后文承接说明');
-  const identity = createHash('sha256').update(JSON.stringify([Math.min(...lines.map(c => c.startMs)), Math.max(...lines.map(c => c.endMs)), joinCueText(lines)])).digest('hex').slice(0, 24);
+  if (item.coreTier !== undefined && !['primary', 'secondary'].includes(item.coreTier)) throw failure('MODEL_CONSTRAINT', '卖点分层仅支持 primary 或 secondary');
+  const quoteText = joinCueText(lines);
+  const emotionHook = detectEmotionHook(quoteText, lines);
+  const visualAction = detectVisualActionCue(quoteText);
+  const priceComparison = isPriceComparisonText(quoteText, roles);
+  const identity = createHash('sha256').update(JSON.stringify([Math.min(...lines.map(c => c.startMs)), Math.max(...lines.map(c => c.endMs)), quoteText])).digest('hex').slice(0, 24);
   return { subtypes: [], reason: '完整话术范围', evidence: ['ASR'], context: '', repetition: '', review: [...review, ...subjectReview],
     composition: { contract: COMPLETE_SPEECH_SCHEMA, status: review.length || subjectReview.length ? 'pending' : 'confirmed', roles,
       ...(subject ? { subject: { kind: subject.kind, evidence: [...new Set(subject.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue),
         ...(context && subject.evidence.some(cue => cue < item.firstCue || cue > item.lastCue) ? { contextEvidence: [...new Set(subject.evidence)].filter(cue => cue < item.firstCue || cue > item.lastCue).map(cue => cue + context.offset) } : {}) } } : {}),
       ...(price ? { price: { kind: price.kind, evidence: [...new Set(price.evidence)].map(cue => cue - item.firstCue) } } : {}),
-      coreIds: roles.includes('core') ? [`speech-${identity}`] : [], requires: [], conditions: { ...conditions }, excludes: [],
+      coreIds: roles.includes('core') ? [`speech-${identity}`] : [],
+      ...(roles.includes('core') && item.coreTier ? { coreTier: item.coreTier } : {}),
+      ...(emotionHook.isEmotionHook ? { emotionHook: true, emotion: emotionHook.emotion } : {}),
+      ...(visualAction.actionProtected ? { actionProtected: true } : {}),
+      ...(priceComparison ? { priceComparison: true } : {}),
+      requires: [], conditions: { ...conditions }, excludes: [],
       ...(openingPolicy || item.opening ? { openingPolicy: openingPolicy ?? TEXT_OPENING_POLICY } : {}),
       ...(item.opening ? { opening: { group: item.opening.group.trim(), followup: item.opening.followup.trim() } } : {}) } };
 }
 
 /** The caller supplies a model client; this module does not access credentials or persist data. */
-export async function analyzeTextStructure({ sourceId, productId, intervalId, cues, rangeStartMs, rangeEndMs, client, prompt = TEXT_STRUCTURE_PROMPT, version = TEXT_STRUCTURE_VERSION, cueIndexOffset = 0, cueEncoding = TEXT_CUE_ENCODING }) {
+export async function analyzeTextStructure({ sourceId, productId, intervalId, cues, rangeStartMs, rangeEndMs, client, prompt = TEXT_STRUCTURE_PROMPT, version = TEXT_STRUCTURE_VERSION, cueIndexOffset = 0, cueEncoding = TEXT_CUE_ENCODING, words } = {}) {
   if (typeof client !== 'function') throw Object.assign(new Error('文字分析需要可用的模型客户端'), { code: 'MODEL_CLIENT_UNAVAILABLE' });
   validateInput({ sourceId, productId, intervalId, cues, rangeStartMs, rangeEndMs });
   if (!Number.isInteger(cueIndexOffset) || cueIndexOffset < 0) throw new Error('无效字幕索引偏移');
   const response = await client(textStructureRequest({ sourceId, productId, intervalId, cues, rangeStartMs, rangeEndMs, prompt, cueEncoding }));
   if (!response || response.truncated || (response.schema !== undefined && response.schema !== COMPLETE_SPEECH_SCHEMA) || !Array.isArray(response.candidates) || !Array.isArray(response.issues) || response.issues.some(x => typeof x !== 'string')) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
   const completeSpeech = response.schema === COMPLETE_SPEECH_SCHEMA;
+  const applyFillerTrim = completeSpeech && prompt === TEXT_STRUCTURE_PROMPT;
   const candidates = response.candidates.map((item, candidateIndex) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
-    const { firstCue, lastCue } = item;
+    let { firstCue, lastCue } = item;
     if (!Number.isInteger(firstCue) || !Number.isInteger(lastCue) || firstCue < 0 || lastCue < firstCue || lastCue >= cues.length) {
       const showIndex = value => ['number', 'string', 'boolean'].includes(typeof value) || value === null ? JSON.stringify(value).slice(0, 80) : typeof value;
       throw Object.assign(failure('MODEL_CONSTRAINT', `第 ${candidateIndex + 1} 个候选的字幕引用无效：firstCue=${showIndex(firstCue)}，lastCue=${showIndex(lastCue)}；当前窗口允许 0–${cues.length - 1}，必须为整数、包含两端且 firstCue ≤ lastCue`), {
@@ -437,13 +450,22 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
       });
     }
     if (!Array.isArray(item.tags) || (!item.tags.length && !completeSpeech && item.details?.composition?.contract !== COMPLETE_SPEECH_SCHEMA) || item.tags.some(t => !TEXT_STRUCTURE_TAGS.includes(t) || t === '产品演示')) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
+    if (applyFillerTrim) {
+      const trimmed = trimFillerBoundaryCues({ firstCue, lastCue, price: item.price, subject: item.subject }, cues);
+      firstCue = trimmed.firstCue;
+      lastCue = trimmed.lastCue;
+    }
+    const normalizedItem = { ...item, firstCue, lastCue };
     const lines = cues.slice(firstCue, lastCue + 1);
-    const tags = completeSpeech ? item.tags.map(tag => tag === '价格锚点' ? '福利机制' : tag === '逼单' ? '行动指令' : tag) : item.tags;
-    const details = completeSpeech ? completeSpeechDetails(item, tags, lines,
-      [TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt) ? TEXT_OPENING_POLICY : undefined,
-      [TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt), [TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT].includes(prompt) ? { count: cues.length, offset: cueIndexOffset } : null) : item.details;
+    const tags = completeSpeech ? normalizedItem.tags.map(tag => tag === '价格锚点' ? '福利机制' : tag === '逼单' ? '行动指令' : tag) : normalizedItem.tags;
+    const details = completeSpeech ? completeSpeechDetails(normalizedItem, tags, lines,
+      [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt) ? TEXT_OPENING_POLICY : undefined,
+      [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt),
+      [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT].includes(prompt) ? { count: cues.length, offset: cueIndexOffset } : null) : normalizedItem.details;
     if (!details || !strings(details.subtypes) || typeof details.reason !== 'string' || !details.reason.trim() || !Array.isArray(details.evidence) || details.evidence.length !== 1 || details.evidence[0] !== 'ASR' || typeof details.context !== 'string' || typeof details.repetition !== 'string' || !strings(details.review)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
-    return { id: randomUUID(), sourceId, productId, intervalId, startMs: Math.min(...lines.map(c => c.startMs)), endMs: Math.max(...lines.map(c => c.endMs)), text: joinCueText(lines), tags: [...new Set(tags)], origin: 'ai-text', version, details: { ...details, review: [...new Set([...details.review, '仅依据 ASR；画面、声音和句级边界待核实'])] }, cueRange: [firstCue + cueIndexOffset, lastCue + cueIndexOffset] };
+    const wordTrim = applyFillerTrim && Array.isArray(words) && words.length ? computeWordLevelTrim(lines, words) : null;
+    const enrichedDetails = { ...details, ...(wordTrim ? { granularity: { wordTrim } } : {}), review: [...new Set([...details.review, '仅依据 ASR；画面、声音和句级边界待核实'])] };
+    return { id: randomUUID(), sourceId, productId, intervalId, startMs: Math.min(...lines.map(c => c.startMs)), endMs: Math.max(...lines.map(c => c.endMs)), text: joinCueText(lines), tags: [...new Set(tags)], origin: 'ai-text', version, details: enrichedDetails, cueRange: [firstCue + cueIndexOffset, lastCue + cueIndexOffset] };
   });
   candidates.sort((a, b) => a.startMs - b.startMs);
   const compactOutput = completeSpeech || candidates.some(candidate => candidate.details?.composition?.contract === COMPLETE_SPEECH_SCHEMA);

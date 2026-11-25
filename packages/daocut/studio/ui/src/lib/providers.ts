@@ -42,6 +42,13 @@ export interface OwnService {
 /** What Settings sends for a service: no `key` keeps the one it has, '' takes it away; no `auth` keeps where it goes. */
 export type OwnServiceFields = { name: string; url: string; auth?: string; note: string; key?: string };
 
+export interface DoubaoAsrOptions {
+  doubaoMode: 'flash' | 'standard';
+  doubaoResourceId: string;
+  doubaoEnableEmotion?: boolean;
+  doubaoHotwords?: string;
+}
+
 export interface ProvidersState {
   providers: OwnProvider[];
   /** the person's own services */
@@ -50,6 +57,7 @@ export interface ProvidersState {
   use: Record<string, string | null>;
   /** the model each kind of media is made with */
   model: Record<string, string | null>;
+  asrOptions?: DoubaoAsrOptions;
 }
 
 /** The providers, not connected, that would make `verb` once connected, by name (as every list of providers is). */
@@ -116,6 +124,7 @@ export interface ProvidersHook {
   /** one of the person's own services added (id null) or changed; resolves whether it was kept */
   saveService: (id: string | null, fields: OwnServiceFields) => Promise<boolean>;
   removeService: (id: string) => Promise<void>;
+  saveDoubaoOptions: (options: DoubaoAsrOptions) => Promise<boolean>;
 }
 
 /** The providers while Settings → Providers or Models is shown. */
@@ -159,5 +168,6 @@ export function useProviders(): ProvidersHook {
     choose: async (verb, provider, pick) => { await change(verb, '/use', { method: 'PUT', json: { verb, provider: provider || null, ...pick } }); },
     saveService: (id, fields) => change(id ?? 'custom', id ? `/custom/${encodeURIComponent(id)}` : '/custom', { method: id ? 'PUT' : 'POST', json: fields }),
     removeService: async (id) => { await change(id, `/custom/${encodeURIComponent(id)}`, { method: 'DELETE' }); },
+    saveDoubaoOptions: (options) => change('doubao-options', '/doubao/options', { method: 'PUT', json: options }),
   };
 }

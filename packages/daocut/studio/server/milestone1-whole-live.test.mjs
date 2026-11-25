@@ -202,7 +202,7 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
       }
       // Structure composition call for p_ok
       return {
-        schema: 'ai-structure-plans-v11',
+        schema: 'ai-structure-plans-v12',
         prices: [{ id: parsed.units.find(u => u.roles.includes('price')).id, kind: 'current', evidence: [9] }],
         plans: [parsed.units.map(u => u.id)],
       };
@@ -237,7 +237,7 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
       const parsed = JSON.parse(req.input);
       const priceUnit = parsed.units.find(u => u.roles.includes('price'));
       return {
-        schema: 'ai-structure-plans-v11',
+        schema: 'ai-structure-plans-v12',
         prices: priceUnit ? [{ id: priceUnit.id, kind: 'current', evidence: [priceUnit.cueRange[0]] }] : [],
         plans: [parsed.units.map(u => u.id)],
       };

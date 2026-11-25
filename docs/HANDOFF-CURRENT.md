@@ -1,5 +1,31 @@
 # Daocut 当前交接
 
+## 2026-11-25 `0.2.94` 实证切碎算法升级、豆包 2.0 情绪/热词转写、轻量化画面标签与 `v12` 一钩多出 2+1 拼结构引擎（`feat/whole-live-pipeline-0.2.91`）
+
+- **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于提交 `8bcbe69`（包版本 `0.2.93` → `0.2.94`：`packages/daocut/package.json`、`apps/desktop/package.json`）。严禁并全程未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`.fix286`、`.fix278`、`.p29`，也未修改 `G:\直播片段` 与 `G:\DaocutRecovery` 原片目录。
+- **阶段一：剪辑师成片实证逆向与技术方案**（只读分析 `G:\直播片段` 15 条成片及 `11.23.remux.vtt` / `11.23.商品讲解时间表.md`，详见 [EDITOR-REVERSE-AND-ALGORITHM-DESIGN-0.2.94.md](./EDITOR-REVERSE-AND-ALGORITHM-DESIGN-0.2.94.md)）：
+  - 梳理剪辑师前 3–10 秒挑钩子（价格对比/情绪反差/高刺激短句）、短句级切碎与口水废字边界掐尾、中段核心卖点按原片时间轴波纹顺接防动作跳切，以及跳过固定“产品介绍”的比例特征；制定豆包 2.0 ASR（`volc.seedasr.auc`）情绪/副语言识别、`corpus.context` 热词与 FFmpeg 首/中/尾轻量化画面特征协同接入方案。
+- **阶段二：核心修改清单**：
+  1. **豆包 2.0 ASR 接入与配置透传**（`packages/daocut/studio/server/providers/doubao.mjs`、`providers/index.mjs`、`keys.mjs`、`desktop-analysis-services.mjs`、`transcription-seams.mjs`、`product-transcript-range.mjs`、`apps/company-service/src/company-data.mjs`、`apps/company-service/public/app.js`、`studio/ui/src/lib/providers.ts`、`studio/ui/src/components/settings/ProvidersSection.tsx`）：
+     - 保持 `'flash'`（`volc.bigasr.auc_turbo`）默认向后兼容，未开启时不附带额外请求或存储字段；标准版 2.0 支持 `enable_emotion_detection` 与 `corpus.context` 热词列表。
+     - `parseUtteranceAdditions` 解析 `emotion` / `events` / `additions` 并在接缝调和（`transcription-seams.mjs`）及商品字幕切分（`product-transcript-range.mjs`，含跨词界裁切）完整保留。
+  2. **极度切碎、口水去废字、情绪/动作保护与轻量化画面标签**（新增 `speech-granularity.mjs`、`lightweight-visual-tags.mjs`、`prompts/02-analyze-speech-curated-v4.txt`；更新 `prompts/02-analyze-speech-curated.txt`、`approved-prompts.mjs`、`text-structure.mjs`、`live-analysis.mjs`）：
+     - `speech-granularity.mjs` 提供纯句/词级去废字（`trimFillerBoundaryCues` / `computeWordLevelTrim`）、ASR+文本混合高情绪钩子识别（`detectEmotionHook`）、视觉动作展示保护（`detectVisualActionCue`）、价格对比识别（`isPriceComparisonText`）及主/次卖点分类（`classifyCoreTiers`）。
+     - `lightweight-visual-tags.mjs` 通过 FFmpeg 提取 `32×56` 灰度首/中/尾关键帧计算景别（`closeup`/`medium`/`wide`）、运动变化及 64 位签名，并在全部候选成功提取且未中止时缓存至 `<root>/.film/lightweight-visual-tags/`；`live-analysis.mjs` 将其独立存入 `state.analysis.lightVisualTags`，不修改 `output.candidates[i].details`，完整保持 `PRIVATE_CANDIDATES` 哈希一致性。
+     - 冻结旧版分析提示词为 `PREVIOUS_V4_ANALYZE_SPEECH_PROMPT` / `PREVIOUS_V4_TEXT_STRUCTURE_PROMPT`，兼顾历史任务恢复。
+  3. **`v12` 拼结构引擎（`ai-structure-plans-v12`）**（新增 `prompts/03-compose-structure-v12.txt`；更新 `ai-structure.mjs`、`ai-structure-priced.mjs`、`ai-structure-order.mjs`、`ai-structure-curated.mjs`、`ai-structure-required.mjs`、`structure-plans.mjs`、`structure-plan-availability.mjs`、`StructureWorkspace.tsx`）：
+     - 将「价格对比 + 顺接逼单（`purchase`）」纳入钩子筛选并提高靠前排序权重（`priceEarly`、`pricePushMatched` 与画面连续性评分联动排序）。
+     - 取消每条强制 `intro`（`optionalIntro: true`），允许带/不带产品介绍混合出片以降低同质化查重；`v11` 及更早版本保持严格兼容。
+     - 实施单钩子裂变 3 条「**2 条主要卖点+补充次要卖点 + 1 条多维次要卖点变阵**」结构配比校验（`AI_FISSION_QUOTA_MISMATCH`），校验 `primary-plus-secondary` 含次要卖点、`secondary-multi` 含 ≥2 个不同次要卖点。
+     - 强制中段主体及卖点严格按原片 `startMs` 升序拼接（`AI_BODY_CHRONOLOGY_VIOLATION`），允许开头钩子（含紧接逼单）跳切及结尾收尾逼单（含混合 `core+purchase` 角色），并支持本地轻量化画面连续性元数据与 `localVisualHash` 隔离（`shared` 请求及 `inputHash` 保持跨机完全一致）。
+- **独立只读 Codex MCP 审查与复核（`gpt-5.6-sol`）**：
+  - 初审未发现 Blocking，指出 6 项问题（3 High / 2 Medium / 1 Low）：`product-transcript-range.mjs` 全量与切界丢 `additions`/情绪字段、`lightweight-visual-tags.mjs` 部分失败/中止仍写 `complete` 缓存、`speech-granularity.mjs` `computeWordLevelTrim` 未传 cues 给情绪检测、`ai-structure-priced.mjs` 2+1 仅检数量未检结构配比、公私 `lightVisualTags` 哈希隔离与历史 `v8–v11` `inputHash` 一致性、`ai-structure-order.mjs` `!core` 豁免误伤混合角色。全部修复后，复审确认 6 项代码修复正确；补充强化 `upgrade-0294.test.mjs` 回归用例后终审返回 **PASS**。
+- **隔离验证与构建边界（`.tmp/verify-0294/`，已清空 `OPENFILM_*` 与 `DAOCUT_COMPANY_*`）**：
+  - 核心测试在 `0.2.94` 版本提升后以干净状态复测（包括 `typecheck`、clean `build`、`upgrade-0294.test.mjs` 5 项、8 组核心服务端回归套件 99 项、以及 `apps/company-service` 47 项），并保留原有 `421d864` / `8bcbe69` 导出缓存、共享刷新、UI 双视口零重叠与 5 秒合并间隔能力（未破坏）。Playwright/UI 批次在 `product-structure-tags.test.ts` 与 `whats-new.test.ts` 存在 2 项自 `0.2.51` 起的历史既有 UI 断言失败（本任务未改动这两项既有测试）。
+  - 本阶段仅构建内置 `company-profile.json` 的 Windows NSIS 本地测试安装包，**未推送到公司 LAN 更新服务器**。
+
+---
+
 ## 2026-11-25 `0.2.93` 冷启动提速、UI 布局防重叠、合并导出 5 秒间隔与团队导出状态协同（`feat/whole-live-pipeline-0.2.91`）
 
 - **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于提交 `421d864`（包版本 `0.2.92` → `0.2.93`：`packages/daocut/package.json`、`apps/desktop/package.json`）。严禁并全程未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`.fix286`、`.fix278`、`.p29`。

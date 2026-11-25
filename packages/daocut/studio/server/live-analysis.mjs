@@ -9,7 +9,8 @@ import { productSourcePath, readProductTranscript } from './product-transcriptio
 import { productTranscriptRange } from './product-transcript-range.mjs';
 import { mediaReviewCandidatesHash, validateProductMediaReview } from './product-media-review.mjs';
 import { validateProductVisualReview, visualReviewCandidatesHash } from './product-visual-review.mjs';
-import { analyzeTextStructure, combineTextStructureWindows, recoverDeepSeekTextResponse, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
+import { extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
+import { analyzeTextStructure, combineTextStructureWindows, recoverDeepSeekTextResponse, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
 const idle = () => ({ transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } });
 const file = (root, id) => join(root, '.film', 'live-analysis', `${createHash('sha256').update(id).digest('hex')}.json`);
@@ -219,8 +220,8 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
   // remains reusable under its original identity, never rewritten as a new run.
   async function inputVersions(root, source, range, transcript, identityHash, sourceInput) {
     const common = sourceInput ?? await sourceInputIdentity(root, source, transcript, identityHash);
-    const prompts = structurePrompt === TEXT_STRUCTURE_PROMPT ? [structurePrompt, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT] : [structurePrompt];
-    const versions = prompts.flatMap((prompt, index) => (index === 0 && cueEncoding !== LEGACY_TEXT_CUE_ENCODING) || [PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT].includes(prompt)
+    const prompts = structurePrompt === TEXT_STRUCTURE_PROMPT ? [structurePrompt, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT] : [structurePrompt];
+    const versions = prompts.flatMap((prompt, index) => (index === 0 && cueEncoding !== LEGACY_TEXT_CUE_ENCODING) || [PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT].includes(prompt)
       ? [{ prompt, cueEncoding: index === 0 ? cueEncoding : TEXT_CUE_ENCODING }, { prompt, cueEncoding: LEGACY_TEXT_CUE_ENCODING }]
       : [{ prompt, cueEncoding: LEGACY_TEXT_CUE_ENCODING }]);
     return Promise.all(versions.map(async version => ({ ...version, cacheIdentity: await inputIdentity(root, source, range, transcript, identityHash, common, version.prompt, version.cueEncoding) })));
@@ -230,7 +231,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     const version = versions.find(item => item.cacheIdentity && item.cacheIdentity === attempt.cacheIdentity);
     if (!version) return null;
     if ((attempt.cueEncoding ?? LEGACY_TEXT_CUE_ENCODING) !== version.cueEncoding) return null;
-    const known = structurePrompt === TEXT_STRUCTURE_PROMPT ? [structurePrompt, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT] : [structurePrompt];
+    const known = structurePrompt === TEXT_STRUCTURE_PROMPT ? [structurePrompt, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT] : [structurePrompt];
     const prompt = known.includes(attempt.prompt) && textStructureCachePrompt(attempt.prompt) === textStructureCachePrompt(version.prompt) ? attempt.prompt : version.prompt;
     return { ...version, prompt };
   }
@@ -481,7 +482,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             await saveProgress();
             const startedAt = Date.now();
             try {
-              const output = withSourceIndices(await analyzeTextStructure({ ...args, client: async request => {
+              const output = withSourceIndices(await analyzeTextStructure({ ...args, words: transcript.words, client: async request => {
                 const recovered = replaceInvalidReply ? undefined : recoverDeepSeekTextResponse(entry.receipt, request);
                 if (recovered !== undefined) { entry.recoveredFromResponse = true; return recovered; }
                 if (expected?.recoverOnly) throw Object.assign(new Error('本窗口没有可离线恢复的完整响应；已恢复窗口已保存，未发送模型请求'), { code: 'MODEL_RESPONSE_REQUIRED' });
@@ -507,6 +508,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             }
           }
           const output = combineTextStructureWindows({ outputs, sourceId: id, intervalId, cues, version: structureVersion });
+          const lightVisual = await extractLightweightVisualTags(root, source, output.candidates).catch(() => ({ status: 'unavailable', tags: {} }));
           const mediaScope = { sourceId: id, productId, intervalId, productName: current.products.find(item => item.id === productId)?.name ?? '', startMs: selected.startMs, endMs: selected.endMs };
           const checkedMedia = typeof mediaReview === 'function' ? await inspectMedia(root, source, mediaScope, output.candidates) : undefined;
           await assertInputCurrent();
@@ -530,7 +532,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             return data;
           }, probeSource);
           attempt.status = 'complete'; attempt.completedAt = new Date().toISOString();
-          state.analysis = { ...(output.schema ? { schema: output.schema } : {}), ...(output.partialRecovery ? { partialRecovery: true } : {}), ...(checkedMedia ? { mediaReview: checkedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(checkedVisual ? { visualReview: checkedVisual } : {}), status: 'complete', confirmationId, sourceFingerprint: fingerprint, transcriptHash: transcriptDigest, cacheIdentity, currentRunId: runId, attemptId: attempt.id, progress: progress(), intervalId, productId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, coverage: output.coverage, issues: output.issues, candidateCount: output.candidates.length, omittedBoundaryWords };
+          state.analysis = { ...(output.schema ? { schema: output.schema } : {}), ...(output.partialRecovery ? { partialRecovery: true } : {}), ...(lightVisual?.status === 'complete' ? { lightVisualTags: lightVisual } : {}), ...(checkedMedia ? { mediaReview: checkedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(checkedVisual ? { visualReview: checkedVisual } : {}), status: 'complete', confirmationId, sourceFingerprint: fingerprint, transcriptHash: transcriptDigest, cacheIdentity, currentRunId: runId, attemptId: attempt.id, progress: progress(), intervalId, productId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, coverage: output.coverage, issues: output.issues, candidateCount: output.candidates.length, omittedBoundaryWords };
           if (!draftKey) state.results[cacheIdentity] = state.analysis;
         }
       } catch (error) {

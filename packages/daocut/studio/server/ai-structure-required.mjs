@@ -12,7 +12,7 @@ export function inspectAiRequiredInput(engineInput) {
   const base = inspectAiCuratedInput(engineInput);
   const eligible = base.reviewItems.filter(item => !item.issues.length);
   const issues = [...base.issues];
-  if (!eligible.some(item => item.review.roles.includes('intro'))) issues.push({ code: 'AI_REQUIRED_INTRO', message: '缺少说明正在卖什么产品的完整产品介绍，请按新规则分析；已有方案保留。' });
+  if (!engineInput.optionalIntro && !eligible.some(item => item.review.roles.includes('intro'))) issues.push({ code: 'AI_REQUIRED_INTRO', message: '缺少说明正在卖什么产品的完整产品介绍，请按新规则分析；已有方案保留。' });
   if (!engineInput.flexibleClosing && !eligible.some(item => currentPrice(item.review))) issues.push({ code: 'AI_REQUIRED_PRICE', message: '缺少已区分现价与参考价的实际报价，请按新规则分析；福利、参考价不能替代报价格，已有方案保留。' });
   return { ...base, version: AI_STRUCTURE_REQUIRED_VERSION, issues,
     ready: base.ready && !issues.some(issue => issue.code.startsWith('AI_REQUIRED_')),

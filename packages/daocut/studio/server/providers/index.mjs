@@ -123,6 +123,8 @@ async function state() {
     asrOptions: {
       doubaoMode: settings.asrOptions?.doubaoMode === 'standard' ? 'standard' : 'flash',
       doubaoResourceId: settings.asrOptions?.doubaoResourceId ?? '',
+      ...(settings.asrOptions?.doubaoEnableEmotion === true ? { doubaoEnableEmotion: true } : {}),
+      ...(settings.asrOptions?.doubaoHotwords ? { doubaoHotwords: settings.asrOptions.doubaoHotwords } : {}),
     },
     custom: settings.custom.map(shownService),
   };
@@ -200,13 +202,21 @@ export async function providersRoute(req, res, parts, { openBrowser }) {
     }
   }
   if (parts.length === 2 && parts[0] === 'doubao' && parts[1] === 'options' && req.method === 'PUT') {
-    const body = /** @type {{ doubaoMode?: unknown, doubaoResourceId?: unknown }} */ (await readJson(req));
+    const body = /** @type {{ doubaoMode?: unknown, doubaoResourceId?: unknown, doubaoEnableEmotion?: unknown, doubaoHotwords?: unknown }} */ (await readJson(req));
     const doubaoMode = body.doubaoMode === 'standard' ? /** @type {const} */ ('standard') : body.doubaoMode === 'flash' ? /** @type {const} */ ('flash') : null;
     if (!doubaoMode) throw new HttpError(400, 'doubaoMode must be flash or standard');
     const resourceId = body.doubaoResourceId === undefined || body.doubaoResourceId === null ? '' : String(body.doubaoResourceId).trim();
     if (resourceId && !/^[a-zA-Z0-9._-]{1,128}$/.test(resourceId)) throw new HttpError(400, 'Invalid Doubao resource ID');
+    if (body.doubaoEnableEmotion !== undefined && typeof body.doubaoEnableEmotion !== 'boolean') throw new HttpError(400, 'doubaoEnableEmotion must be a boolean');
+    if (body.doubaoHotwords !== undefined && body.doubaoHotwords !== null && typeof body.doubaoHotwords !== 'string') throw new HttpError(400, 'doubaoHotwords must be a string');
+    const doubaoHotwords = typeof body.doubaoHotwords === 'string' ? body.doubaoHotwords.trim().slice(0, 2000) : '';
     await changeSettings((s) => {
-      s.asrOptions = { doubaoMode, ...(resourceId ? { doubaoResourceId: resourceId } : {}) };
+      s.asrOptions = {
+        doubaoMode,
+        ...(resourceId ? { doubaoResourceId: resourceId } : {}),
+        ...(body.doubaoEnableEmotion === true ? { doubaoEnableEmotion: true } : {}),
+        ...(doubaoHotwords ? { doubaoHotwords } : {}),
+      };
     });
     return json(res, 200, await state());
   }

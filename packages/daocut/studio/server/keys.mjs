@@ -24,7 +24,7 @@ import { replaceFile } from './atomic.mjs';
 import { keptServices } from './custom-services.mjs';
 
 /** @typedef {import('./providers/contract.mjs').Provider} Provider */
-/** @typedef {{ doubaoMode?: 'flash' | 'standard', doubaoResourceId?: string }} AsrOptions */
+/** @typedef {{ doubaoMode?: 'flash' | 'standard', doubaoResourceId?: string, doubaoEnableEmotion?: boolean, doubaoHotwords?: string }} AsrOptions */
 /**
  * `off`: the providers disconnected while the environment has a key for them (that key is not used). `custom`: the
  * person's own services.
@@ -48,6 +48,8 @@ function keptAsrOptions(raw) {
   const out = {};
   if (obj.doubaoMode === 'standard' || obj.doubaoMode === 'flash') out.doubaoMode = obj.doubaoMode;
   if (typeof obj.doubaoResourceId === 'string' && obj.doubaoResourceId.trim()) out.doubaoResourceId = obj.doubaoResourceId.trim();
+  if (obj.doubaoEnableEmotion === true) out.doubaoEnableEmotion = true;
+  if (typeof obj.doubaoHotwords === 'string' && obj.doubaoHotwords.trim()) out.doubaoHotwords = obj.doubaoHotwords.trim().slice(0, 2000);
   return out;
 }
 

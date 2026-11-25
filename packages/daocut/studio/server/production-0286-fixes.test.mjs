@@ -781,7 +781,8 @@ test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concu
 });
 
 test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on status/recover, and survives null review JSON', async t => {
-  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v11');
+  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v12');
+  assert.ok(AI_STRUCTURE_VERSIONS.includes('ai-structure-plans-v11'));
   assert.ok(AI_STRUCTURE_VERSIONS.includes('ai-structure-plans-v10'));
   const dir = await makeTempDir(t, 'bug6-v10-');
   const root = join(dir, 'project');

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { inspectAiRequiredInput, createAiRequiredRequest } from './ai-structure-required.mjs';
 import { AI_STRUCTURE_VARIANTS_VERSION, validateAiStructureVariants, getAiVariantsCoverage } from './ai-structure-variants.mjs';
+import { classifyCoreTiers, isPriceComparisonText } from './speech-granularity.mjs';
 
 export const AI_STRUCTURE_PRICED_VERSION = 'ai-structure-plans-v8';
 export const AI_STRUCTURE_PRICED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v8.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
@@ -12,15 +13,19 @@ export const MULTI_CORE_VERSION = 'ai-structure-plans-v10';
 export const MULTI_CORE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v10.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
 export const WHOLE_LIVE_VERSION = 'ai-structure-plans-v11';
 export const WHOLE_LIVE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v11.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
-export const isFlexibleVersion = version => version === FLEXIBLE_VERSION || version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION;
+export const EDITOR_GRADE_VERSION = 'ai-structure-plans-v12';
+export const EDITOR_GRADE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v12.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
+export const isFlexibleVersion = version => version === FLEXIBLE_VERSION || version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION || version === EDITOR_GRADE_VERSION;
 export function flexibleInput(input, version = FLEXIBLE_VERSION) {
   return {
     ...input,
     engineInput: {
       ...input.engineInput,
       flexibleClosing: true,
-      allowAdditionalCores: version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION,
-      wholeLiveRules: version === WHOLE_LIVE_VERSION,
+      allowAdditionalCores: version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION || version === EDITOR_GRADE_VERSION,
+      wholeLiveRules: version === WHOLE_LIVE_VERSION || version === EDITOR_GRADE_VERSION,
+      optionalIntro: version === EDITOR_GRADE_VERSION,
+      editorGradeRules: version === EDITOR_GRADE_VERSION,
     },
   };
 }
@@ -31,6 +36,7 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 const isCurrent = item => item?.review?.price?.kind === 'current' && item.review.price.evidence?.length > 0;
 
 function pricedVersion(engineInput) {
+  if (engineInput.editorGradeRules) return EDITOR_GRADE_VERSION;
   if (engineInput.wholeLiveRules) return WHOLE_LIVE_VERSION;
   if (engineInput.allowAdditionalCores) return MULTI_CORE_VERSION;
   return engineInput.flexibleClosing ? FLEXIBLE_VERSION : AI_STRUCTURE_PRICED_VERSION;
@@ -40,7 +46,7 @@ export function inspectAiPricedInput(engineInput) {
   const base = inspectAiRequiredInput(engineInput);
   const version = pricedVersion(engineInput);
   return { ...base, version,
-    inputHash: hash([version, base.inputHash, engineInput.cues, engineInput.cueIndices]) };
+    inputHash: hash(engineInput.localVisualHash ? [version, base.inputHash, engineInput.cues, engineInput.cueIndices, engineInput.localVisualHash] : [version, base.inputHash, engineInput.cues, engineInput.cueIndices]) };
 }
 
 export function createAiPricedRequest(input, options = {}) {
@@ -58,9 +64,23 @@ export function createAiPricedRequest(input, options = {}) {
     body.rules.allowTieredPrices = true;
     body.rules.dedupOverlappingAudio = true;
   }
+  if (input.engineInput.editorGradeRules) {
+    Object.assign(body.rules, {
+      requiredRoles: ['core'],
+      optionalIntro: true,
+      editorGradeRules: true,
+      bodyChronologicalCoreOrder: true,
+      preferPricePushSequence: true,
+      fissionRatio: { primaryPlusSecondary: 2, secondaryMulti: 1 },
+      minDurationMs: 20000,
+      minSourceDurationMs: 26000,
+    });
+  }
+  const coreTiers = input.engineInput.editorGradeRules ? classifyCoreTiers(input.engineInput.candidates) : null;
   body.units = body.units.map(unit => {
     const candidate = candidates.get(unit.id);
     const auditTaggedPrice = input.engineInput.flexibleClosing && candidate.tags?.includes('价格机制') && !unit.roles.includes('price');
+    const vt = candidate?.details?.visualTag ?? (input.visibility !== 'shared' ? input.lightVisualTags?.[unit.id] : undefined);
     return {
       ...unit,
       ...(input.engineInput.wholeLiveRules ? {
@@ -68,6 +88,10 @@ export function createAiPricedRequest(input, options = {}) {
         endMs: candidate.endMs,
         ...(input.localIntervalIds?.[unit.id] ? { intervalId: input.localIntervalIds[unit.id] } : {}),
       } : {}),
+      ...(coreTiers?.has(unit.id) ? { coreTier: coreTiers.get(unit.id) } : {}),
+      ...(input.engineInput.editorGradeRules && candidate?.details?.composition?.emotionHook ? { emotionHook: true } : {}),
+      ...(input.engineInput.editorGradeRules && (candidate?.details?.composition?.priceComparison || isPriceComparisonText(unit.text, unit.roles)) ? { priceComparison: true } : {}),
+      ...(input.engineInput.editorGradeRules && vt ? { visualTag: { shotScale: vt.shotScale, actionDemo: vt.actionDemo, productCloseup: vt.productCloseup } } : {}),
       ...(auditTaggedPrice ? { roles: [...unit.roles, 'price'] } : {}),
       cueRange: candidate.cueRange,
     };
@@ -86,7 +110,7 @@ export function createAiPricedRequest(input, options = {}) {
       if (original === unit.text) delete unit.text;
     }
   }
-  const system = input.engineInput.wholeLiveRules ? WHOLE_LIVE_PROMPT : input.engineInput.allowAdditionalCores ? MULTI_CORE_PROMPT : input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT;
+  const system = input.engineInput.editorGradeRules ? EDITOR_GRADE_PROMPT : input.engineInput.wholeLiveRules ? WHOLE_LIVE_PROMPT : input.engineInput.allowAdditionalCores ? MULTI_CORE_PROMPT : input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT;
   const request = { system, input: JSON.stringify({ rules, units, transcript, ...variable }) };
   if (Buffer.byteLength(request.system + request.input, 'utf8') > 128000) throw Object.assign(Error('完整话术及报价上下文超过本轮输入预算，未截断素材或发送请求'), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });
   return request;
@@ -221,7 +245,7 @@ function checkedContent(input, sequences, inspected, options = {}) {
   const reviews = new Map(inspected.reviewItems.map(item => [item.candidateId, item]));
   const plans = [], accepted = [], issues = [...checked.issues];
   checked.sequences.forEach((sequence, index) => {
-    if (!sequence.some(id => reviews.get(id)?.review.roles.includes('intro')) || (!input.engineInput.flexibleClosing && !sequence.some(id => isCurrent(reviews.get(id))))) {
+    if ((!input.engineInput.optionalIntro && !sequence.some(id => reviews.get(id)?.review.roles.includes('intro'))) || (!input.engineInput.flexibleClosing && !sequence.some(id => isCurrent(reviews.get(id))))) {
       issues.push({ code: 'AI_REQUIRED_CONTENT', openingId: sequence[0], message: '方案缺少产品介绍或实际成交报价；福利、参考价不能替代报价。' }); return;
     }
     plans.push(checked.plans[index]); accepted.push(sequence);
@@ -249,6 +273,26 @@ export function validateAiPricedResponse(input, value, options = {}) {
     try { audits.push(checkedPrices(input, audit, inspected).decisions); }
     catch { /* An incomplete audit cannot support another plan. */ }
   }
+  const editorGrade = Boolean(input.engineInput.editorGradeRules);
+  const coreTiers = editorGrade ? classifyCoreTiers(input.engineInput.candidates) : null;
+  const eligibleCores = editorGrade ? eligible.filter(item => item.review.roles.includes('core')) : [];
+  const primaryCoresCount = eligibleCores.filter(item => coreTiers.get(item.candidateId) === 'primary').length;
+  const secondaryCoresCount = eligibleCores.filter(item => coreTiers.get(item.candidateId) === 'secondary').length;
+  const enforceFissionRatio = editorGrade && primaryCoresCount >= 1 && secondaryCoresCount >= 2;
+  const hasExplicitCoreTiers = editorGrade && input.engineInput.candidates.some(c => ['primary', 'secondary'].includes(c?.details?.composition?.coreTier));
+  const coreIdSet = new Set(eligibleCores.map(item => item.candidateId));
+  const hasMultiCorePlan = editorGrade && [...(options.previous ?? []), ...checked.sequences].some(seq => Array.isArray(seq) && seq.filter(id => coreIdSet.has(id)).length >= 2);
+  const enforceSecondaryCap = enforceFissionRatio && (hasExplicitCoreTiers || hasMultiCorePlan);
+  const fissionCounts = new Map();
+  if (enforceFissionRatio) {
+    for (const seq of options.previous ?? []) {
+      if (!Array.isArray(seq) || !seq.length) continue;
+      const bucket = fissionCounts.get(seq[0]) ?? { primary: 0, secondary: 0 };
+      const hasPrimary = seq.some(id => coreTiers.get(id) === 'primary');
+      bucket[hasPrimary ? 'primary' : 'secondary'] += 1;
+      fissionCounts.set(seq[0], bucket);
+    }
+  }
   for (const [index, sequence] of checked.sequences.entries()) {
     const reject = (code, message) => issues.push({ code, openingId: sequence[0], message });
     const selected = sequence.filter(id => prices.has(id));
@@ -275,10 +319,45 @@ export function validateAiPricedResponse(input, value, options = {}) {
     }
     const count = counts.get(sequence[0]) ?? 0;
     if (count >= MAX_OPENING_VARIANTS) { reject('AI_OPENING_VARIANT_LIMIT', '同一个开头累计最多保留3条有实质区别的方案。'); continue; }
+    let editorMeta = {};
+    if (editorGrade) {
+      const primaryCoreIds = [...new Set(sequence.filter(id => coreIdSet.has(id) && coreTiers.get(id) === 'primary'))];
+      const secondaryCoreIds = [...new Set(sequence.filter(id => coreIdSet.has(id) && coreTiers.get(id) === 'secondary'))];
+      const hasPrimary = primaryCoreIds.length > 0;
+      const fissionRole = hasPrimary ? 'primary-plus-secondary' : 'secondary-multi';
+      if (enforceFissionRatio) {
+        const bucket = fissionCounts.get(sequence[0]) ?? { primary: 0, secondary: 0 };
+        if (enforceSecondaryCap && fissionRole === 'primary-plus-secondary' && secondaryCoreIds.length < 1) {
+          reject('AI_FISSION_QUOTA_MISMATCH', '「主要卖点+补充次要卖点」路线须至少包含1个次要卖点（不能仅用单一主卖点）。'); continue;
+        }
+        if (enforceSecondaryCap && fissionRole === 'secondary-multi' && secondaryCoreIds.length < 2) {
+          reject('AI_FISSION_QUOTA_MISMATCH', '「多维次要卖点变阵」路线须包含至少2个不同次要卖点（不能仅用单一弱卖点）。'); continue;
+        }
+        if (fissionRole === 'primary-plus-secondary' && bucket.primary >= 2) {
+          reject('AI_FISSION_QUOTA_MISMATCH', '同一好钩子裂变的3条方案中至多2条围绕「主要卖点+补充次要卖点」，另外1条请使用「多维次要卖点灵活拼接变阵」。'); continue;
+        }
+        if (enforceSecondaryCap && fissionRole === 'secondary-multi' && bucket.secondary >= 1) {
+          reject('AI_FISSION_QUOTA_MISMATCH', '同一好钩子裂变的3条方案中至多1条为「多维次要卖点变阵」，其余方案请围绕「主要卖点+补充次要卖点」展开。'); continue;
+        }
+        bucket[hasPrimary ? 'primary' : 'secondary'] += 1;
+        fissionCounts.set(sequence[0], bucket);
+      }
+      const hasIntro = sequence.some(id => checked.reviews.get(id)?.review.roles.includes('intro'));
+      const priceEarly = sequence.slice(0, 2).some(id => prices.get(id)?.kind === 'current' || isPriceComparisonText(units.get(id)?.text, checked.reviews.get(id)?.review.roles));
+      const pricePushMatched = sequence.some((id, idx) => idx > 0 && checked.reviews.get(id)?.review.roles.includes('purchase') && (prices.has(sequence[idx - 1]) || checked.reviews.get(sequence[idx - 1])?.review.roles.includes('price')));
+      editorMeta = { hasIntro, priceEarly, pricePushMatched, bodyChronological: true, fissionRole };
+    }
     counts.set(sequence[0], count + 1);
-    plans.push({ ...checked.plans[index], id: `ai-${hash([inspected.version, checked.plans[index].id, selected.map(id => prices.get(id))])}`,
+    plans.push({ ...checked.plans[index], ...editorMeta, id: `ai-${hash([inspected.version, checked.plans[index].id, selected.map(id => prices.get(id))])}`,
       version: inspected.version, inputHash: inspected.inputHash, priceReview: selected.map(id => evidence.get(id) ?? prices.get(id)) });
     sequences.push(sequence);
+  }
+  if (editorGrade && plans.length > 1) {
+    const scorePlan = (plan) => (plan.priceEarly ? 30 : 0) + (plan.pricePushMatched ? 25 : 0) + Math.round((plan.visualContinuityScore ?? 70) * 0.2);
+    const ranked = plans.map((plan, idx) => ({ plan, sequence: sequences[idx], idx, score: scorePlan(plan) }))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx);
+    plans.splice(0, plans.length, ...ranked.map(item => item.plan));
+    sequences.splice(0, sequences.length, ...ranked.map(item => item.sequence));
   }
   if (priceCheck.issues.length && !plans.length) invalid('参考价或拟改价被当成现价，且本批没有可独立保留的有效方案；原回复保留，不自动重发');
   const targets = options.openingIds ?? inspected.openingIds;

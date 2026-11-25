@@ -2,7 +2,12 @@ import { validateTranscriptCues } from './transcription-segments.mjs';
 
 const normalize = text => text.replace(/[\s，。！？；、]/gu, '');
 const overlaps = (a, b) => a.startMs < b.endMs && a.endMs > b.startMs;
-const plain = ({ text, startMs, endMs }) => ({ text, startMs, endMs });
+const plain = ({ text, startMs, endMs, emotion, events, additions }) => ({
+  text, startMs, endMs,
+  ...(emotion ? { emotion } : {}),
+  ...(Array.isArray(events) && events.length ? { events } : {}),
+  ...(additions && typeof additions === 'object' ? { additions } : {}),
+});
 const reviewError = () => Object.assign(new Error('转写接缝待核对；已完成分段保留，无需重新上传音频。'), { code: 'ASR_BOUNDARY_REVIEW' });
 const joinWords = words => words.reduce((text, word) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(word.text) ? ' ' : '') + word.text, '');
 

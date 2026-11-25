@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { inspectAiOrderInput, createAiOrderRequest } from './ai-structure-order.mjs';
 import { AI_STRUCTURE_VARIANTS_VERSION, validateAiStructureVariants, getAiVariantsCoverage } from './ai-structure-variants.mjs';
+import { detectEmotionHook, isPriceComparisonText } from './speech-granularity.mjs';
 
 export const AI_STRUCTURE_CURATED_VERSION = 'ai-structure-plans-v6';
 export const AI_STRUCTURE_CURATED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v6.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
@@ -24,7 +25,21 @@ export function inspectAiCuratedInput(engineInput) {
     const group = item.review.opening.group.trim(), old = groups.get(group);
     if (!old || item.endMs - item.startMs < old.endMs - old.startMs) groups.set(group, item);
   }
-  const openingIds = [...groups.values()].sort((a, b) => a.startMs - b.startMs).map(item => item.candidateId);
+  const sortedGroups = [...groups.values()].sort((a, b) => {
+    if (engineInput.editorGradeRules) {
+      const score = (item) => {
+        let s = 0;
+        if (item.review.priceComparison || isPriceComparisonText(item.text, item.review.roles)) s += 100;
+        if (item.review.roles.includes('price') && item.review.roles.includes('purchase')) s += 40;
+        if (item.review.emotionHook || detectEmotionHook(item.text).isEmotionHook) s += 30;
+        return s;
+      };
+      const diff = score(b) - score(a);
+      if (diff !== 0) return diff;
+    }
+    return a.startMs - b.startMs;
+  });
+  const openingIds = sortedGroups.map(item => item.candidateId);
   const issues = [...base.issues];
   if (!openingIds.length) issues.push({ code: 'AI_CURATED_OPENING_REQUIRED', message: '当前分析尚无优选开头，请先运行AI分析；已有方案保留。' });
   return { ...base, version: AI_STRUCTURE_CURATED_VERSION, openingIds,

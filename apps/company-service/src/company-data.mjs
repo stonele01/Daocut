@@ -260,20 +260,34 @@ export function createCompanyData(db, { now = Date.now } = {}) {
     const map = Object.fromEntries(rows.map((row) => [row.key, row]));
     const mode = map.doubaoAsrMode?.value === 'standard' ? 'standard' : 'flash';
     const rawId = typeof map.doubaoAsrResourceId?.value === 'string' ? map.doubaoAsrResourceId.value : '';
+    const enableEmotion = map.doubaoAsrEnableEmotion?.value === 'true';
+    const hotwords = typeof map.doubaoAsrHotwords?.value === 'string' ? map.doubaoAsrHotwords.value : '';
     const updatedAt = rows.map((row) => row.updatedAt).filter(Boolean).sort().at(-1) || null;
-    return { doubaoAsrMode: mode, doubaoAsrResourceId: rawId, updatedAt };
+    return {
+      doubaoAsrMode: mode,
+      doubaoAsrResourceId: rawId,
+      ...(enableEmotion ? { doubaoAsrEnableEmotion: true } : {}),
+      ...(hotwords ? { doubaoAsrHotwords: hotwords } : {}),
+      updatedAt,
+    };
   }
   function updateSettings(body) {
     if (!body || Array.isArray(body) || typeof body !== 'object') invalid('设置参数格式不正确');
     if (body.doubaoAsrMode !== 'flash' && body.doubaoAsrMode !== 'standard') invalid('豆包服务模式仅支持 flash 或 standard');
     const resourceId = body.doubaoAsrResourceId === undefined || body.doubaoAsrResourceId === null ? '' : String(body.doubaoAsrResourceId).trim();
     if (resourceId && !/^[a-zA-Z0-9._-]{1,128}$/.test(resourceId)) invalid('豆包资源 ID 仅支持英文字母、数字、点、下划线和短横线');
+    if (body.doubaoAsrEnableEmotion !== undefined && typeof body.doubaoAsrEnableEmotion !== 'boolean') invalid('情绪检测开关必须为布尔值');
+    if (body.doubaoAsrHotwords !== undefined && body.doubaoAsrHotwords !== null && typeof body.doubaoAsrHotwords !== 'string') invalid('热词设置必须为文本');
+    const hotwords = typeof body.doubaoAsrHotwords === 'string' ? body.doubaoAsrHotwords.trim() : '';
+    if (hotwords.length > 2000) invalid('热词长度不能超过 2000 个字符');
     const updatedAt = currentTime();
     const upsert = db.prepare(`INSERT INTO company_settings(key,value,updatedAt) VALUES (?,?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updatedAt=excluded.updatedAt`);
     db.transaction(() => {
       upsert.run('doubaoAsrMode', body.doubaoAsrMode, updatedAt);
       upsert.run('doubaoAsrResourceId', resourceId, updatedAt);
+      if (body.doubaoAsrEnableEmotion !== undefined) upsert.run('doubaoAsrEnableEmotion', String(body.doubaoAsrEnableEmotion), updatedAt);
+      if (body.doubaoAsrHotwords !== undefined) upsert.run('doubaoAsrHotwords', hotwords, updatedAt);
     }).immediate();
     return getSettings();
   }

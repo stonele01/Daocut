@@ -18,7 +18,12 @@ export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSetting
     const companySettings = typeof getCompanyAsrSettings === 'function' ? await getCompanyAsrSettings().catch(() => null) : null;
     const useCompany = companySettings && (companySettings.updatedAt || companySettings.doubaoAsrMode === 'standard');
     const asrConfig = resolveDoubaoAsrConfig(useCompany
-      ? { mode: companySettings.doubaoAsrMode, resourceId: companySettings.doubaoAsrResourceId }
+      ? {
+        mode: companySettings.doubaoAsrMode,
+        resourceId: companySettings.doubaoAsrResourceId,
+        enableEmotion: companySettings.doubaoAsrEnableEmotion,
+        hotwords: companySettings.doubaoAsrHotwords,
+      }
       : settings.asrOptions ?? {});
     const key = providerKey(doubao, settings, env)?.key;
     const officialUrls = asrConfig.mode === 'standard'
