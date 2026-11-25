@@ -20,13 +20,21 @@ const MANIFEST='assets/.daocut-source-media.json';
 const MEDIA=/\.(mp4|mov|mkv|avi|m4v|webm|wmv|flv|ts|mts|m2ts|wav|m4a|mp3|aac|ogg|flac|png|jpe?g|webp)$/i;
 /** @type {Map<string,string>} */
 const hashes=new Map();
-/** @type {Map<string,Promise<string>>} */
+/** @type {Map<string,string>} */
+const exportTrustedRefs=new Map();
+/** @type {Map<string,{promise:Promise<string>,waiters:number,controller:AbortController}>} */
 const pending=new Map();
 const listeners=new Map();
 export const SAMPLED_MEDIA_IDENTITY='sampled-sha256-v1';
 const BLOCK=1024*1024, SAMPLES=8;
+/** Counters for verifying that large files avoid full-file hashing during exports. */
+export const __mediaHashStats={
+ fullHashBytesRead:0,fullHashCalls:0,sampledHashBytesRead:0,sampledHashCalls:0,cacheHits:0,
+ reset(){this.fullHashBytesRead=0;this.fullHashCalls=0;this.sampledHashBytesRead=0;this.sampledHashCalls=0;this.cacheHits=0;}
+};
 /** @typedef {{bytesRead:number,totalBytes:number,sourceBytes:number,cached:boolean,identityKind:string}} IdentityProgress */
-/** @typedef {{identityKind?:string,onProgress?:(value:IdentityProgress)=>void}} IdentityOptions */
+/** @typedef {{identityKind?:string,onProgress?:(value:IdentityProgress)=>void,signal?:AbortSignal}} IdentityOptions */
+const abortError=()=>Object.assign(new Error('Aborted'),{name:'AbortError',code:'ABORT_ERR'});
 const fail=(/** @type {string} */ message)=>Object.assign(new Error(message),{status:409,code:'SHARED_MEDIA_REFERENCE'});
 const inside=(/** @type {string} */ root,/** @type {string} */ path)=>{const back=relative(root,path);return !isAbsolute(back)&&back!=='..'&&!back.startsWith(`..${sep}`);};
 /** @param {unknown} raw */
@@ -51,51 +59,108 @@ export function mediaReferences(root){
 const version=(/** @type {string} */path,/** @type {import('node:fs').Stats} */info)=>JSON.stringify([path,info.size,info.mtimeMs,info.ctimeMs,info.ino]);
 const hashKey=(/** @type {string} */path,/** @type {import('node:fs').Stats} */info,/** @type {string|undefined} */kind)=>kind===SAMPLED_MEDIA_IDENTITY?`${kind}:${version(path,info)}`:version(path,info);
 function remember(/** @type {string} */key,/** @type {string} */hash){if(hashes.size>=256)hashes.delete(/** @type {string} */(hashes.keys().next().value));hashes.set(key,hash);}
+function rememberIn(/** @type {Map<string,string>} */map,/** @type {string} */key,/** @type {string} */hash){if(map.size>=256)map.delete(/** @type {string} */(map.keys().next().value));map.set(key,hash);}
+/** Seed the in-memory verified hash map after an export guard check passes directly.
+ * @param {string} path @param {import('node:fs').Stats} info @param {string | undefined} identityKind @param {string} sha256 */
+export function rememberVerifiedMediaHash(path,info,identityKind,sha256){
+ if(identityKind!==undefined&&identityKind!==SAMPLED_MEDIA_IDENTITY)throw fail('Unsupported media identity');
+ remember(hashKey(path,info,identityKind),sha256);
+}
+/** Record an export-trusted legacy full-SHA reference (bound via size + sampled identity)
+ * separately from `hashes` so `mediaContentHash` / `verified-copy` / backups never skip full reads.
+ * @param {string} path @param {import('node:fs').Stats} info @param {string} sha256 */
+export function rememberExportTrustedReference(path,info,sha256){
+ rememberIn(exportTrustedRefs,hashKey(path,info,undefined),sha256);
+}
+/** Look up an already-verified identity hash from memory or disk cache without reading media bytes.
+ * @param {string} path @param {{identityKind?:string}} [options] */
+export async function lookupCachedMediaHash(path,{identityKind}={}){
+ if(identityKind!==undefined&&identityKind!==SAMPLED_MEDIA_IDENTITY)throw fail('Unsupported media identity');
+ const info=await stat(path),key=hashKey(path,info,identityKind),cached=hashes.get(key);
+ if(cached){__mediaHashStats.cacheHits++;return {sha256:cached,info};}
+ const directory=join(studioHomeDir(),'cache','media-identities-v1');
+ const file=join(directory,createHash('sha256').update(key).digest('hex')+'.json');
+ let saved;
+ try{saved=JSON.parse(await readFile(file,'utf8'));}catch{return {sha256:null,info};}
+ if(saved?.version===1&&saved.key===key&&/^[a-f0-9]{64}$/.test(saved.sha256??'')){
+  if(hashKey(path,await stat(path),identityKind)!==key)throw fail('Shared media changed during identity verification');
+  remember(key,saved.sha256);__mediaHashStats.cacheHits++;return {sha256:saved.sha256,info};
+ }
+ return {sha256:null,info};
+}
 /** Keep verified identities across app restarts; changed file metadata invalidates the record.
  * Full content verification remains the default. Sampled identities are explicitly marked and
  * only identify editing sources; backups and verified copies still check every byte.
  * @param {string} path @param {IdentityOptions} [options] */
-export async function mediaContentHash(path,{identityKind,onProgress}={}){
+export async function mediaContentHash(path,{identityKind,onProgress,signal}={}){
  if(identityKind!==undefined&&identityKind!==SAMPLED_MEDIA_IDENTITY)throw fail('Unsupported media identity');
+ if(signal?.aborted)throw abortError();
  const before=await stat(path),key=hashKey(path,before,identityKind),cached=hashes.get(key);
+ if(signal?.aborted)throw abortError();
  const sampled=identityKind===SAMPLED_MEDIA_IDENTITY,totalBytes=sampled?Math.min(before.size,BLOCK*SAMPLES):before.size;
  const progress=(/** @type {number} */bytesRead,cached=false)=>({bytesRead,totalBytes,sourceBytes:before.size,cached,identityKind:identityKind??'sha256'});
- if(cached){onProgress?.(progress(totalBytes,true));return cached;}
+ if(cached){__mediaHashStats.cacheHits++;onProgress?.(progress(totalBytes,true));return cached;}
  if(onProgress){if(!listeners.has(key))listeners.set(key,new Set());listeners.get(key).add(onProgress);onProgress(progress(0));}
  const report=(/** @type {number} */bytes,cached=false)=>{for(const callback of listeners.get(key)??[])callback(progress(bytes,cached));};
- let work=pending.get(key);
- if(!work){
-  work=(async()=>{
+ let entry=pending.get(key);
+ if(!entry){
+  const controller=new AbortController();
+  const work=(async()=>{
    const directory=join(studioHomeDir(),'cache','media-identities-v1');
    const file=join(directory,createHash('sha256').update(key).digest('hex')+'.json');
    let saved;
    try{saved=JSON.parse(await readFile(file,'utf8'));}catch{/* Missing or incomplete cache falls back to a full read. */}
    if(saved?.version===1&&saved.key===key&&/^[a-f0-9]{64}$/.test(saved.sha256??'')){
     if(hashKey(path,await stat(path),identityKind)!==key)throw fail('Shared media changed during identity verification');
-    remember(key,saved.sha256);report(totalBytes,true);return saved.sha256;
+    remember(key,saved.sha256);__mediaHashStats.cacheHits++;report(totalBytes,true);return saved.sha256;
    }
    const h=createHash('sha256');let bytes=0;
    if(sampled){
+    __mediaHashStats.sampledHashCalls++;
     h.update(`${SAMPLED_MEDIA_IDENTITY}\0${before.size}\0`);
     const file=await open(path,'r');
     try{
      const count=before.size>BLOCK*SAMPLES?SAMPLES:1,length=count===1?before.size:BLOCK,buffer=Buffer.alloc(length);
      for(let index=0;index<count;index++){
+      if(controller.signal.aborted)throw abortError();
       const position=count===1?0:Math.floor((before.size-BLOCK)*index/(count-1));
       let offset=0;
       while(offset<length){const result=await file.read(buffer,offset,length-offset,position+offset);if(!result.bytesRead)throw fail('Shared media changed during identity verification');offset+=result.bytesRead;}
-      h.update(buffer);bytes+=length;report(bytes);
+      h.update(buffer);bytes+=length;__mediaHashStats.sampledHashBytesRead+=length;report(bytes);
      }
     }finally{await file.close();}
-   }else for await(const part of createReadStream(path,{highWaterMark:BLOCK})){h.update(part);bytes+=part.length;report(bytes);}
+   }else{
+    __mediaHashStats.fullHashCalls++;
+    for await(const part of createReadStream(path,{highWaterMark:BLOCK,signal:controller.signal})){h.update(part);bytes+=part.length;__mediaHashStats.fullHashBytesRead+=part.length;report(bytes);}
+   }
    if(hashKey(path,await stat(path),identityKind)!==key)throw fail('Shared media changed during identity verification');
    const sha=h.digest('hex');remember(key,sha);
    try{await mkdir(directory,{recursive:true});await writeFile(file,JSON.stringify({version:1,key,sha256:sha}));}catch{/* A cache write failure must not prevent using the verified original. */}
    return sha;
   })();
-  pending.set(key,work);void work.finally(()=>pending.delete(key)).catch(()=>{});
+  entry={promise:work,waiters:0,controller};
+  pending.set(key,entry);void work.finally(()=>{if(pending.get(key)===entry)pending.delete(key);}).catch(()=>{});
  }
- try{return await work;}finally{if(onProgress){listeners.get(key)?.delete(onProgress);if(!listeners.get(key)?.size)listeners.delete(key);}}
+ entry.waiters++;
+ try{
+  if(!signal)return await entry.promise;
+  return await new Promise((resolvePromise,rejectPromise)=>{
+   const onAbort=()=>{
+    entry.waiters--;
+    if(entry.waiters<=0)entry.controller.abort();
+    rejectPromise(abortError());
+   };
+   if(signal.aborted){onAbort();return;}
+   signal.addEventListener('abort',onAbort,{once:true});
+   entry.promise.then(
+    val=>{signal.removeEventListener('abort',onAbort);entry.waiters--;resolvePromise(val);},
+    err=>{signal.removeEventListener('abort',onAbort);entry.waiters--;rejectPromise(err);},
+   );
+  });
+ }finally{
+  if(!signal)entry.waiters--;
+  if(onProgress){listeners.get(key)?.delete(onProgress);if(!listeners.get(key)?.size)listeners.delete(key);}
+ }
 }
 /** New editing references read at most eight MiB, independent of the original's size.
  * Existing unmarked references retain their full SHA-256 identity and shared analysis keys.
@@ -156,7 +221,8 @@ async function candidateAsync(/** @type {string} */ root,/** @type {string} */ r
  * @param {string} root @param {string} rel */
 export function resolveMediaReference(root,rel){
  const result=candidate(root,rel);if(!result)return null;
- const sha=hashes.get(hashKey(result.path,result.info,result.reference.identityKind));
+ const key=hashKey(result.path,result.info,result.reference.identityKind);
+ const sha=hashes.get(key)??exportTrustedRefs.get(key);
  if(!sha)throw Object.assign(fail('Shared media identity needs asynchronous verification'),{code:'SHARED_MEDIA_UNVERIFIED'});
  if(sha!==result.reference.sha256)throw fail('Shared media content changed and needs confirmation');
  return result;

@@ -106,7 +106,7 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
     else if (descriptor.mode !== 'reuse') { const claim = await shared.acquire(descriptor); await shared.complete(root, descriptor, claim.attemptId, item.payload); }
     return { published: true, requestCount: 0, taskKey: descriptor.taskKey };
   }
-  async function catalog(root, sourceId) {
+  async function catalog(root, sourceId, { verifyCounts = true } = {}) {
     const { source } = await sourceFor(root, sourceId); if (!shared) throw new HttpError(409, '共享协调服务未接通');
     const state = await shared.history(root, source);
     const results = [], warnings = [];
@@ -114,13 +114,17 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
       if (item.catalog?.action === 'structure-plans') continue;
       const row = { taskKey: item.taskKey, resultSha: item.result.sha256, ...item.catalog, requestCount: 0 };
       if (row.provenance?.kind === 'shared-workflow-v1') {
-        try {
-          const { snapshot } = await shared.historicalArtifact(root, source, item.taskKey, item.result.sha256);
-          row.count = completedCount(item.catalog, snapshot.payload);
-        } catch (error) {
-          // Keep the row for an explicit import error, and continue listing
-          // other completed results. Never reinterpret this as an empty cache.
-          warnings.push(`已有结果 ${item.taskKey.slice(0, 8)} 暂不能读取：${error.message}`);
+        if (!verifyCounts) {
+          row.count = undefined;
+        } else {
+          try {
+            const { snapshot } = await shared.historicalArtifact(root, source, item.taskKey, item.result.sha256);
+            row.count = completedCount(item.catalog, snapshot.payload);
+          } catch (error) {
+            // Keep the row for an explicit import error, and continue listing
+            // other completed results. Never reinterpret this as an empty cache.
+            warnings.push(`已有结果 ${item.taskKey.slice(0, 8)} 暂不能读取：${error.message}`);
+          }
         }
       }
       results.push(row);
@@ -141,7 +145,7 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
       if (!importNormal) throw new HttpError(409, '普通共享结果导入尚未接通');
       const imported = await importNormal(root, value, body);
       await shared.pinHistorical(root, value.source, value);
-      return { ...imported, requestCount: 0 };
+      return { count: completedCount(value.descriptor.catalog, payload), ...imported, requestCount: 0 };
     }
     if (value.descriptor.action === 'analysis') {
       if (!liveAnalysis?.importHistorical) throw new HttpError(409, '历史候选导入尚未接通');
@@ -161,6 +165,7 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
     }
   }
   return { inventory, plan, publish, catalog, preview, importResult,
+    withReadScope: work => (shared?.withReadScope ? shared.withReadScope(work) : work()),
     restoreCompositions: async (root, sourceId, expected) => {
       const { source } = await sourceFor(root, sourceId);
       return restoreSharedCompositionScopes(root, source, expected, shared);

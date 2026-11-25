@@ -57,11 +57,12 @@
  */
 import { execFile, fork, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createHash, randomBytes } from 'node:crypto';
-import { constants as fsConstants, existsSync, readFileSync, statSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { constants as fsConstants, createReadStream, createWriteStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, utimes, writeFile } from 'node:fs/promises';
 import { homedir, setPriority, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { createProjectBackup } from './project-backup.mjs';
 import { FilmPage, launch } from '../../src/host.mjs';
@@ -72,7 +73,8 @@ import { filmVideos } from '../../src/seekable.mjs';
 import { FILM_FILE, clipFade, clipSpan, filmHtml, fittedFade, kindOf, pictureRect, readFilmFile } from '../../src/film-doc.mjs';
 import { layerBlocks, rowBadges, trackKind } from './track-layout.mjs';
 import { fcpxmlDocument } from './fcpxml.mjs';
-import { NLE_FPS, nleFps, planNleTimeline, probeSource, soundStem, xmemlDocument } from './nle.mjs';
+import { NLE_FPS, containMotion, nleFps, planNleTimeline, probeSource, soundStem, xmemlDocument } from './nle.mjs';
+import { chooseHardwareEncoder, createLimiter, encodeVerifiedRange } from './structure-export-media.mjs';
 import { cacheRoot, draftsRoot, jianyingDraft } from './jianying.mjs';
 import { slidesPdf, writePptx } from './slides.mjs';
 import { subtitlesForExport } from './captions.mjs';
@@ -83,7 +85,72 @@ import { PROJECT_PARTS, TOOL_DIR } from './projects.mjs';
 import { exportsRoot } from '../../src/locations.mjs';
 import { recordProblem } from '../../src/problems.mjs';
 import { assertExportSources } from './export-source-guard.mjs';
-import { mediaReferences, prepareMediaReferences, resolveMediaReference } from '../../src/shared-media-reference.mjs';
+import { mediaContentHash, mediaReferences, prepareMediaReferences, resolveMediaReference, SAMPLED_MEDIA_IDENTITY } from '../../src/shared-media-reference.mjs';
+
+export const __nleCutStats = {
+  hits: 0,
+  misses: 0,
+  reset() { this.hits = 0; this.misses = 0; },
+};
+
+const NLE_CUT_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+const nleCutCacheMaxBytes = () => {
+  const raw = Number(process.env.DAOCUT_NLE_CUT_CACHE_MAX_BYTES);
+  return Number.isFinite(raw) && raw > 0 ? raw : 20 * 1024 ** 3;
+};
+const shaOf = (/** @type {unknown} */ value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const hashCutFile = async (/** @type {string} */ file) => {
+  const h = createHash('sha256');
+  for await (const bytes of createReadStream(file)) h.update(bytes);
+  return h.digest('hex');
+};
+const activeNleCutKeys = new Set();
+/** @type {Map<string, Promise<void>>} */
+const nlePruneLocks = new Map();
+function runPruneSerialized(/** @type {string} */ dir, /** @type {() => Promise<void>} */ work) {
+  const prev = nlePruneLocks.get(dir) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(work).finally(() => { if (nlePruneLocks.get(dir) === next) nlePruneLocks.delete(dir); });
+  nlePruneLocks.set(dir, next);
+  return next;
+}
+async function pruneNleCutCache(/** @type {string} */ dir) {
+  return runPruneSerialized(dir, async () => {
+    const names = await readdir(dir).catch(() => /** @type {string[]} */ ([]));
+    if (!names.length) return;
+    const now = Date.now();
+    /** @type {{ media: string, receipt: string, size: number, stamp: number }[]} */
+    const entries = [];
+    let total = 0;
+    for (const name of names) {
+      if (name.includes('.part')) {
+        const info = await stat(join(dir, name)).catch(() => null);
+        if (info && now - info.mtimeMs > 60 * 60 * 1000) await rm(join(dir, name), { force: true }).catch(() => {});
+        continue;
+      }
+      if (!/\.(mp4|m4a)$/i.test(name)) continue;
+      const stem = name.slice(0, -4);
+      if (activeNleCutKeys.has(stem)) continue;
+      const media = join(dir, name), receipt = `${media}.json`;
+      const info = await stat(media).catch(() => null);
+      if (!info || !info.isFile()) continue;
+      const stamp = Math.max(info.atimeMs || 0, info.mtimeMs || 0);
+      if (now - stamp > NLE_CUT_CACHE_MAX_AGE_MS) {
+        await Promise.all([rm(media, { force: true }).catch(() => {}), rm(receipt, { force: true }).catch(() => {})]);
+        continue;
+      }
+      entries.push({ media, receipt, size: info.size, stamp });
+      total += info.size;
+    }
+    const budget = nleCutCacheMaxBytes();
+    if (total <= budget) return;
+    entries.sort((a, b) => a.stamp - b.stamp);
+    for (const entry of entries) {
+      if (total <= budget) break;
+      await Promise.all([rm(entry.media, { force: true }).catch(() => {}), rm(entry.receipt, { force: true }).catch(() => {})]);
+      total -= entry.size;
+    }
+  });
+}
 
 /** The exports folder: the one chosen in Settings, else the Desktop, where a file just made is found (src/locations.mjs). */
 export { exportsRoot };
@@ -113,6 +180,7 @@ export { exportsRoot };
  *   status: 'waiting' | 'running' | 'done' | 'failed' | 'cancelled', progress: number, phase: ExportPhase | null,
  *   framesDone: number, framesTotal: number, rate: number, etaMs: number | null, encoder: string | null,
  *   out?: string, outputs: string[], bytes: number | null, alpha: { any: boolean } | null, error?: string, cancelling?: boolean,
+ *   internal?: boolean, queuedBehind?: { count: number, kinds: string[] },
  *   at: number, startedAt: number | null, finishedAt: number | null, draftsRefused?: string, diskFull?: boolean }} ExportJob
  */
 
@@ -285,11 +353,12 @@ function alive(pid) {
 /**
  * What exports Studio could not finish left in `dir` (it was ended partway: forced to quit, crashed, the computer
  * shut down): each entry `pattern` names whose process (its first group) has ended.
- * @param {string} dir @param {RegExp} pattern
+ * @param {string} dir @param {RegExp} pattern @param {Set<string> | null} [skipNames]
  */
-export async function sweep(dir, pattern) {
+export async function sweep(dir, pattern, skipNames = null) {
   const names = await readdir(dir).catch(() => /** @type {string[]} */ ([]));
   await Promise.all(names.map((name) => {
+    if (skipNames?.size && [...skipNames].some((id) => name.includes(id))) return undefined;
     const pid = Number(pattern.exec(name)?.[1]);
     return pid && pid !== process.pid && !alive(pid) ? tidy(join(dir, name)) : undefined;
   }));
@@ -880,15 +949,36 @@ const STOP_WAIT_MS = 8000;
 export function createExports({ onChange = () => {}, captions = subtitlesForExport, drafts = defaultDrafts } = {}) {
   /** @type {ExportJob[]} */
   const jobs = [];
-  /** @type {Map<string, { root: string, folder: string, abort: AbortController, twin?: string, draftsFolder?: string, cues?: Cue[], receipt?: { batchId: string, itemId: string, revision: string } }>} */
+  /** @type {Map<string, { root: string, folder: string, abort: AbortController, twin?: string, draftsFolder?: string, cues?: Cue[], receipt?: { batchId: string, itemId: string, revision: string }, activePaths?: Set<string> }>} */
   const work = new Map();
-  let running = false;
+  const runningLanes = { batch: false, interactive: false };
+  let activeCount = 0;
   /* Studio is closing: nothing new starts (stopAll) */
   let closing = false;
   /** settles when no export is running */
   let idle = Promise.resolve();
+  let idleDone = () => {};
 
-  const update = (/** @type {ExportJob} */ job, /** @type {Partial<ExportJob>} */ change) => { Object.assign(job, change); onChange({ ...job, outputs: [...job.outputs] }); };
+  const laneOf = (/** @type {ExportJob} */ job) => (job.internal ? 'batch' : 'interactive');
+  const queueKindOf = (/** @type {ExportJob} */ job) => (job.internal ? 'batch' : job.ask?.kind === 'nle' && job.ask.format === 'jianying' ? 'jianying' : job.kind);
+  const queuedBehindFor = (/** @type {ExportJob} */ job) => {
+    if (job.status !== 'waiting') return undefined;
+    const lane = laneOf(job);
+    const idx = jobs.indexOf(job);
+    const ahead = jobs.filter((other, i) => (other.status === 'running' || (other.status === 'waiting' && (idx === -1 || i > idx))) && laneOf(other) === lane && other.id !== job.id);
+    if (!ahead.length) return undefined;
+    const kinds = [...new Set(ahead.map(queueKindOf))];
+    return { count: ahead.length, kinds };
+  };
+  const snapshotOf = (/** @type {ExportJob} */ job) => {
+    const queuedBehind = queuedBehindFor(job);
+    return { ...job, outputs: [...job.outputs], ...(queuedBehind ? { queuedBehind } : {}) };
+  };
+  const update = (/** @type {ExportJob} */ job, /** @type {Partial<ExportJob>} */ change) => {
+    Object.assign(job, change);
+    if (job.status !== 'waiting') delete job.queuedBehind;
+    onChange(snapshotOf(job));
+  };
 
   /** The cues as the person's style shows them (the language picked, or both), and the style. @param {string} root */
   const subtitlesOf = async (root) => {
@@ -1285,7 +1375,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
     /** @type {Map<string, import('./nle.mjs').SourceFacts>} */
     const facts = new Map();
     const factsOf = async (/** @type {string} */ path) => {
-      if (!facts.has(path)) facts.set(path, existsSync(path) ? await probeSource(path) : {});
+      if (!facts.has(path)) facts.set(path, existsSync(path) ? await probeSource(path, true, { signal }) : {});
       return /** @type {import('./nle.mjs').SourceFacts} */ (facts.get(path));
     };
     try {
@@ -1398,6 +1488,201 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
             ...(x.fade ? { fade: { in: x.fade[0], out: x.fade[1], length: (x.to - x.from) / x.speed, skip: 0 } } : {}) })),
             duration || 0.001, file, SOUND_CODECS.wav, { signal });
           stems.set(role, file);
+        }
+      }
+
+      if (app && (ask.media ?? 'copy') === 'copy') {
+        const envMin = Number(process.env.DAOCUT_NLE_CUT_MIN_BYTES);
+        const minCutBytes = Number.isFinite(envMin) && envMin >= 0 ? envMin : 64 * 1024 * 1024;
+        const skipConvert = new Set(['webm', 'mkv', 'ogv', 'flv']);
+        /** @type {Map<string, { pictures: typeof pictures, sounds: typeof sounds }>} */
+        const byPath = new Map();
+        const groupFor = (/** @type {string} */ path) => {
+          let g = byPath.get(path);
+          if (!g) { g = { pictures: [], sounds: [] }; byPath.set(path, g); }
+          return g;
+        };
+        for (const p of pictures) groupFor(p.path).pictures.push(p);
+        if (mode !== 'stems') for (const s of sounds) groupFor(s.path).sounds.push(s);
+
+        /** @type {Map<string, { path: string, src: string, facts: import('./nle.mjs').SourceFacts, from: number, to: number, items: { kind: 'picture' | 'sound', ref: any }[] }>} */
+        const cuts = new Map();
+        for (const [path, group] of byPath) {
+          if (!group.pictures.length) continue;
+          const srcFacts = await factsOf(path);
+          const durationSec = srcFacts.duration ?? 0;
+          const ext = extname(path).slice(1).toLowerCase();
+          if (!srcFacts.hasVideo || srcFacts.alpha || !(durationSec > 0) || skipConvert.has(ext)) continue;
+          const info = await stat(path).catch(() => null);
+          if (!info || info.size < minCutBytes) continue;
+          const picOk = group.pictures.every((p) => {
+            if (p.kind !== 'video' || p.styled || p.faded || !p.facts || p.facts.alpha) return false;
+            if (containMotion(p.facts, doc.stage, p.box).kind === 'bake') return false;
+            const from = Math.max(0, Math.min(durationSec, p.from));
+            const to = Math.min(durationSec, p.from + (p.end - p.at) * p.speed);
+            return to - from >= 0.05;
+          });
+          if (!picOk) continue;
+          const soundOk = group.sounds.every((s) => {
+            const faded = Boolean(s.fade && (s.fade[0] > 0 || s.fade[1] > 0));
+            if (faded) return false;
+            const from = Math.max(0, Math.min(durationSec, s.from));
+            const to = Math.min(durationSec, s.to);
+            return to - from >= 0.05;
+          });
+          if (!soundOk) continue;
+
+          /** @type {[number, number][]} */
+          const intervals = [];
+          /** @type {{ kind: 'picture' | 'sound', ref: any, from: number, to: number }[]} */
+          const candidates = [];
+          /** @type {Map<string, { from: number, to: number }>} */
+          const picRanges = new Map();
+          for (const p of group.pictures) {
+            const from = Math.max(0, Math.min(durationSec, p.from));
+            const to = Math.min(durationSec, p.from + (p.end - p.at) * p.speed);
+            picRanges.set(p.id, { from, to });
+            intervals.push([from, to]);
+            candidates.push({ kind: 'picture', ref: p, from, to });
+          }
+          for (const s of group.sounds) {
+            const paired = s.picture ? picRanges.get(s.picture) : undefined;
+            const rawFrom = Math.max(0, Math.min(durationSec, s.from));
+            const rawTo = Math.min(durationSec, s.to);
+            const from = paired && Math.abs(rawFrom - paired.from) < 1e-4 ? paired.from : rawFrom;
+            const to = paired && Math.abs(rawTo - paired.to) < 1e-4 ? paired.to : rawTo;
+            intervals.push([from, to]);
+            candidates.push({ kind: 'sound', ref: s, from, to });
+          }
+          intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+          let usedSec = 0, curStart = -1, curEnd = -1;
+          for (const [s0, s1] of intervals) {
+            if (s0 > curEnd) {
+              if (curEnd > curStart) usedSec += curEnd - curStart;
+              curStart = s0; curEnd = s1;
+            } else {
+              curEnd = Math.max(curEnd, s1);
+            }
+          }
+          if (curEnd > curStart) usedSec += curEnd - curStart;
+          if (!(usedSec > 0 && usedSec < durationSec * 0.75)) continue;
+
+          for (const c of candidates) {
+            const key = `${path}\0${c.from.toFixed(6)}\0${c.to.toFixed(6)}`;
+            let cut = cuts.get(key);
+            if (!cut) {
+              cut = { path, src: c.ref.src, facts: srcFacts, from: c.from, to: c.to, items: [] };
+              cuts.set(key, cut);
+            }
+            cut.items.push({ kind: c.kind, ref: c.ref });
+          }
+        }
+
+        if (cuts.size > 0) {
+          const cutDir = join(scratch, 'cut');
+          const cacheDir = join(root, '.film', 'cache', 'nle-cuts');
+          await mkdir(cutDir, { recursive: true });
+          await mkdir(cacheDir, { recursive: true });
+          await pruneNleCutCache(cacheDir);
+          const cutList = [...cuts.values()];
+          const limiter = createLimiter();
+          /** @type {Map<string, Promise<{ cachedFile: string, facts: import('./nle.mjs').SourceFacts }>>} */
+          const inflightCuts = new Map();
+          /** @type {Map<string, Promise<{ realPath: string, size: number, mtimeMs: number, sampled: string, encoderProfile: string }>>} */
+          const sourceMeta = new Map();
+          const metaFor = (/** @type {typeof cutList[number]} */ cut) => {
+            let p = sourceMeta.get(cut.path);
+            if (!p) {
+              p = (async () => {
+                const real = await realpath(cut.path);
+                const info = await stat(real);
+                const sampled = await mediaContentHash(real, { identityKind: SAMPLED_MEDIA_IDENTITY, signal });
+                const hw = await chooseHardwareEncoder(cut.facts, { exclude: ['h264_mf'] });
+                return { realPath: real, size: info.size, mtimeMs: info.mtimeMs, sampled, encoderProfile: /** @type {string} */ (hw || 'x264-superfast') };
+              })();
+              sourceMeta.set(cut.path, p);
+              void p.catch(() => { if (sourceMeta.get(cut.path) === p) sourceMeta.delete(cut.path); });
+            }
+            return p;
+          };
+          let cutDone = 0;
+          update(job, { phase: 'encoding', progress: 0.05 });
+          await Promise.all(cutList.map((cut, index) => limiter(async () => {
+            if (signal.aborted) throw new Error('cancelled');
+            const stem = safeName(basename(cut.src, extname(cut.src))).slice(0, 48) || 'clip';
+            const ext = cut.facts.hasVideo ? '.mp4' : '.m4a';
+            const cutAsset = `assets/${stem}-cut-${index + 1}${ext}`;
+            const cutFile = join(cutDir, `${stem}-cut-${index + 1}${ext}`);
+            const meta = await metaFor(cut);
+            const cacheKey = shaOf([
+              'nle-cut-v1', meta.realPath, meta.size, meta.mtimeMs, meta.sampled,
+              cut.from.toFixed(6), cut.to.toFixed(6), meta.encoderProfile, cut.facts.fps ?? 30,
+            ]);
+            activeNleCutKeys.add(cacheKey);
+            try {
+              let workCut = inflightCuts.get(cacheKey);
+              if (!workCut) {
+                workCut = (async () => {
+                  const cachedFile = join(cacheDir, `${cacheKey}${ext}`);
+                  const receiptFile = `${cachedFile}.json`;
+                  const receiptRaw = await readFile(receiptFile, 'utf8').catch(() => null);
+                  if (receiptRaw) {
+                    try {
+                      const saved = JSON.parse(receiptRaw);
+                      const cachedInfo = await stat(cachedFile);
+                      if (saved?.key === cacheKey && cachedInfo.isFile() && cachedInfo.size === saved.size && saved.facts && await hashCutFile(cachedFile) === saved.sha256) {
+                        const now = new Date();
+                        void utimes(cachedFile, now, now).catch(() => {});
+                        __nleCutStats.hits++;
+                        return { cachedFile, facts: saved.facts };
+                      }
+                    } catch { /* cache miss or corrupt receipt -> re-encode */ }
+                  }
+                  __nleCutStats.misses++;
+                  const part = join(cacheDir, `${cacheKey}.${randomUUID()}.part${ext}`);
+                  const partReceipt = `${part}.json`;
+                  try {
+                    const cutFacts = await encodeVerifiedRange(
+                      { sourcePath: cut.path, assetPath: cut.src },
+                      { from: cut.from, to: cut.to },
+                      cut.facts,
+                      part,
+                      { signal, faststart: false, excludeEncoders: ['h264_mf'], forcedIdr: true },
+                    );
+                    if (signal.aborted) throw new Error('cancelled');
+                    const partInfo = await stat(part);
+                    const partSha = await hashCutFile(part);
+                    const payload = { key: cacheKey, size: partInfo.size, sha256: partSha, facts: cutFacts };
+                    await writeFile(partReceipt, JSON.stringify(payload), 'utf8');
+                    await renameSafely(part, cachedFile);
+                    await renameSafely(partReceipt, receiptFile);
+                    return { cachedFile, facts: cutFacts };
+                  } finally {
+                    await rm(part, { force: true }).catch(() => {});
+                    await rm(partReceipt, { force: true }).catch(() => {});
+                  }
+                })();
+                inflightCuts.set(cacheKey, workCut);
+                void workCut.catch(() => { if (inflightCuts.get(cacheKey) === workCut) inflightCuts.delete(cacheKey); });
+              }
+              const { cachedFile, facts: cutFacts } = await workCut;
+              if (signal.aborted) throw new Error('cancelled');
+              try { await link(cachedFile, cutFile); }
+              catch (e) { if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(/** @type {NodeJS.ErrnoException} */ (e).code ?? '')) throw e; await copyFile(cachedFile, cutFile); }
+              const spanLen = cut.to - cut.from;
+              for (const item of cut.items) {
+                item.ref.src = cutAsset;
+                item.ref.path = cutFile;
+                item.ref.from = 0;
+                item.ref.facts = cutFacts;
+                if (item.kind === 'sound') item.ref.to = spanLen;
+              }
+            } finally {
+              activeNleCutKeys.delete(cacheKey);
+            }
+            cutDone++;
+            update(job, { phase: 'encoding', progress: Math.min(0.85, Math.floor((0.05 + 0.8 * (cutDone / cutList.length)) * 100) / 100) });
+          })));
         }
       }
 
@@ -1534,7 +1819,24 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
           const make = file.job;
           const to = staged(file);
           /* a clone on APFS: instant, and no more room taken */
-          if (make.kind === 'copy') await copyFile(make.from, to, fsConstants.COPYFILE_FICLONE);
+          if (make.kind === 'copy') {
+            const info = process.platform !== 'darwin' ? await stat(make.from).catch(() => null) : null;
+            if (info && info.size >= 32 * 1024 * 1024) {
+              let copied = 0, told = 0;
+              const reader = createReadStream(make.from, { signal, highWaterMark: 1024 * 1024 });
+              reader.on('data', (chunk) => {
+                copied += chunk.length;
+                const now = Date.now();
+                if (now - told >= 200 || copied >= info.size) {
+                  told = now;
+                  update(job, { phase: 'copying', progress: Math.min(0.97, Math.floor((0.9 + 0.07 * (copied / Math.max(1, info.size))) * 100) / 100) });
+                }
+              });
+              await pipeline(reader, createWriteStream(to), { signal });
+            } else {
+              await copyFile(make.from, to, fsConstants.COPYFILE_FICLONE);
+            }
+          }
           else if (make.kind === 'stem') await copyFile(/** @type {string} */ (stems.get(make.role)), to);
           else if (make.kind === 'raster') {
             browser ??= await launch();
@@ -1654,25 +1956,40 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
     update(job, { encoder: made.encoder, alpha: made.alpha });
   }
 
-  async function next() {
-    if (running || closing) return;
+  async function runLane(/** @type {'batch' | 'interactive'} */ lane) {
+    if (runningLanes[lane] || closing) return;
     /* the oldest waiting: the list is newest first, and exports run in the order asked */
-    const job = jobs.findLast((j) => j.status === 'waiting');
+    const job = jobs.findLast((j) => j.status === 'waiting' && laneOf(j) === lane);
     if (!job) return;
-    running = true;
-    /** @type {() => void} */
-    let finished = () => {};
-    idle = new Promise((r) => { finished = () => r(undefined); });
+    runningLanes[lane] = true;
+    if (activeCount === 0) {
+      idle = new Promise((r) => { idleDone = () => r(undefined); });
+    }
+    activeCount++;
     const { root, folder, abort, twin, draftsFolder, receipt } = /** @type {{ root: string, folder: string, abort: AbortController, twin?: string, draftsFolder?: string, receipt?: { batchId: string, itemId: string, revision: string } }} */ (work.get(job.id));
     try {
       update(job, { status: 'running', phase: 'preparing', startedAt: Date.now() });
+      for (const waitingJob of jobs) {
+        if (waitingJob.status === 'waiting' && laneOf(waitingJob) === lane) onChange(snapshotOf(waitingJob));
+      }
       // Recheck when this job actually runs, including a queued batch's cloned exports.
-      const verifySources = await assertExportSources(root, job.ask);
+      let lastGuardTell = 0;
+      const verifySources = await assertExportSources(root, job.ask, {
+        signal: abort.signal,
+        onProgress: (p) => {
+          const now = Date.now();
+          if (now - lastGuardTell < 200 && p.bytesRead < p.totalBytes) return;
+          lastGuardTell = now;
+          const pct = Math.min(0.04, Math.floor((p.bytesRead / Math.max(1, p.totalBytes)) * 4) / 100);
+          if (job.status === 'running' && job.phase === 'preparing' && pct > job.progress) update(job, { progress: pct });
+        },
+      });
       if (abort.signal.aborted) throw new Error('cancelled');
       await mkdir(folder, { recursive: true });
+      const activeNames = new Set(jobs.filter((j) => j.status === 'running').map((j) => j.id));
       /* what an export Studio could not finish left behind, gone before this one starts */
-      await Promise.all([sweep(folder, LEFT.output), sweep(join(root, '.film', 'cache', 'export'), LEFT.scratch),
-        sweep(join(root, '.film', 'cache', 'render'), LEFT.parts), sweep(join(root, '.film', 'cache', 'seek'), LEFT.copy)]);
+      await Promise.all([sweep(folder, LEFT.output, activeNames), sweep(join(root, '.film', 'cache', 'export'), LEFT.scratch, activeNames),
+        sweep(join(root, '.film', 'cache', 'render'), LEFT.parts, activeNames), sweep(join(root, '.film', 'cache', 'seek'), LEFT.copy, activeNames)]);
       const kind = job.ask.kind;
       /* the same export as one made just before it (asked together), but for its name: that one's files, cloned */
       const made = twin ? jobs.find((j) => j.id === twin && j.status === 'done' && j.outputs.length) : undefined;
@@ -1707,24 +2024,31 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
       if (!abort.signal.aborted) recordProblem({ area: 'export', step: job.ask.kind, what: said, project: root });
     } finally {
       work.delete(job.id);
-      running = false;
-      finished();
+      runningLanes[lane] = false;
+      activeCount--;
+      if (activeCount === 0) idleDone();
       next();
     }
   }
 
-  /** @param {{ id: string, name: string, path: string }} project @param {ExportAsk} ask @param {string} folder */
-  /** @param {{ id: string, name: string, path: string }} project @param {ExportAsk} ask @param {string} folder @param {string} [twin] */
-  function queue(project, ask, folder, twin) {
+  function next() {
+    if (closing) return;
+    if (!runningLanes.interactive) void runLane('interactive');
+    if (!runningLanes.batch) void runLane('batch');
+  }
+
+  /** @param {{ id: string, name: string, path: string }} project @param {ExportAsk} ask @param {string} folder @param {string} [twin] @param {boolean} [internal] */
+  function queue(project, ask, folder, twin, internal = false) {
     /** @type {ExportJob} */
     const job = {
       id: randomBytes(6).toString('hex'), project: project.id, name: project.name, label: ask.label ?? '', kind: ask.kind, ask,
+      ...(internal ? { internal: true } : {}),
       status: 'waiting', progress: 0, phase: null, framesDone: 0, framesTotal: 0, rate: 0, etaMs: null, encoder: null,
       outputs: [], bytes: null, alpha: null, at: Date.now(), startedAt: null, finishedAt: null,
     };
     jobs.unshift(job);
     work.set(job.id, { root: project.path, folder, abort: new AbortController(), ...(twin ? { twin } : {}) });
-    onChange({ ...job, outputs: [] });
+    onChange(snapshotOf(job));
     return job;
   }
 
@@ -1737,16 +2061,15 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
       if (input?.kind !== 'nle' || input.format !== 'jianying' || input.media !== 'link' || !input.folder) throw new ExportError('批量快照只支持指定目录的剪映草稿导出');
       const { folder: destination, receipt, cues, ...ask } = input;
       if (receipt && (!/^[a-f0-9]{24}$/.test(receipt.batchId) || !/^\d+$/.test(receipt.itemId) || !/^[a-f0-9]{64}$/.test(receipt.revision))) throw new ExportError('批量导出身份无效');
-      const folder = folderOf(destination), job = queue(project, checked(ask), folder);
+      const folder = folderOf(destination), job = queue(project, checked(ask), folder, undefined, true);
       const item = work.get(job.id); if (item) { item.draftsFolder = folder; if (receipt) item.receipt = { ...receipt }; if (cues) item.cues = structuredClone(cues); }
-      const queued = { ...job }; next(); return queued;
+      next(); return snapshotOf(job);
     },
     /** Queue an export of the project at `root`. @param {{ id: string, name: string, path: string }} project @param {ExportAsk} ask @param {{ folder?: string }} [where] */
     start(project, ask, where = {}) {
       const job = queue(project, checked(ask), folderOf(where.folder));
-      const queued = { ...job };
       next();
-      return queued;
+      return snapshotOf(job);
     },
     /**
      * Queue several exports at once (`{ jobs: [ask…], folder? }`): all of them, or, when one is wrong, none.
@@ -1767,17 +2090,24 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
         if (same && !first.has(same)) first.set(same, job.id);
         return job;
       });
-      const snapshots = queued.map((job) => ({ ...job }));
       next();
-      return snapshots;
+      return queued.map(snapshotOf);
     },
     /** The exports of a project, newest first (those of this launch). */
-    list: (/** @type {string} */ projectId) => jobs.filter((j) => j.project === projectId).map((j) => ({ ...j, outputs: [...j.outputs] })),
+    list: (/** @type {string} */ projectId) => jobs.filter((j) => j.project === projectId).map(snapshotOf),
     /** Cancel a waiting or running export. */
     cancel(/** @type {string} */ id) {
       const job = jobs.find((j) => j.id === id);
       if (!job) throw new ExportError('no such export', 404);
-      if (job.status === 'waiting') { work.delete(id); update(job, { status: 'cancelled', finishedAt: Date.now() }); return; }
+      if (job.status === 'waiting') {
+        work.delete(id);
+        update(job, { status: 'cancelled', finishedAt: Date.now() });
+        const lane = laneOf(job);
+        for (const waitingJob of jobs) {
+          if (waitingJob.status === 'waiting' && laneOf(waitingJob) === lane) onChange(snapshotOf(waitingJob));
+        }
+        return;
+      }
       const running = work.get(id);
       if (!running || running.abort.signal.aborted) return;
       /* said at once: stopping a render takes a moment (its browsers and encoders closing) */

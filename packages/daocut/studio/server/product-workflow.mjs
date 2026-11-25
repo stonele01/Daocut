@@ -13,7 +13,7 @@ import { parseVtt, transcriptPath } from './transcripts.mjs';
 import { readable } from './files.mjs';
 import { analyzeTextStructure } from './text-structure.mjs';
 import { createExistingAnalysisPublication } from './existing-analysis-publication.mjs';
-import { openNewSharedProject, readSharedProjectOpen, refreshEmptySharedProject, resumeSharedAnalyses } from './shared-project-open.mjs';
+import { openNewSharedProject, readSharedProjectOpen, readSharedResumeProgress, refreshEmptySharedProject, resumeSharedAnalyses } from './shared-project-open.mjs';
 import { importExistingTranscriptArtifact, readExistingTranscriptArtifact } from './existing-transcript-artifact.mjs';
 import { createSharedProductLayout } from './shared-product-layout.mjs';
 import { withMediaReferenceSnapshot } from '../../src/shared-media-reference.mjs';
@@ -41,10 +41,13 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
   const productLayout = createSharedProductLayout({ shared: sharedAnalysis, probeSource });
   existingPublication.restoreLayout = (root, sourceId) => productLayout.sync(root, sourceId);
   existingPublication.preferredResults = (root, sourceId) => productLayout.preferredResults(root, sourceId);
+  const withReadScope = work => withMediaReferenceSnapshot(() => (sharedAnalysis?.withReadScope ? sharedAnalysis.withReadScope(work) : work()));
   async function syncProductLayout(root, publish = false) {
-    const before = (await readProductAnalysis(root)).analysis;
-    for (const source of before.sources) await productLayout.sync(root, source.id, { publish });
-    return { changed: hash(before) !== hash((await readProductAnalysis(root)).analysis) };
+    return withReadScope(async () => {
+      const before = (await readProductAnalysis(root)).analysis;
+      for (const source of before.sources) await productLayout.sync(root, source.id, { publish });
+      return { changed: hash(before) !== hash((await readProductAnalysis(root)).analysis) };
+    });
   }
   async function sourceFor(root, sourceId) {
     const { analysis } = await readProductAnalysis(root);
@@ -589,11 +592,14 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
       }
       json(res, 200, { sharedRead }); return true;
     }
+    if (req.method === 'GET' && rest === 'product-workflow/resume-shared/progress') {
+      json(res, 200, readSharedResumeProgress(root, params.sourceId)); return true;
+    }
     if (req.method === 'POST' && rest === 'product-workflow/resume-shared') {
       const body = await readJson(req);
       if (body.confirmed !== true) throw new HttpError(400, '请确认补齐已有共享分析');
       if ([...starting.keys(), ...running.keys(), ...preparing.keys()].some(key => key.startsWith(`${root}\0`))) throw new HttpError(409, '当前任务运行中，完成后再补齐共享分析');
-      json(res, 200, await withMediaReferenceSnapshot(() => resumeSharedAnalyses(root, body.sourceId, existingPublication))); return true;
+      json(res, 200, await withReadScope(() => resumeSharedAnalyses(root, body.sourceId, existingPublication))); return true;
     }
     if (req.method === 'GET' && rest === 'product-workflow/existing-results') { json(res, 200, await existingPublication.inventory(root, params.sourceId)); return true; }
     if (req.method === 'GET' && rest === 'product-workflow/shared-history') { json(res, 200, await existingPublication.catalog(root, params.sourceId)); return true; }
@@ -613,7 +619,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     }
     return false;
   };
-  return Object.assign(route, { syncProductLayout, resumeSharedProject: (root, sourceId) => resumeSharedAnalyses(root, sourceId, existingPublication), openSharedProject: (root, input) => openNewSharedProject(root, input, { registerSource, publication: existingPublication, discovery }), refreshSharedProject: root => refreshEmptySharedProject(root, { registerSource, publication: existingPublication, discovery }), registerSource, status, plan, execute, bindTranscript, publishShared, sharedVersions, adoptShared, busy: root => [...starting.keys(), ...running.keys(), ...preparing.keys()].some(key => key.startsWith(`${root}\0`)), wait: async (root, sourceId, productId, intervalId) => {
+  return Object.assign(route, { syncProductLayout, resumeSharedProject: (root, sourceId) => withReadScope(() => resumeSharedAnalyses(root, sourceId, existingPublication)), openSharedProject: (root, input) => withReadScope(() => openNewSharedProject(root, input, { registerSource, publication: existingPublication, discovery })), refreshSharedProject: root => withReadScope(() => refreshEmptySharedProject(root, { registerSource, publication: existingPublication, discovery })), registerSource, status, plan, execute, bindTranscript, publishShared, sharedVersions, adoptShared, busy: root => [...starting.keys(), ...running.keys(), ...preparing.keys()].some(key => key.startsWith(`${root}\0`)), wait: async (root, sourceId, productId, intervalId) => {
     if (productId && intervalId) {
       const key = `${root}\0${sourceId}\0${productId}\0${intervalId}`;
       await starting.get(key)?.promise;

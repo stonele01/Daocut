@@ -1,6 +1,7 @@
 import { displayStructureTags } from '@/lib/product-structure-tags';
 import React from 'react';
 import { api, type SharedMediaLibrary } from '@/api';
+import { resumeSharedWithSingleFlight } from '@/lib/sharedResume';
 import { readProductAnalysis, sourceTime, type Product } from '@/lib/product-analysis';
 import type { ExistingResult, ExistingPublicationPlan, SharedHistoricalResult, SharedHistoricalPreview } from '@/lib/existing-analysis-types';
 
@@ -96,7 +97,7 @@ export function ExistingAnalysisSharing({ projectId, sourceId, sourcePath, durat
   });
   return <section aria-label="已有分析结果共享" className="space-y-2 text-[11px] transition-all duration-150">
     <button type="button" className={button} disabled={busy || durationMs == null || durationMs <= 0} onClick={() => void perform(async () => {
-      const report = await api.resumeSharedAnalyses(projectId, sourceId);
+      const report = await resumeSharedWithSingleFlight(projectId, sourceId);
       if (!isCurrent()) return;
       setWarnings(report.warnings); setMessage(`补齐 ${report.imported.analysis} 条话术，已读记录 ${report.skippedRecords} 份，未读成功 ${report.failedRecords} 份；未重新分析`);
       await onChanged();

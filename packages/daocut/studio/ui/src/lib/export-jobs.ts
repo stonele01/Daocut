@@ -72,6 +72,8 @@ export interface ExportJob {
   error?: string;
   /** Cancel was asked and the export is stopping (still `running` until it has). */
   cancelling?: boolean;
+  internal?: boolean;
+  queuedBehind?: { count: number; kinds: string[] };
   at: number;
   startedAt: number | null;
   finishedAt: number | null;
@@ -137,6 +139,55 @@ export async function openExport(projectId: string, jobId: string): Promise<void
 
 export function jobIsActive(job: ExportJob): boolean {
   return job.status === 'waiting' || job.status === 'running';
+}
+
+const STATUS_RANK: Record<ExportJobStatus, number> = { waiting: 0, running: 1, done: 2, failed: 2, cancelled: 2 };
+
+/**
+ * Merge incoming export job snapshots without allowing a stale `waiting` or lower-rank snapshot
+ * (e.g. a delayed POST response) to overwrite an already `running` or ended job from SSE.
+ */
+export function mergeExportJobs(prev: readonly ExportJob[], incoming: readonly ExportJob[]): ExportJob[] {
+  const external = incoming.filter((j) => !j.internal);
+  if (!external.length) return [...prev];
+  const prevById = new Map(prev.map((j) => [j.id, j]));
+  const nextById = new Map<string, ExportJob>();
+  const brandNew: ExportJob[] = [];
+  for (const j of external) {
+    const old = prevById.get(j.id);
+    if (!old) {
+      if (!nextById.has(j.id)) brandNew.push(j);
+      nextById.set(j.id, j);
+      continue;
+    }
+    const oldRank = STATUS_RANK[old.status];
+    const newRank = STATUS_RANK[j.status];
+    if (oldRank === 2 || newRank < oldRank) {
+      nextById.set(j.id, old);
+      continue;
+    }
+    if (newRank === oldRank && j.status === 'running') {
+      if (j.progress < old.progress) {
+        nextById.set(j.id, {
+          ...j,
+          phase: old.phase,
+          progress: old.progress,
+          framesDone: old.framesDone,
+          framesTotal: old.framesTotal,
+          rate: old.rate,
+          etaMs: old.etaMs,
+          cancelling: Boolean(old.cancelling || j.cancelling),
+        });
+        continue;
+      }
+      if (old.cancelling && !j.cancelling) {
+        nextById.set(j.id, { ...j, cancelling: true });
+        continue;
+      }
+    }
+    nextById.set(j.id, j);
+  }
+  return [...brandNew, ...prev.map((j) => nextById.get(j.id) ?? j)];
 }
 
 export function basenameOf(path: string): string {

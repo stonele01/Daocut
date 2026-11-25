@@ -1,5 +1,48 @@
 # Daocut 当前交接
 
+## 2026-11-25 `0.2.92` 导出提速（排队/大原片防全盘哈希/切段缓存）与共享读取优化（`feat/whole-live-pipeline-0.2.91`）
+
+- **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于提交 `6b5ecda`（包版本 `0.2.91` → `0.2.92`：`packages/daocut/package.json`、`apps/desktop/package.json`）。严禁并全程未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`.fix286`、`.fix278`、`.p29`。
+- **核心改动清单**：
+  1. **修复主界面「导出 -> 剪辑工程（剪映草稿）」卡「等待中」与双通道隔离**（`packages/daocut/studio/ui/src/lib/export-jobs.ts`、`ExportTray.tsx`、`i18n/*.ts`、`studio/server/exports.mjs`）：
+     - `mergeExportJobs` 引入状态等级（`waiting < running < terminal`）与终态粘性（`done`/`failed`/`cancelled` 不可被旧消息覆盖），并保持列表原位更新不跳动；`exports.mjs` `start`/`startAll`/`startSnapshot` 先调用 `next()` 再返回快照（同步更新 `exports.test.mjs:455` 断言）。
+     - `exports.mjs` 拆分为 `interactive` 与 `batch`（`internal` 批量快照）双通道串行，避免后台批量导出阻塞用户手动导出；`sweep()` 通过 `skipNames` 匹配任务 ID 且仅清理已退出进程残留；`waiting` 任务携带 `queuedBehind: { count, kinds }` 并在 `ExportTray.tsx` 展示排队前置任务数量与类型（取消等待中任务时同步广播后续排队状态）。
+  2. **大原片防全盘 SHA-256 校验**（`packages/daocut/src/shared-media-reference.mjs`、`studio/server/export-source-guard.mjs`、`shared-media.mjs`、`structure-export-media.mjs`、`structure-export-snapshot.mjs`）：
+     - `mediaContentHash` 新增 `signal` 取消支持、引用计数 `AbortController`、`lookupCachedMediaHash`（只查内存/磁盘缓存不读盘）与测试计数钩子 `__mediaHashStats`。
+     - 新增 `DAOCUT_EXPORT_FULL_HASH_MAX_BYTES`（默认 `64 MiB`）：超过阈值且模式为 `reference` / `project-reference` 的旧全量 SHA-256 记录，若无 `media-identities-v1` 缓存则不再流式读取全盘视频，改为核对文件 `size` + `SAMPLED_MEDIA_IDENTITY`（至多 8 MiB 采样）并在 `studioHome/cache/export-bindings-v1/` 持久化绑定；小文件（`<= 64 MiB`）、`verified-copy` 及完整备份仍保持全量 SHA-256 校验。
+     - `assertExportSources` 通过 `resolveSharedMedia(..., { verifyReferenceContent: false })` 避免前置触发全盘读取，同种 `identityKind` 出现冲突 SHA 时直接拒绝；校验通过后仅将真实全量/采样校验结果写入 `hashes`，大文件旧记录的导出信任映射隔离保存在 `exportTrustedRefs`（绝不污染 `mediaContentHash` / `verified-copy` / 备份）。
+     - `assertExportSources` 接入 `onProgress` 与 `signal`（准备阶段进度不再静默卡住）。
+  3. **剪映切段硬件编码与持久缓存**（`packages/daocut/src/encoders.mjs`、`studio/server/structure-export-media.mjs`、`exports.mjs`）：
+     - 切段排除 `h264_mf`（优先 `h264_nvenc` / `h264_qsv` / `h264_amf`，`nvenc` 加 `-forced-idr 1`，不可用或校验失败时调用 `broken(hw)` 回退 `libx264 -preset superfast`），NLE 切段跳过 `-movflags +faststart` 重写，保留 `-fps_mode passthrough`、`aresample=48000:async=1:first_pts=0,apad` 与 `coversRange` 校验。
+     - 对齐配对画面/声音 `(from, to)` 键，排除含 Alpha 通道源的切段有损转码；在 `<root>/.film/cache/nle-cuts/` 建立持久切段缓存（键含 `realpath/size/mtimeMs/sampled/from/to/encoderProfile/fps`，命中时校对 `size` 与切段 `sha256` 后硬链接复用），并带 `activeNleCutKeys` 保护与串行 `pruneNleCutCache`（14 天 / 默认 `20 GiB` 上限）。
+  4. **打开共享工程与「刷新共享分析和方案」提速 + 单飞锁**（`packages/daocut/studio/server/shared-analysis.mjs`、`existing-analysis-publication.mjs`、`shared-project-open.mjs`、`shared-original-associations.mjs`、`structure-drafts.mjs`、`product-workflow.mjs`、`studio/ui/src/api.ts`、`lib/sharedResume.ts`、`ProductPanel.tsx`、`ExistingAnalysisSharing.tsx`）：
+     - 新增按请求隔离的 `AsyncLocalStorage` `withReadScope`（请求内缓存 `settings`、`readManifest`、`sourceIdentity` 与 `history`，跨请求绝不残留），`catalog(..., { verifyCounts: false })` 跳过已导入行的 `historicalArtifact` 读盘与哈希，`importResult` 补回 `count`。
+     - `resumeSharedAnalyses` 将 `unchanged()` 守卫移至跳过判断之后、用 `Map` 消除 O(N^2) scope 过滤；`readOriginalAnalysisReceipts`（并发 8 + `Set` 去重）与 `structureDraftPrivateState`（并发 4）有界并发读盘。
+     - 服务端 `openings` 对同源重复 `resume` 复用在途 Promise 并暴露只读内存的 `GET product-workflow/resume-shared/progress`；前端新增模块级 `resumeSharedWithSingleFlight`（拦截同源并发点击及 409 重试轮询）、组件 `identity` 锁与秒级阶段进度文案。
+- **双工具只读审查与修复**：
+  - **Claude 只读审查与复审（`research` subagent）**：初审指出 1 High（`rememberVerifiedMediaHash` 污染全量 `hashes` 及同种冲突哈希首轮放行）、4 Medium（TOFU `version === 1` 校验、`sweep()` `activeNames` 匹配、`cancel()` 排队更新/列表跳动/`queueSep` 国际化、Alpha 拦截/对称 `sound.to`/`broken(hw)`、`readSharedResumeProgress` 非 resume 活跃状态与 409 重试循环）、1 Low（恢复 `export-jobs.test.ts` 原有用例、`resumeLock` 按 `identity` 隔离）。全部修复后复审返回 **PASS**。
+  - **Codex MCP 只读审查与复审（`gpt-5.6-sol`, `reasoning_effort: low`, `cwd: D:\CodexWork\Daocut\.feat-0291`）**：初审指出 1 High（`verified-copy` 走大文件采样快捷方式）、2 Medium（切段缓存未校验 `sha256`、`pruneNleCutCache` 并发删除在途条目）、1 Low（终态粘性）；复审指出 `allowSampledBinding` 默认应为 opt-in 及 `verifiedSources` 缓存键需包含 `source.mode !== 'verified-copy'`。全部修复后终轮复审返回 **PASS**。
+- **隔离实测结果与耗时对比（`.tmp/perf-0292/` 隔离环境，已清空 `OPENFILM_*` 与 `DAOCUT_COMPANY_*`）**：
+  - `npx pnpm@9.15.9 typecheck`：退出码 `0`（`shared`、`daocut` server+ui、`desktop` chat+shell 全部通过）
+  - 清理 `studio/ui/dist` 后 `npx pnpm@9.15.9 build`：退出码 `0`
+  - 新增/专项单测（`export-jobs.test.ts`、`export-perf-0292.test.mjs`、`shared-refresh-perf-0292.test.mjs`）：
+    - 合成 `3.1 MiB` 旧全量 SHA 原片在 `DAOCUT_EXPORT_FULL_HASH_MAX_BYTES=1048576` 下执行守卫与完整剪映导出：**`__mediaHashStats.fullHashBytesRead = 0`**，采样读取 `<= 8 MiB`，替换后正确拒绝。
+    - 剪映切段导出耗时：冷导出（2 次编码）**`530–687 ms`** -> 缓存命中再导出（0 次编码、2 次缓存命中）**`404–438 ms`**（含草稿生成，省去全部 `ffmpeg` 切段编码）。
+    - 20 商品并发「刷新共享分析和方案」：**`47 ms`**，`catalogCalls = 1`、`historicalArtifactCalls = 0`，并发双请求返回一致结果且无 409。
+    - `batch`（internal）阻塞时 `interactive` 导出立即进入 `running` 并完成。
+  - 27 组核心服务端/TS 回归套件（含上述新增 3 组）：**202/203 通过**；唯一失败 `logical-media-reference.test.mjs:42` 系该测试自身硬编码 `PLAYWRIGHT_BROWSERS_PATH='D:/Daocut/App/resources/runtime/ms-playwright'` 导致的宿主路径漂移（该文件其余 9 项均通过）。
+  - 4 组 Playwright 浏览器套件（`shared-product-entry-browser`、`existing-sharing-refresh-browser`、`shared-live-reopen-refresh-browser`、`acceptance-1123-browser`）：**4/4 通过，0 失败**（已为 `existing-sharing-refresh-browser.test.mjs` 补齐 `@` 别名回退以适配 `@/lib/*` 导入）。
+  - `exports.test.mjs`：**59 通过、4 跳过（`# no pgrep`）、1 失败**（`exports.test.mjs:1344` 为已知未开启 Windows 开发者模式符号链接 `EPERM` 环境漂移）。
+- **0.2.92 Windows NSIS 测试安装包与本地核验（暂未发布至公司更新通道）**：
+  - **安装包完整路径**：`D:\CodexWork\Daocut\.feat-0291\apps\desktop\.release\win-x64-1795580954109\out\Daocut-Setup-0.2.92-x64.exe`
+  - **大小 / SHA-256**：`275471744` 字节 / `751777F611923EA8BC7284180DAEEF4162A5B460F59821BDBE3AEDDC7AD5C919`
+  - **解包与冷启动核验**：`7za.exe` 解包至 `.tmp/verify-0292/installed-app`，确认 `resources/company-profile.json`（`稻田公司` / `https://192.168.10.32:4715`）存在、`resources/app.asar.unpacked/node_modules/daocut/package.json` 版本为 `0.2.92`；在隔离 `DAOCUT_HOME=.tmp/verify-0292/home` 下冷启动 `Daocut.exe` 保持存活 6 秒以上后正常终止。
+- **边界与待真机验收项**：
+  - 大体积旧版全量 SHA `reference` / `project-reference` 首次导出采用「`size` + 采样绑定」首次信任策略（`0.2.92` 产品取舍，存在首次导出前已被等长+同时间戳篡改的理论边界）；`verified-copy` 与完整备份仍执行全字节校验。
+  - 真机多小时大原片（如 `11.23.mp4`）实际导出与共享刷新体验、GPU 硬件编码（`nvenc` / `qsv` / `amf`）在员工机上的实测表现仍待本机安装包实测验收；本版本尚未调用 `publish-lan-update.mjs` 推送到公司全员更新服务器。
+
+---
+
 ## 2026-11-25 `0.2.91` 拼结构导出提速优化与 `v11` 跨段导出修复（`feat/whole-live-pipeline-0.2.91`）
 
 - **解决的问题与优化点**：

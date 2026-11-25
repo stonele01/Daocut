@@ -10,7 +10,18 @@ import { HttpError } from './http.mjs';
 import { structureDraftPrivateState } from './structure-drafts.mjs';
 
 const fileFor = root => join(root, '.film/shared-open.json');
+/** @type {Map<string, { kind: 'resume' | 'open' | 'refresh', sourceId?: string, work: Promise<any>, progress?: { phase: string, done: number, total: number } }>} */
 const openings = new Map();
+
+export function readSharedResumeProgress(root, sourceId) {
+  const entry = openings.get(root);
+  if (!entry) return { active: false, phase: null, done: 0, total: 0 };
+  if (entry.kind === 'resume' && (!sourceId || entry.sourceId === sourceId)) {
+    return { active: true, ...(entry.progress ?? { phase: 'catalog', done: 0, total: 0 }) };
+  }
+  return { active: true, phase: entry.kind, done: 0, total: 0 };
+}
+
 export async function readSharedProjectOpen(root) {
   try {
     const saved = JSON.parse(await readFile(fileFor(root), 'utf8'));
@@ -26,23 +37,33 @@ async function privateFiles(root) {
 const changeError = () => new HttpError(409, '工程已有个人修改，保留当前内容，请在已有分析记录中核对采用');
 
 export function openNewSharedProject(root, input, dependencies) {
-  const pending = openings.get(root); if (pending) return pending;
+  const pending = openings.get(root);
+  if (pending) {
+    if (pending.kind === 'open') return pending.work;
+    throw new HttpError(409, '正在读取共享结果，请稍候');
+  }
   const work = open(root, input, dependencies).finally(() => openings.delete(root));
-  openings.set(root, work); return work;
+  openings.set(root, { kind: 'open', sourceId: input?.sourceId, work });
+  return work;
 }
 
 /** Explicitly fill missing public results in an existing personal project.
  * Keep the current transcript, product edits and film; do not restart discovery. */
 export function resumeSharedAnalyses(root, sourceId, publication) {
-  if (openings.has(root)) throw new HttpError(409, '正在读取共享结果，请稍候');
-  const work = (async () => {
+  const pending = openings.get(root);
+  if (pending) {
+    if (pending.kind === 'resume' && pending.sourceId === sourceId) return pending.work;
+    throw new HttpError(409, '正在读取共享结果，请稍候');
+  }
+  const progress = { phase: 'catalog', done: 0, total: 0 };
+  const run = async () => {
     let expected = (await readProductAnalysis(root)).analysis;
     if (!expected.sources.some(source => source.id === sourceId)) throw new HttpError(404, '来源不存在');
     const privateBefore = await privateFiles(root);
     const unchanged = async () => {
       if (sharedHash((await readProductAnalysis(root)).analysis) !== sharedHash(expected) || sharedHash(await privateFiles(root)) !== sharedHash(privateBefore)) throw changeError();
     };
-    const { results } = await publication.catalog(root, sourceId);
+    const { results } = await publication.catalog(root, sourceId, { verifyCounts: false });
     const preferred = await publication.preferredResults?.(root, sourceId) ?? new Set();
     await unchanged();
     const report = { readerRevision: 3, status: 'ready', imported: { transcription: 0, discovery: 0, analysis: 0 }, warnings: [], requestCount: 0, skippedRecords: 0, failedRecords: 0 };
@@ -51,19 +72,30 @@ export function resumeSharedAnalyses(root, sourceId, publication) {
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     const present = new Set(Object.values(live?.analyses ?? {}).flatMap(value => [value.sharedRef?.sha256, value.historicalRef?.sha256]).filter(Boolean));
     const rows = results.filter(row => row.action === 'analysis');
+    const byScope = new Map();
     for (const row of rows) {
-      await unchanged();
+      const scopeKey = sharedHash(row.scope);
+      const list = byScope.get(scopeKey);
+      if (list) list.push(row);
+      else byScope.set(scopeKey, [row]);
+    }
+    progress.phase = 'import';
+    progress.done = 0;
+    progress.total = rows.length;
+    for (const row of rows) {
+      progress.done++;
       if (present.has(row.resultSha)) { report.skippedRecords++; continue; }
-      const versions = rows.filter(other => sharedHash(other.scope) === sharedHash(row.scope));
+      const versions = byScope.get(sharedHash(row.scope)) ?? [row];
       if (versions.length > 1 && !preferred.has(row.resultSha)) {
         if (!versions.some(other => preferred.has(other.resultSha))) report.warnings.push('同一范围有多个历史版本，请在已有分析记录中选择采用');
         report.skippedRecords++; continue;
       }
+      await unchanged();
       try {
         const imported = await publication.importResult(root, { sourceId, taskKey: row.taskKey, resultSha: row.resultSha, confirmed: true, expectedAnalysis: expected, preservePrevious: versions.length > 1,
           productName: `已有话术（商品待核对） ${Math.floor(row.scope.startMs / 1000)}–${Math.ceil(row.scope.endMs / 1000)}秒` });
         expected = imported.analysis;
-        report.imported.analysis += row.count ?? imported.count ?? 0;
+        report.imported.analysis += imported.count ?? row.count ?? 0;
         if (imported.needsReview && imported.reason && !report.warnings.includes(imported.reason)) report.warnings.push(imported.reason);
       } catch (error) {
         await unchanged();
@@ -72,8 +104,10 @@ export function resumeSharedAnalyses(root, sourceId, publication) {
       }
     }
     await unchanged();
+    progress.phase = 'compositions';
     if (publication.restoreCompositions) expected = (await publication.restoreCompositions(root, sourceId, expected)).analysis;
     await unchanged();
+    progress.phase = 'layout';
     if (publication.restoreLayout) {
       const restored = await publication.restoreLayout(root, sourceId);
       expected = restored.analysis;
@@ -82,13 +116,18 @@ export function resumeSharedAnalyses(root, sourceId, publication) {
     report.status = report.warnings.length ? 'review-required' : 'ready';
     await writeAtomic(fileFor(root), `${JSON.stringify({ version: 1, sourceId, sharedRead: report })}\n`);
     return report;
-  })().finally(() => openings.delete(root));
-  openings.set(root, work);
+  };
+  const work = (publication.withReadScope ? publication.withReadScope(run) : run()).finally(() => openings.delete(root));
+  openings.set(root, { kind: 'resume', sourceId, work, progress });
   return work;
 }
 /** Only new empty records with an unchanged private baseline may be retried on an ordinary reopen. */
 export function refreshEmptySharedProject(root, dependencies) {
-  const pending = openings.get(root); if (pending) return pending;
+  const pending = openings.get(root);
+  if (pending) {
+    if (pending.kind === 'refresh') return pending.work;
+    throw new HttpError(409, '正在读取共享结果，请稍候');
+  }
   const work = (async () => {
     const report = await readSharedProjectOpen(root);
     if (report?.status !== 'empty') return report;
@@ -101,7 +140,8 @@ export function refreshEmptySharedProject(root, dependencies) {
     if (!source) return report;
     return open(root, { assetPath: source.assetPath, sourceId: source.id, expectedAnalysis: analysis, expectedPrivateFiles: baseline.privateFiles, refreshEmpty: true }, dependencies);
   })().finally(() => openings.delete(root));
-  openings.set(root, work); return work;
+  openings.set(root, { kind: 'refresh', work });
+  return work;
 }
 async function open(root, { assetPath, sourceId, expectedAnalysis, expectedPrivateFiles, refreshEmpty = false }, { registerSource, publication, discovery }) {
   const saved = await readSharedProjectOpen(root); if (saved && !refreshEmpty) return saved;
@@ -156,10 +196,17 @@ async function open(root, { assetPath, sourceId, expectedAnalysis, expectedPriva
     // Old publication files intentionally carried no product association. A
     // time overlap is not identity evidence: keep those candidates separate.
     const analyses = results.filter(row => row.action === 'analysis');
+    const analysesByScope = new Map();
+    for (const row of analyses) {
+      const scopeKey = sharedHash(row.scope);
+      const list = analysesByScope.get(scopeKey);
+      if (list) list.push(row);
+      else analysesByScope.set(scopeKey, [row]);
+    }
     const preferred = await publication.preferredResults?.(root, sourceId) ?? new Set();
     let historicalAnalyses = 0;
     for (const row of analyses) {
-      const versions = analyses.filter(other => sharedHash(other.scope) === sharedHash(row.scope));
+      const versions = analysesByScope.get(sharedHash(row.scope)) ?? [row];
       if (versions.length > 1 && !preferred.has(row.resultSha)) {
         const warning = '同一话术范围有多个历史版本，请在已有分析记录中选择，未自动替换';
         if (!versions.some(other => preferred.has(other.resultSha)) && !report.warnings.includes(warning)) report.warnings.push(warning);

@@ -17,7 +17,7 @@ import { inside, listFiles, relink } from './files.mjs';
 import { createProject } from './projects.mjs';
 import { readPrefs, writePrefs } from './prefs.mjs';
 import { writeProductAnalysis } from './product-analysis.mjs';
-import { mediaContentHash, mediaEditingIdentity, prepareMediaReferences, resolveMediaReference } from '../../src/shared-media-reference.mjs';
+import { inspectMediaReference, mediaContentHash, mediaEditingIdentity, prepareMediaReferences, resolveMediaReference } from '../../src/shared-media-reference.mjs';
 
 export const SHARED_MEDIA_MANIFEST = 'assets/.daocut-source-media.json';
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.avi', '.m4v', '.webm', '.wmv', '.flv', '.ts', '.mts', '.m2ts']);
@@ -357,8 +357,9 @@ export async function sharedMediaManifest(/** @type {string} */ projectRoot) {
   return readManifest(projectRoot);
 }
 
-/** Read a registered logical source, verified local copy, or legacy link without changing source bytes or permissions. */
-export async function resolveSharedMedia(/** @type {string} */ projectRoot, /** @type {string} */ assetPath) {
+/** Read a registered logical source, verified local copy, or legacy link without changing source bytes or permissions.
+ * @param {string} projectRoot @param {string} assetPath @param {{ verifyReferenceContent?: boolean }} [options] */
+export async function resolveSharedMedia(projectRoot, assetPath, { verifyReferenceContent = true } = {}) {
   const safe = assetPathOf(assetPath);
   if (!safe || safe !== assetPath) throw new SharedMediaError('Invalid shared media asset.');
   const source = (await readManifest(projectRoot)).items[safe];
@@ -369,10 +370,15 @@ export async function resolveSharedMedia(/** @type {string} */ projectRoot, /** 
     return { path, info };
   }
   if (source.mode === 'reference' || source.mode === 'project-reference') {
-    await prepareMediaReferences(projectRoot, assetPath);
-    const resolved = resolveMediaReference(projectRoot, assetPath);
-    if (!resolved) throw new SharedMediaError('Invalid logical media reference', 409);
-    return { path: resolved.path, info: resolved.info };
+    if (verifyReferenceContent) {
+      await prepareMediaReferences(projectRoot, assetPath);
+      const resolved = resolveMediaReference(projectRoot, assetPath);
+      if (!resolved) throw new SharedMediaError('Invalid logical media reference', 409);
+      return { path: resolved.path, info: resolved.info };
+    }
+    const inspected = inspectMediaReference(projectRoot, assetPath);
+    if (!inspected) throw new SharedMediaError('Invalid logical media reference', 409);
+    return { path: inspected.path, info: inspected.info };
   }
   const library = configuredLibrary(source.libraryId);
   if (!library) throw new SharedMediaError('Configure this material library on this computer first.', 409);

@@ -6,21 +6,40 @@ const ranges = a => [...a.intervals, ...(a.scopes ?? [])];
 const sameBounds = (a, b) => a?.startMs === b?.startMs && a?.endMs === b?.endMs;
 const recovered = p => /^已有话术（商品待核对）(?: \d+–\d+秒)?$|^已有拼结构 \d+–\d+秒$/.test(p?.name ?? '');
 
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await fn(items[index], index);
+    }
+  }));
+  return results;
+}
+
 export async function readOriginalAnalysisReceipts(root, sourceId) {
-  const directory = join(root, '.film/shared-analysis'), records = [];
-  for (const name of await readdir(directory).catch(e => { if (e.code === 'ENOENT') return []; throw e; })) {
-    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-    let saved;
-    try { saved = JSON.parse(await readFile(join(directory, name), 'utf8')); }
-    catch { continue; }
+  const directory = join(root, '.film/shared-analysis'), records = [], seen = new Set();
+  const names = (await readdir(directory).catch(e => { if (e.code === 'ENOENT') return []; throw e; }))
+    .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+    .sort();
+  const parsed = await mapLimit(names, 8, async name => {
+    try { return JSON.parse(await readFile(join(directory, name), 'utf8')); }
+    catch { return null; }
+  });
+  for (const saved of parsed) {
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) continue;
     const versions = Array.isArray(saved.previousVersions)
       ? saved.previousVersions.filter(v => v && typeof v === 'object').map(version => ({ ...version, sourceId: saved.sourceId, status: 'complete' }))
       : [];
     for (const r of [saved, ...versions]) {
+      const sha = r.result?.sha256;
       if (r.sourceId === sourceId && r.status === 'complete' && r.snapshot?.action === 'analysis'
-        && sharedHash(r.snapshot) === r.result?.sha256 && r.snapshot.taskKey === r.descriptor?.taskKey
-        && r.snapshot.sourceIdentity === r.descriptor?.sourceIdentity && !records.some(item => item.result.sha256 === r.result.sha256)) records.push(r);
+        && sharedHash(r.snapshot) === sha && r.snapshot.taskKey === r.descriptor?.taskKey
+        && r.snapshot.sourceIdentity === r.descriptor?.sourceIdentity && sha && !seen.has(sha)) {
+        seen.add(sha);
+        records.push(r);
+      }
     }
   }
   return records;

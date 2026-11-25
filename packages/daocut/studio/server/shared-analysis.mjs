@@ -1,4 +1,5 @@
 /** Shared AI baselines only. Personal edits and film documents never enter this store. */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { mediaContentHash } from '../../src/shared-media-reference.mjs';
 import { mkdir, readFile, readdir, realpath, stat, unlink, utimes, writeFile } from 'node:fs/promises';
@@ -39,8 +40,30 @@ export async function probeSharedResultWritable(root) {
   } finally { if (created) await unlink(probe).catch(() => {}); }
 }
 
+const readScopes = new AsyncLocalStorage();
+
 export function createSharedAnalysis({ coordinate, settings = () => readPrefs().sharedAnalysis, readManifest = sharedMediaManifest, resolveSource = productSourcePath, publishFile = writeAtomic } = {}) {
   const active = new Set();
+  async function withReadScope(work) {
+    if (readScopes.getStore()) return work();
+    const scope = { settings: undefined, hasSettings: false, manifests: new Map(), identities: new Map(), histories: new Map() };
+    try { return await readScopes.run(scope, work); } finally { scope.manifests.clear(); scope.identities.clear(); scope.histories.clear(); }
+  }
+  async function currentSettings() {
+    const scope = readScopes.getStore();
+    if (scope?.hasSettings) return scope.settings;
+    const value = await settings();
+    if (scope) { scope.settings = value; scope.hasSettings = true; }
+    return value;
+  }
+  async function currentManifest(root) {
+    const scope = readScopes.getStore();
+    const key = resolve(root);
+    if (scope?.manifests.has(key)) return scope.manifests.get(key);
+    const value = await readManifest(root);
+    scope?.manifests.set(key, value);
+    return value;
+  }
   async function discoveryActive(descriptor, attemptId) {
     if (active.has(descriptor.taskKey)) return true;
     try {
@@ -50,26 +73,36 @@ export function createSharedAnalysis({ coordinate, settings = () => readPrefs().
     } catch { throw new HttpError(409, '无法核查共享目录中的拆品状态，请恢复目录连接后重新读取计划'); }
   }
   async function mapping(libraryId) {
-    const config = await settings();
+    const config = await currentSettings();
     const root = config?.enabled && config.resultRoots?.find(item => item.libraryId === libraryId)?.root;
     return typeof root === 'string' && isAbsolute(root) ? resolve(root) : null;
   }
   async function coordinatorFor(libraryId, known) {
-    const config = await settings(), mapped = config?.resultRoots?.find(item => item.libraryId === libraryId)?.coordinationId;
+    const config = await currentSettings(), mapped = config?.resultRoots?.find(item => item.libraryId === libraryId)?.coordinationId;
     if (mapped && known && mapped !== known) throw new HttpError(409, '直播文件夹与工程绑定的公司服务不同，未发送请求');
     return known || mapped;
   }
   async function sourceIdentity(root, source) {
-    if (!(await settings())?.enabled) return null;
-    const record = (await readManifest(root)).items[source.assetPath];
+    if (!(await currentSettings())?.enabled) return null;
+    const record = (await currentManifest(root)).items[source.assetPath];
     if (!record) return { localOnly: true };
     if (!await mapping(record.libraryId)) throw new HttpError(409, '已启用共享，请先为此素材库配置共享结果目录；未改成本机付费分析');
     if (typeof coordinate !== 'function') throw new HttpError(409, '共享任务协调服务未接通，未发起本机付费分析');
     const path = await realpath(await resolveSource(root, source.assetPath)), before = await stat(path);
-    // Opening, playback and shared results use the same verified identity and in-flight read.
-    const digest = await mediaContentHash(path, { identityKind: record.identityKind }), after = await stat(path);
-    if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || before.ino !== after.ino) throw new HttpError(409, '素材在校验期间发生变化，未发送请求');
-    return { libraryId: record.libraryId, relativePath: record.relativePath, sha256: digest, ...(record.identityKind ? { identityKind: record.identityKind } : {}), size: before.size, durationMs: source.durationMs };
+    const scope = readScopes.getStore();
+    const idKey = scope ? JSON.stringify([resolve(root), source.assetPath, before.size, before.mtimeMs, before.ctimeMs, before.ino, source.durationMs ?? null]) : '';
+    if (scope && scope.identities.has(idKey)) return scope.identities.get(idKey);
+    const compute = (async () => {
+      // Opening, playback and shared results use the same verified identity and in-flight read.
+      const digest = await mediaContentHash(path, { identityKind: record.identityKind }), after = await stat(path);
+      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || before.ino !== after.ino) throw new HttpError(409, '素材在校验期间发生变化，未发送请求');
+      return { libraryId: record.libraryId, relativePath: record.relativePath, sha256: digest, ...(record.identityKind ? { identityKind: record.identityKind } : {}), size: before.size, durationMs: source.durationMs };
+    })();
+    if (scope) {
+      scope.identities.set(idKey, compute);
+      void compute.catch(() => { if (scope.identities.get(idKey) === compute) scope.identities.delete(idKey); });
+    }
+    return compute;
   }
   function verify(envelope, descriptor, ref) {
     if (!envelope || envelope.schema !== schema || envelope.taskKey !== descriptor.taskKey || envelope.sourceIdentity !== descriptor.sourceIdentity || envelope.action !== descriptor.action || sharedHash(envelope) !== ref.sha256) throw new HttpError(409, '共享结果身份或完整性校验失败，未导入也未重新请求');
@@ -188,8 +221,18 @@ export function createSharedAnalysis({ coordinate, settings = () => readPrefs().
     const identity = await sourceIdentity(root, source);
     if (!identity) throw new HttpError(409, '本机尚未启用共享分析，请在共享分析设置中启用后读取已有结果');
     if (identity.localOnly) throw new HttpError(409, '当前素材尚未关联共享素材库');
-    const response = await coordinate('catalog', { sourceIdentity: sharedHash(identity), ...guardCoordinator(await coordinatorFor(identity.libraryId)) });
-    return { results: response.results ?? [], source: identity, coordinationId: response.coordinationId };
+    const idHash = sharedHash(identity);
+    const scope = readScopes.getStore();
+    if (scope?.histories.has(idHash)) return scope.histories.get(idHash);
+    const load = (async () => {
+      const response = await coordinate('catalog', { sourceIdentity: idHash, ...guardCoordinator(await coordinatorFor(identity.libraryId)) });
+      return { results: response.results ?? [], source: identity, coordinationId: response.coordinationId };
+    })();
+    if (scope) {
+      scope.histories.set(idHash, load);
+      void load.catch(() => { if (scope.histories.get(idHash) === load) scope.histories.delete(idHash); });
+    }
+    return load;
   }
   async function historicalArtifact(root, source, taskKey, resultSha) {
     if (!hex.test(taskKey) || !hex.test(resultSha)) throw new HttpError(400, '历史结果标识无效');
@@ -418,5 +461,5 @@ export function createSharedAnalysis({ coordinate, settings = () => readPrefs().
     if (!identity || identity.localOnly) return null;
     return { sourceIdentity: sharedHash(identity), directory: join(await mapping(identity.libraryId), 'product-layouts', sharedHash(identity)) };
   }
-  return { layoutLocation, prepare, prepareExisting, resumeExisting, history, historicalArtifact, pinHistorical, acquire, watchDiscovery, read, complete, publish, fail, markReview, status, versions, adoption, validateSource, pendingAdoption, pendingAdoptions, commitAdoption, reconcileAdoptions, recoverable, recover };
+  return { withReadScope, layoutLocation, prepare, prepareExisting, resumeExisting, history, historicalArtifact, pinHistorical, acquire, watchDiscovery, read, complete, publish, fail, markReview, status, versions, adoption, validateSource, pendingAdoption, pendingAdoptions, commitAdoption, reconcileAdoptions, recoverable, recover };
 }

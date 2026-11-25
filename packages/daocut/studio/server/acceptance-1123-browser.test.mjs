@@ -199,8 +199,118 @@ test('0.2.91 browser E2E: restored original UI/settings, whole-live existing-dat
     await settingsDialog.getByRole('button', { name: /完成|关闭|Done|Close/i }).click();
     await settingsDialog.waitFor({ state: 'hidden' });
 
-    // 2) Intercept 1: clicking 整场分析 on project with existing data opens protection modal without POST /start
-    const wholeLiveBtn = page.getByRole('button', { name: '整场分析', exact: true });
+    // 2) Verify 整场分析 is inside the 公共结构方案 aside (below 重拼 / before 1.3x row) and NOT in topbar
+    const titlebar = page.locator('[data-titlebar]');
+    const plansAside = page.getByRole('complementary', { name: '公共结构方案' });
+    await plansAside.waitFor();
+    assert.equal(await titlebar.getByRole('button', { name: '整场分析', exact: true }).count(), 0, '整场分析 must not stay in top titlebar');
+    const wholeLiveBtn = plansAside.getByRole('button', { name: '整场分析', exact: true });
+    await wholeLiveBtn.waitFor();
+
+    // 2b) Verify ExportTray hides internal batch jobs, shifts left when 公共方案 opens (no overlap), and snaps back when collapsed
+    await page.route(`**/api/projects/${project.id}/exports`, route => {
+      if (route.request().method() !== 'GET') return route.continue();
+      return route.fulfill({
+        json: {
+          exports: [
+            {
+              id: 'manual-visible-job',
+              project: project.id,
+              name: '0.2.91整场拦截与暂停验收',
+              label: '剪映草稿',
+              kind: 'nle',
+              status: 'running',
+              phase: 'encoding',
+              progress: 0.42,
+              framesDone: 0,
+              framesTotal: 0,
+              rate: 0,
+              etaMs: null,
+              encoder: null,
+              outputs: [],
+              bytes: null,
+              alpha: null,
+              at: Date.now(),
+              startedAt: Date.now(),
+              finishedAt: null,
+            },
+            {
+              id: 'internal-batch-snapshot-job',
+              project: project.id,
+              name: '内部批量快照',
+              label: '内部批量快照不应该出现在托盘',
+              kind: 'nle',
+              status: 'running',
+              phase: 'encoding',
+              progress: 0.17,
+              framesDone: 0,
+              framesTotal: 0,
+              rate: 0,
+              etaMs: null,
+              encoder: null,
+              outputs: [],
+              bytes: null,
+              alpha: null,
+              internal: true,
+              at: Date.now(),
+              startedAt: Date.now(),
+              finishedAt: null,
+            },
+          ],
+          folder: join(scratch, 'exports'),
+          can: { h264: true, hevc: false, hevcAlpha: false, vp9: false, prores: false, mp3: true },
+          drafts: { jianying: true, capcut: false },
+          subtitles: 2,
+        },
+      });
+    });
+    await page.route(`**/api/projects/${project.id}/structure-exports`, route => {
+      if (route.request().method() !== 'GET') return route.continue();
+      return route.fulfill({
+        json: {
+          folder: join(scratch, 'exports'),
+          jianyingFolder: join(scratch, 'exports'),
+          batches: [{
+            id: 'batch0000000000000000001',
+            createdAt: new Date().toISOString(),
+            status: 'running',
+            folder: join(scratch, 'exports'),
+            storageFolder: join(scratch, 'exports'),
+            destination: 'jianying',
+            name: '11.23zhib 2',
+            mode: 'combined',
+            planCount: 2,
+            total: 1,
+            completed: 0,
+            failed: 0,
+            progress: 0.17,
+            items: [{ id: '000', planId: 'p1', label: '合并 2 条方案', exportName: '11.23zhib 2', status: 'running', progress: 0.17, outputs: [], retryable: false }],
+          }],
+        },
+      });
+    });
+    await page.reload();
+    await plansAside.waitFor();
+    await plansAside.getByText('剪映批量导出 · 0/1').waitFor();
+    const trayHeading = page.getByText('正在导出 1 项…');
+    await trayHeading.waitFor();
+    const trayCard = page.locator('div.fixed.bottom-4').filter({ hasText: '正在导出 1 项…' });
+    await trayCard.getByText('剪映草稿', { exact: true }).waitFor();
+    assert.equal(await trayCard.getByText('内部批量快照不应该出现在托盘').count(), 0, 'internal batch snapshot jobs must be hidden from ExportTray');
+    const asideBox = await plansAside.boundingBox();
+    const trayBoxOpen = await trayCard.boundingBox();
+    assert.ok(asideBox && trayBoxOpen, 'both plansAside and ExportTray must be visible');
+    assert.ok(trayBoxOpen.x + trayBoxOpen.width <= asideBox.x + 1, `ExportTray (${trayBoxOpen.x}+${trayBoxOpen.width}) must stay left of 公共方案 (${asideBox.x})`);
+    await plansAside.getByRole('button', { name: '收起方案', exact: true }).click();
+    await page.waitForTimeout(260);
+    const trayBoxCollapsed = await trayCard.boundingBox();
+    assert.ok(trayBoxCollapsed && trayBoxCollapsed.x > trayBoxOpen.x + 200, 'ExportTray must glide back right when 公共方案 collapses');
+    await page.getByRole('button', { name: /公共方案/ }).click();
+    await plansAside.waitFor();
+    await page.unroute(`**/api/projects/${project.id}/exports`);
+    await page.unroute(`**/api/projects/${project.id}/structure-exports`);
+
+    // Intercept 1: clicking 整场分析 on project with existing data opens protection modal without POST /start
     await wholeLiveBtn.waitFor();
     await wholeLiveBtn.click();
     const existingDialog = page.getByRole('dialog', { name: '已有分析成果保护' });
@@ -226,15 +336,15 @@ test('0.2.91 browser E2E: restored original UI/settings, whole-live existing-dat
     await existingDialog.waitFor();
     await existingDialog.getByRole('button', { name: '从断点续跑 / 补全缺失项', exact: true }).click();
     await existingDialog.waitFor({ state: 'hidden' });
-    const pauseBtn = page.getByRole('button', { name: '暂停分析', exact: true });
+    // 3) Intercept 2: pause while running -> button becomes 继续分析 -> resume seamlessly
+    const pauseBtn = plansAside.getByRole('button', { name: '暂停分析', exact: true });
     await pauseBtn.waitFor();
     const firstStartCall = wholeLiveCalls.find(c => c.method === 'POST' && c.path.endsWith('/start'));
     assert.equal(firstStartCall?.body?.mode, 'resume');
 
-    // 3) Intercept 2: pause while running -> button becomes 继续分析 -> resume seamlessly
     await pauseBtn.click();
     assert.ok(wholeLiveCalls.some(c => c.method === 'POST' && c.path.endsWith('/whole-live/pause')));
-    const resumeBtn = page.getByRole('button', { name: '继续分析', exact: true });
+    const resumeBtn = plansAside.getByRole('button', { name: '继续分析', exact: true });
     await resumeBtn.waitFor();
     await resumeBtn.click();
     await pauseBtn.waitFor();

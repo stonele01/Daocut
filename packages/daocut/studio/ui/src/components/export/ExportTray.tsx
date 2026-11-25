@@ -21,6 +21,7 @@ import {
   formatDuration,
   jobIsActive,
   listExports,
+  mergeExportJobs,
   openExport,
   revealExport,
   type ExportJob,
@@ -73,20 +74,16 @@ export const ExportTray = React.forwardRef<ExportTrayHandle, { projectId: string
   React.useEffect(() => { studioHost?.tabs?.report({ exporting: share }); }, [share]);
 
   const merge = React.useCallback((incoming: readonly ExportJob[]) => {
-    setJobs((prev) => {
-      /* an export can end before the answer that queued it arrives (a subtitle file takes milliseconds): an ended
-         job is never put back to waiting by older news */
-      const ended = new Map(prev.filter((j) => !jobIsActive(j)).map((j) => [j.id, j]));
-      const next = incoming.map((j) => (jobIsActive(j) && ended.get(j.id)) || j);
-      const ids = new Set(next.map((j) => j.id));
-      return [...next, ...prev.filter((j) => !ids.has(j.id))];
-    });
+    if (!incoming.some((j) => !j.internal)) return;
+    setJobs((prev) => mergeExportJobs(prev, incoming));
   }, []);
 
   React.useImperativeHandle(ref, () => ({
     push: (queued) => {
+      const external = queued.filter((j) => !j.internal);
+      if (!external.length) return;
       setCollapsed(false);
-      merge(queued);
+      merge(external);
     },
   }), [merge]);
 
@@ -100,13 +97,13 @@ export const ExportTray = React.forwardRef<ExportTrayHandle, { projectId: string
       if (!live) return;
       setJobs((prev) => {
         const known = new Set(prev.map((j) => j.id));
-        return [...prev, ...r.exports.filter((j) => !known.has(j.id))];
+        return [...prev, ...r.exports.filter((j) => !j.internal && !known.has(j.id))];
       });
     }).catch(() => {});
     const stop = projectEvents(projectId, (event) => {
       if (event.type !== 'export') return;
       const job = event.job;
-      if (job.project === projectId) merge([job]);
+      if (job.project === projectId && !job.internal) merge([job]);
     });
     return () => { live = false; stop(); };
   }, [projectId, merge]);
@@ -121,7 +118,7 @@ export const ExportTray = React.forwardRef<ExportTrayHandle, { projectId: string
       was = now;
       if (!back) return;
       void listExports(projectId).then((r) => {
-        const there = new Map(r.exports.map((j) => [j.id, j]));
+        const there = new Map(r.exports.filter((j) => !j.internal).map((j) => [j.id, j]));
         setJobs((prev) => prev.map((j) => {
           if (!jobIsActive(j)) return j;
           const known = there.get(j.id);
@@ -132,7 +129,7 @@ export const ExportTray = React.forwardRef<ExportTrayHandle, { projectId: string
     });
   }, [projectId, t]);
 
-  const visible = jobs.filter((j) => !dismissed.has(j.id));
+  const visible = jobs.filter((j) => !j.internal && !dismissed.has(j.id));
   if (!visible.length) return null;
 
   const active = visible.filter(jobIsActive);
@@ -142,7 +139,7 @@ export const ExportTray = React.forwardRef<ExportTrayHandle, { projectId: string
   return (
     <div
       style={{ right: 16 + inset }}
-      className="pointer-events-auto fixed bottom-4 z-[120] w-[340px] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-lg)]"
+      className="pointer-events-auto fixed bottom-4 z-[120] w-[340px] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-lg)] transition-[right] duration-200"
     >
       <div className="flex items-center gap-2 border-b border-[var(--border-soft)] px-3.5 py-2.5">
         {!ended ? <Loader2 size={14} className="shrink-0 animate-spin text-[var(--text-muted)]" />
@@ -226,6 +223,16 @@ function JobLine({ job, cancelling, t }: { job: ExportJob; cancelling: boolean; 
     return <p className="mt-0.5 text-[11.5px] text-[var(--text-faint)]">{t('exportTray.cancelling')}</p>;
   }
   if (job.status === 'waiting') {
+    if (job.queuedBehind && job.queuedBehind.count > 0) {
+      const kinds = job.queuedBehind.kinds
+        .map((k) => t(`exportTray.queueKind.${k}`))
+        .filter((s, i, arr) => s && !s.startsWith('exportTray.') && arr.indexOf(s) === i)
+        .join(t('exportTray.queueSep'));
+      const text = t('exportTray.queuedBehind')
+        .replace('{n}', String(job.queuedBehind.count))
+        .replace('{kinds}', kinds || t('exportTray.queueKind.other'));
+      return <p className="mt-0.5 text-[11.5px] text-[var(--text-faint)]">{text}</p>;
+    }
     return <p className="mt-0.5 text-[11.5px] text-[var(--text-faint)]">{t('exportTray.queued')}</p>;
   }
   if (job.status === 'running') {

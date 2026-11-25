@@ -1,5 +1,6 @@
 import React from 'react';
 import { api, type LiveAnalysisState, type ProductWorkflowStatus, type SharedProjectOpen } from '@/api';
+import { resumeSharedWithSingleFlight } from '@/lib/sharedResume';
 import { productId, sourceTime, visibleProducts, savedStructureRange, structureRequestRange, productAnalysisRange, productResultRanges, productResultCandidates, productRecoveryNotice, isRecoveredProduct, type ProductAnalysis, type ProductInterval } from '@/lib/product-analysis';
 import { structureColor } from '@/lib/structure-colors';
 import { displayStructureTag, displayStructureTags, hasStructureTag, productStructureTags } from '@/lib/product-structure-tags';
@@ -215,15 +216,42 @@ export function ProductPanel(props: ProductPanelProps) {
   const identity = `${props.projectId}:${sourceId}`;
   const currentIdentity = React.useRef(identity); currentIdentity.current = identity;
   const updated = React.useRef(props.onAnalysisComplete); updated.current = props.onAnalysisComplete;
-  const resume = async () => {
+  const [resumeElapsed, setResumeElapsed] = React.useState(0);
+  const [resumeProgress, setResumeProgress] = React.useState<{ phase: string | null; done: number; total: number } | null>(null);
+  const resumeLock = React.useRef<{ identity: string; work: Promise<void> } | null>(null);
+  React.useEffect(() => {
+    if (!reading || !sourceId) {
+      setResumeElapsed(0);
+      setResumeProgress(null);
+      return;
+    }
+    const started = Date.now();
+    const tick = setInterval(() => {
+      setResumeElapsed(Math.max(1, Math.floor((Date.now() - started) / 1000)));
+      void api.resumeSharedProgress(props.projectId, sourceId).then((p) => {
+        if (currentIdentity.current === identity && p.active) setResumeProgress({ phase: p.phase, done: p.done, total: p.total });
+      }).catch(() => {});
+    }, 1000);
+    return () => clearInterval(tick);
+  }, [reading, props.projectId, sourceId, identity]);
+  const resume = () => {
+    if (resumeLock.current?.identity === identity) return resumeLock.current.work;
     setReading(true); setSharedError('');
-    try {
-      const report = await api.resumeSharedAnalyses(props.projectId, sourceId);
-      if (currentIdentity.current !== identity) return;
-      setSharedOpen(report);
-      await updated.current();
-    } catch (error) { if (currentIdentity.current === identity) setSharedError(error instanceof Error ? error.message : String(error)); }
-    finally { if (currentIdentity.current === identity) setReading(false); }
+    let work: Promise<void> | undefined;
+    work = (async () => {
+      try {
+        const report = await resumeSharedWithSingleFlight(props.projectId, sourceId);
+        if (currentIdentity.current !== identity) return;
+        setSharedOpen(report);
+        await updated.current();
+      } catch (error) { if (currentIdentity.current === identity) setSharedError(error instanceof Error ? error.message : String(error)); }
+      finally {
+        if (resumeLock.current?.work === work) resumeLock.current = null;
+        if (currentIdentity.current === identity) setReading(false);
+      }
+    })();
+    resumeLock.current = { identity, work };
+    return work;
   };
   React.useEffect(() => {
     const readReport = (event: Event) => {
@@ -253,7 +281,13 @@ export function ProductPanel(props: ProductPanelProps) {
   return <>
     {(sharedOpen || sharedError) && <div aria-label="已有分析读取状态" role="status" className="shrink-0 border-b border-[var(--border)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text-muted)] transition duration-150">
       {sharedOpen && <p>{sharedOpen.status === 'ready' ? '已读取已有分析，可直接预览和选材' : sharedOpen.status === 'empty' ? '当前视频尚无已保存的共享分析' : sharedOpen.status === 'review-required' ? '已有分析需要核对，请查看素材与拆品记录' : '已有共享分析暂未读取，请检查连接或素材与拆品记录'}</p>}
-      {sourceId && <button type="button" className={btn} disabled={reading} onClick={() => void resume()}>{reading ? '正在读取已有分析和方案…' : '刷新共享分析和方案（不重新分析）'}</button>}
+      {sourceId && <button type="button" className={btn} disabled={reading} onClick={() => void resume()}>{reading ? (() => {
+        const phaseNames: Record<string, string> = { catalog: '读取目录', import: '导入分析', compositions: '恢复拼结构', layout: '同步关联' };
+        const phaseText = resumeProgress?.phase ? phaseNames[resumeProgress.phase] || resumeProgress.phase : '';
+        const countText = resumeProgress?.total ? ` ${resumeProgress.done}/${resumeProgress.total}` : '';
+        const extra = [resumeElapsed ? `已用 ${resumeElapsed}s` : '', `${phaseText}${countText}`.trim()].filter(Boolean).join(' · ');
+        return extra ? `正在读取已有分析和方案…（${extra}）` : '正在读取已有分析和方案…';
+      })() : '刷新共享分析和方案（不重新分析）'}</button>}
       {sharedOpen?.warnings.map((warning, index) => <p key={index} className="mt-1 text-[var(--warn)]">{warning}</p>)}
       {sharedError && <p>读取已有分析状态失败：{sharedError} <button type="button" className={btn} onClick={() => setRefresh(value => value + 1)}>重试读取</button></p>}
     </div>}

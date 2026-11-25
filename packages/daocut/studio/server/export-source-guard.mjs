@@ -1,18 +1,105 @@
 // @ts-check
 /** Read-only checks at execution time. A queued export must not silently use a replaced shared original. */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { readFilmFile } from '../../src/film-doc.mjs';
+import { studioHomeDir } from '../../src/locations.mjs';
+import { lookupCachedMediaHash, mediaContentHash, rememberExportTrustedReference, rememberVerifiedMediaHash, SAMPLED_MEDIA_IDENTITY } from '../../src/shared-media-reference.mjs';
 import { inProject } from './files.mjs';
 import { linkKind, rewriteLinks } from './page-links.mjs';
 import { resolveSharedMedia, sharedMediaManifest, SHARED_MEDIA_MANIFEST } from './shared-media.mjs';
 
-const digest = async (/** @type {string} */ path) => {
-  const hash = createHash('sha256'); for await (const chunk of createReadStream(path)) hash.update(chunk);
+const LARGE_GUARD_CACHE_THRESHOLD = 16 * 1024 * 1024;
+const DEFAULT_FULL_HASH_MAX_BYTES = 64 * 1024 * 1024;
+const SAMPLE_BLOCK = 1024 * 1024;
+const SAMPLE_COUNT = 8;
+
+const fullHashMaxBytes = () => {
+  const raw = Number(process.env.DAOCUT_EXPORT_FULL_HASH_MAX_BYTES);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_FULL_HASH_MAX_BYTES;
+};
+const abortError = () => Object.assign(new Error('cancelled'), { name: 'AbortError', code: 'ABORT_ERR' });
+
+const digest = async (/** @type {string} */ path, /** @type {string | undefined} */ identityKind, /** @type {number} */ size, /** @type {{ onProgress?: (p: any) => void, signal?: AbortSignal }} */ options = {}) => {
+  if (options.signal?.aborted) throw abortError();
+  if (size > LARGE_GUARD_CACHE_THRESHOLD) return mediaContentHash(path, { identityKind, onProgress: options.onProgress, signal: options.signal });
+  if (identityKind === SAMPLED_MEDIA_IDENTITY) {
+    const hash = createHash('sha256');
+    hash.update(`${SAMPLED_MEDIA_IDENTITY}\0${size}\0`);
+    const file = await open(path, 'r');
+    try {
+      const count = size > SAMPLE_BLOCK * SAMPLE_COUNT ? SAMPLE_COUNT : 1;
+      const length = count === 1 ? size : SAMPLE_BLOCK;
+      const buffer = Buffer.alloc(length);
+      for (let index = 0; index < count; index++) {
+        if (options.signal?.aborted) throw abortError();
+        const position = count === 1 ? 0 : Math.floor((size - SAMPLE_BLOCK) * index / (count - 1));
+        let offset = 0;
+        while (offset < length) {
+          const result = await file.read(buffer, offset, length - offset, position + offset);
+          if (!result.bytesRead) throw new Error('共享素材校验期间发生变化，导出已停止');
+          offset += result.bytesRead;
+        }
+        hash.update(buffer);
+      }
+    } finally {
+      await file.close();
+    }
+    return hash.digest('hex');
+  }
+  const hash = createHash('sha256');
+  let bytesRead = 0;
+  for await (const chunk of createReadStream(path, { signal: options.signal })) {
+    hash.update(chunk);
+    bytesRead += chunk.length;
+    options.onProgress?.({ bytesRead, totalBytes: size, sourceBytes: size, cached: false, identityKind: 'sha256' });
+  }
   return hash.digest('hex');
 };
+
+/**
+ * Verify a saved source identity without streaming multi-hour originals for full SHA-256 digests.
+ * Large files (> FULL_HASH_MAX_BYTES) with legacy unmarked SHA-256 records reuse cached full hashes if present,
+ * otherwise check file size + sampled identity against a persistent binding in studioHome/cache/export-bindings-v1/.
+ * @param {string} path @param {string} wantSha @param {string | undefined} identityKind
+ * @param {import('node:fs').Stats} info @param {number | undefined} expectedSize
+ * @param {{ onProgress?: (p: any) => void, signal?: AbortSignal, mismatchMessage?: string, allowSampledBinding?: boolean }} [options]
+ */
+export async function verifySourceIdentity(path, wantSha, identityKind, info, expectedSize, options = {}) {
+  if (options.signal?.aborted) throw abortError();
+  const mismatch = options.mismatchMessage ?? '共享素材内容与工程保存的原片身份不一致，导出已停止';
+  const allowBinding = options.allowSampledBinding === true;
+  if (identityKind === SAMPLED_MEDIA_IDENTITY || !allowBinding || info.size <= fullHashMaxBytes()) {
+    if (await digest(path, identityKind, info.size, options) !== wantSha) throw new Error(mismatch);
+    return;
+  }
+  const cached = await lookupCachedMediaHash(path);
+  if (cached.sha256) {
+    if (cached.sha256 !== wantSha) throw new Error(mismatch);
+    options.onProgress?.({ bytesRead: info.size, totalBytes: info.size, sourceBytes: info.size, cached: true, identityKind: 'sha256' });
+    return;
+  }
+  if (Number.isFinite(expectedSize) && info.size !== expectedSize) throw new Error(mismatch);
+  const resolved = await realpath(path);
+  const sampledSha = await mediaContentHash(resolved, { identityKind: SAMPLED_MEDIA_IDENTITY, onProgress: options.onProgress, signal: options.signal });
+  const dir = join(studioHomeDir(), 'cache', 'export-bindings-v1');
+  const bindingFile = join(dir, `${createHash('sha256').update(JSON.stringify([wantSha, resolved])).digest('hex')}.json`);
+  const existing = await readFile(bindingFile, 'utf8').then(JSON.parse).catch(() => null);
+  if (existing?.version === 1 && existing.fullSha === wantSha) {
+    if (existing.sampledSha !== sampledSha || existing.size !== info.size || (Number.isFinite(expectedSize) && existing.size !== expectedSize)) throw new Error(mismatch);
+    return;
+  }
+  await mkdir(dir, { recursive: true });
+  const tmp = `${bindingFile}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify({ version: 1, fullSha: wantSha, sampledSha, size: info.size, mtimeMs: info.mtimeMs }));
+    await rename(tmp, bindingFile);
+  } catch {
+    await rm(tmp, { force: true }).catch(() => {});
+  }
+}
 const json = async (/** @type {string} */ path) => {
   try { return JSON.parse(await readFile(path, 'utf8')); }
   catch (error) { if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return undefined; throw new Error('共享素材身份记录无法读取，导出已停止，请先核对工程'); }
@@ -66,8 +153,16 @@ async function dependencies(root, ask, all) {
  * @param {string} root @param {Record<string, import('./shared-media.mjs').SourceRecord>} sources @param {Set<string>} used
  */
 async function savedHashes(root, sources, used) {
+  /** @type {Map<string, Map<string, { sha256: string, identityKind: string | undefined, size: number | undefined }>>} */
   const out = new Map();
-  for (const asset of used) if (['reference', 'verified-copy'].includes(sources[asset]?.mode ?? '') && sources[asset].sha256) out.set(asset, new Set([sources[asset].sha256]));
+  const remember = (/** @type {string} */ asset, /** @type {string} */ sha256, /** @type {string | undefined} */ identityKind, /** @type {number | undefined} */ size) => {
+    const key = `${identityKind ?? 'sha256'}:${sha256}`;
+    let values = out.get(asset);
+    if (!values) { values = new Map(); out.set(asset, values); }
+    const prev = values.get(key);
+    values.set(key, { sha256, identityKind, size: Number.isFinite(size) ? size : prev?.size });
+  };
+  for (const asset of used) if (['reference', 'verified-copy', 'project-reference'].includes(sources[asset]?.mode ?? '') && sources[asset].sha256) remember(asset, sources[asset].sha256, sources[asset].identityKind, sources[asset].size);
   const dir = join(root, '.film/shared-analysis');
   let names;
   try { names = await readdir(dir); } catch (error) { if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return out; throw error; }
@@ -78,7 +173,7 @@ async function savedHashes(root, sources, used) {
       const source = sources[asset];
       if (identity.libraryId !== source.libraryId || identity.relativePath !== source.relativePath) continue;
       if (!/^[a-f0-9]{64}$/.test(identity.sha256)) throw new Error(`共享素材身份记录无效，导出已停止：${asset}`);
-      const values = out.get(asset) ?? new Set(); values.add(identity.sha256); out.set(asset, values);
+      remember(asset, identity.sha256, identity.identityKind, identity.size);
     }
   }
   return out;
@@ -87,8 +182,10 @@ async function savedHashes(root, sources, used) {
 /** Returns a cheap final check so a file changed during export is not published as a successful result.
  * This is a validation boundary, not a lock on an external NAS or a snapshot of its bytes.
  * @param {string} root @param {import('./exports.mjs').ExportAsk} ask
+ * @param {{ onProgress?: (progress: { bytesRead: number, totalBytes: number, sourceBytes: number, cached: boolean, identityKind: string }) => void, signal?: AbortSignal }} [options]
  */
-export async function assertExportSources(root, ask) {
+export async function assertExportSources(root, ask, options = {}) {
+  if (options.signal?.aborted) throw abortError();
   if (ask.kind === 'subtitles' || (ask.kind === 'project' && ask.backup)) return async () => {};
   const raw = await json(join(root, SHARED_MEDIA_MANIFEST)); if (raw === undefined) return async () => {};
   const manifest = await sharedMediaManifest(root);
@@ -100,22 +197,52 @@ export async function assertExportSources(root, ask) {
   /** @type {{ asset: string, path: string, info: import('node:fs').Stats }[]} */
   const checked = [];
   for (const asset of used) {
+    if (options.signal?.aborted) throw abortError();
     let found;
-    try { found = await resolveSharedMedia(root, asset); }
+    try { found = await resolveSharedMedia(root, asset, { verifyReferenceContent: false }); }
     catch (error) {
       const reason = /changed|confirmation/i.test(error instanceof Error ? error.message : '') ? '原片已变化，需要确认' : '原片不可用、未关联或链接不匹配';
       throw new Error(`共享素材导出已停止：${asset}；${reason}，请先在素材区核对来源`);
     }
     const hashes = expected.get(asset);
-    if (hashes && (hashes.size !== 1 || !hashes.has(await digest(found.path)))) throw new Error(`共享素材内容与工程保存的原片身份不一致，导出已停止：${asset}`);
+    const record = manifest.items[asset];
+    const allowSampledBinding = ['reference', 'project-reference'].includes(record?.mode ?? '');
+    if (hashes) {
+      const shasByKind = new Map();
+      for (const entry of hashes.values()) {
+        const k = entry.identityKind ?? 'sha256';
+        let set = shasByKind.get(k);
+        if (!set) { set = new Set(); shasByKind.set(k, set); }
+        set.add(entry.sha256);
+      }
+      for (const set of shasByKind.values()) {
+        if (set.size > 1) throw new Error(`共享素材内容与工程保存的原片身份不一致（原片已变化），导出已停止：${asset}`);
+      }
+      for (const entry of hashes.values()) {
+        await verifySourceIdentity(found.path, entry.sha256, entry.identityKind, found.info, entry.size, {
+          onProgress: options.onProgress,
+          signal: options.signal,
+          allowSampledBinding,
+          mismatchMessage: `共享素材内容与工程保存的原片身份不一致（原片已变化），导出已停止：${asset}`,
+        });
+      }
+    }
     const after = await stat(found.path);
     if (!unchanged(found.info, after)) throw new Error(`共享素材校验期间发生变化，导出已停止：${asset}`);
+    if (record && ['reference', 'project-reference'].includes(record.mode ?? '') && record.sha256 && hashes?.has(`${record.identityKind ?? 'sha256'}:${record.sha256}`)) {
+      if (record.identityKind === SAMPLED_MEDIA_IDENTITY || after.size <= fullHashMaxBytes()) {
+        rememberVerifiedMediaHash(found.path, after, record.identityKind, record.sha256);
+      } else {
+        // Large legacy records are trusted via size + sampled binding by product decision (0.2.92); keep them isolated from `hashes`.
+        rememberExportTrustedReference(found.path, after, record.sha256);
+      }
+    }
     checked.push({ asset, path: found.path, info: after });
   }
   return async () => {
     for (const source of checked) {
       let current;
-      try { current = await resolveSharedMedia(root, source.asset); } catch { throw new Error(`共享素材导出期间不可用或发生变化：${source.asset}`); }
+      try { current = await resolveSharedMedia(root, source.asset, { verifyReferenceContent: false }); } catch { throw new Error(`共享素材导出期间不可用或发生变化：${source.asset}`); }
       if (current.path !== source.path || !unchanged(current.info, source.info)) throw new Error(`共享素材导出期间发生变化：${source.asset}`);
     }
   };

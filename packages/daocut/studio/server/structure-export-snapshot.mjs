@@ -140,7 +140,7 @@ export async function captureStructureExport(project, { plan, itemRoot, captureC
       })())
       : await mediaContentHash(sourcePath, { identityKind: SAMPLED_MEDIA_IDENTITY });
     if (record?.identityKind === SAMPLED_MEDIA_IDENTITY && record.sha256 !== captureHash) fail(`原片身份已变化：${assetPath}`);
-    media.push({ assetPath, sourcePath, identity: identity(info), captureHash, ...(record?.sha256 ? { sha256: record.sha256, ...(record.identityKind ? { identityKind: record.identityKind } : {}) } : {}) });
+    media.push({ assetPath, sourcePath, identity: identity(info), captureHash, ...(record?.sha256 ? { sha256: record.sha256, ...(record.mode ? { mode: record.mode } : {}), ...(record.identityKind ? { identityKind: record.identityKind } : {}) } : {}) });
     const translations = (await translationsOf(sourceRoot, assetPath)).sort(); transcriptLists.set(assetPath, translations);
     for (const rel of [transcriptPath(assetPath), ...translations.map(language => transcriptPath(assetPath, language))]) {
       const bytes = await small(sourceRoot, rel); if (bytes) files.set(rel, bytes);

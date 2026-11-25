@@ -4,8 +4,8 @@ import { ArrowUpRight, ChevronDown, ListVideo, Play, X } from 'lucide-react';
 import { api, ApiError } from '@/api';
 import { requestFeedback } from '@/lib/feedback-request';
 import { useHostPanel } from '@/lib/host';
-import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type StructurePlan, type StructurePlansState, type StructureScope, type StructureWorkspaceState } from '@/lib/structure-workspace';
-import { sourceTime } from '@/lib/product-analysis';
+import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type StructurePlan, type StructurePlansState, type StructureScope, type StructureWorkspaceState, type WholeLiveProgress } from '@/lib/structure-workspace';
+import { readProductAnalysis, sourceTime } from '@/lib/product-analysis';
 import { structureDraftLabel, structurePlanCard } from '@/lib/structure-plan-card';
 import { ProjectView } from './ProjectView';
 import { VirtualList } from './VirtualList';
@@ -81,6 +81,14 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   const [batchRevision, setBatchRevision] = React.useState(0);
   const [batchPreparing, setBatchPreparing] = React.useState(false);
   const [confirmation, setConfirmation] = React.useState<{ scope: StructureScope; plan: NonNullable<StructurePlansState['confirmation']> } | null>(null);
+  const [wholeLive, setWholeLive] = React.useState<WholeLiveProgress | null>(null);
+  const [wholeLiveChecking, setWholeLiveChecking] = React.useState(false);
+  const [wholeLiveStarting, setWholeLiveStarting] = React.useState(false);
+  const [wholeLivePausing, setWholeLivePausing] = React.useState(false);
+  const [wholeLiveNotice, setWholeLiveNotice] = React.useState('');
+  const [wholeLiveDialog, setWholeLiveDialog] = React.useState<null | 'fresh' | 'existing' | 'confirm-reset'>(null);
+  const [localCounts, setLocalCounts] = React.useState<{ productCount: number; intervalCount: number }>({ productCount: 0, intervalCount: 0 });
+  const prevWholeLiveStatusRef = React.useRef<WholeLiveProgress['status'] | null>(null);
   const composeAfterSelection = React.useRef('');
   const submitLock = React.useRef(false);
   const listContainer = React.useRef<HTMLDivElement>(null);
@@ -380,6 +388,103 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   const onComposeStable = React.useCallback((selected: StructureScope, generate?: boolean) => void composeRef.current(selected, generate), []);
   const onReturnStable = React.useCallback(() => void switchToRef.current(null), []);
   const onAnalysisUpdatedStable = React.useCallback(() => { const selected = currentScope.current; if (selected) void refreshRef.current(selected); }, []);
+  const acceptWholeLive = React.useCallback((next: WholeLiveProgress, notifyOnFinish: boolean) => {
+    const prev = prevWholeLiveStatusRef.current;
+    prevWholeLiveStatusRef.current = next.status;
+    setWholeLive(next);
+    if (notifyOnFinish && prev === 'running' && next.status !== 'running') {
+      void productRefresh.current?.().then(refreshed => {
+        if (refreshed) void refreshRef.current(refreshed);
+        else if (currentScope.current) void refreshRef.current(currentScope.current);
+      }).catch(() => {
+        if (currentScope.current) void refreshRef.current(currentScope.current);
+      });
+      if (next.status === 'complete') setWholeLiveNotice('整场分析与拼结构已完成（未自动导出）');
+      else if (next.status === 'partial') setWholeLiveNotice('整场分析部分完成，已保留已完成进度');
+      else if (next.status === 'paused') setWholeLiveNotice('整场分析已暂停，已完成进度已保留');
+      else if (next.status === 'failed') setError(next.error || '整场分析未完成');
+    }
+  }, []);
+  React.useEffect(() => {
+    prevWholeLiveStatusRef.current = null;
+    setWholeLiveNotice('');
+    void api.wholeLiveStatus(projectId).then(next => acceptWholeLive(next, false)).catch(() => {});
+  }, [projectId, acceptWholeLive]);
+  React.useEffect(() => {
+    if (wholeLive?.status !== 'running') return undefined;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void api.wholeLiveStatus(projectId).then(next => { if (!cancelled) acceptWholeLive(next, true); }).catch(() => {});
+    }, 1500);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [projectId, wholeLive?.status, acceptWholeLive]);
+  const startWholeLiveMode = React.useCallback(async (mode: 'fresh' | 'resume' | 'reset', confirmReset = false) => {
+    if (wholeLiveStarting) return;
+    setWholeLiveStarting(true); setError(''); setWholeLiveNotice('');
+    try {
+      const next = await api.startWholeLive(projectId, { mode, ...(confirmReset ? { confirmReset: true } : {}) });
+      setWholeLiveDialog(null);
+      acceptWholeLive(next, false);
+    } catch (e) {
+      if (e instanceof ApiError && e.body?.code === 'WHOLE_LIVE_EXISTING_DATA') {
+        void api.wholeLiveStatus(projectId).then(latest => acceptWholeLive(latest, false)).catch(() => {});
+        setWholeLiveDialog('existing');
+      } else if (e instanceof ApiError && e.body?.code === 'WHOLE_LIVE_RESET_CONFIRM_REQUIRED') {
+        setWholeLiveDialog('confirm-reset');
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setWholeLiveStarting(false);
+    }
+  }, [projectId, acceptWholeLive, wholeLiveStarting]);
+  const pauseWholeLive = React.useCallback(async () => {
+    if (wholeLivePausing) return;
+    setWholeLivePausing(true); setError('');
+    try {
+      const next = await api.pauseWholeLive(projectId);
+      acceptWholeLive(next, true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWholeLivePausing(false);
+    }
+  }, [projectId, acceptWholeLive, wholeLivePausing]);
+  const handleWholeLiveClick = React.useCallback(async () => {
+    if (wholeLiveChecking || wholeLiveStarting) return;
+    if (wholeLive?.status === 'running') { await pauseWholeLive(); return; }
+    if (wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') { await startWholeLiveMode('resume'); return; }
+    setWholeLiveChecking(true); setError(''); setWholeLiveNotice('');
+    try {
+      const [latest, localRes] = await Promise.all([
+        api.wholeLiveStatus(projectId),
+        readProductAnalysis(projectId).catch(() => null),
+      ]);
+      acceptWholeLive(latest, false);
+      if (latest.status === 'running') return;
+      const local = localRes?.analysis;
+      const productCount = local?.products.filter(p => !p.sharedLayoutHidden && !p.joinedInto).length ?? 0;
+      const intervalCount = local?.intervals.filter(i => !i.sharedLayoutHidden && !i.joinedScopeIds?.length).length ?? 0;
+      setLocalCounts({ productCount, intervalCount });
+      const localHasData = Boolean(local && (local.products.length > 0 || local.intervals.length > 0 || local.candidates.length > 0));
+      if (latest.existing?.hasExisting || localHasData) setWholeLiveDialog('existing');
+      else setWholeLiveDialog('fresh');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWholeLiveChecking(false);
+    }
+  }, [projectId, acceptWholeLive, pauseWholeLive, startWholeLiveMode, wholeLive?.status, wholeLiveChecking, wholeLiveStarting]);
+  const existingCounts = React.useMemo(() => {
+    const ex = wholeLive?.existing;
+    return {
+      transcriptCount: ex?.transcriptCount ?? 0,
+      productCount: Math.max(ex?.productCount ?? 0, localCounts.productCount),
+      intervalCount: Math.max(ex?.intervalCount ?? 0, localCounts.intervalCount),
+      analyzedIntervalCount: ex?.analyzedIntervalCount ?? 0,
+      planCount: ex?.planCount ?? 0,
+    };
+  }, [wholeLive?.existing, localCounts]);
   const onExportStable = React.useCallback((options: StructureBatchExportOptions) => exportRef.current(options), []);
   const bridgeOrdinals = React.useMemo(() => {
     if (!selectedIds.length) return null;
@@ -403,7 +508,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     registerSave, registerProductRefresh, onReturnToProject: onReturnStable, onAnalysisUpdated: onAnalysisUpdatedStable,
     draftLabel, batchExport,
   }), [projectId, scope, rightWidth, preview, previewRequest, folder, onScope, onComposeStable, closePreview, showPlans, registerSave, registerProductRefresh, onReturnStable, onAnalysisUpdatedStable, draftLabel, batchExport]);
-  return <div data-active-structure-draft={active} inert={!!confirmation}>
+  return <div data-active-structure-draft={active} inert={Boolean(confirmation || wholeLiveDialog)}>
     {workspace && <div inert={switching} aria-busy={switching}><ProjectView key={active} projectId={active} onProject={onProjectStable} onLeave={onLeaveStable} structure={bridge} /></div>}
     {!workspace && <div className="p-6 text-[13px]">正在读取工程与个人草稿…</div>}
     <aside aria-label={localPlans ? '本机结构方案' : '公共结构方案'} className={`fixed z-40 flex flex-col rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] text-[var(--text)] shadow-lg transition-all duration-200 ${plansVisible ? 'opacity-100' : 'pointer-events-none translate-x-4 opacity-0'}`} style={{ top: 40, right: 8, bottom: 8, width: 334 }} aria-hidden={!plansVisible} inert={!plansVisible}>
@@ -427,6 +532,35 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           {plans?.status === 'publish-pending' && <p className="mt-2 text-[var(--warn)]">本机结果已保留，公共保存尚未完成；补存只保存已有结果</p>}
           {plans?.status === 'publish-pending' && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, token = ++generation.current; setWorking(true); try { await api.publishStructurePlans(projectId, selected.sourceId, plans.taskKey!); if (token === generation.current) await refreshPlans(selected); } catch (e) { if (token === generation.current) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>补存已有公共结果</button>}
         </>}
+        {wholeLive?.status === 'running' ? (
+          <button
+            type="button"
+            disabled={wholeLivePausing || Boolean(wholeLive.pauseRequested)}
+            onClick={() => void pauseWholeLive()}
+            className={`${button} mt-2 w-full`}
+          >
+            {(wholeLivePausing || wholeLive.pauseRequested) ? '正在暂停…' : '暂停分析'}
+          </button>
+        ) : (wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? (
+          <button
+            type="button"
+            disabled={wholeLiveStarting}
+            onClick={() => void startWholeLiveMode('resume')}
+            className={`${button} mt-2 w-full border-[var(--accent)]/40 bg-[var(--accent)]/12 text-[var(--accent)]`}
+          >
+            {wholeLiveStarting ? '正在继续…' : '继续分析'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={wholeLiveChecking || wholeLiveStarting}
+            onClick={() => void handleWholeLiveClick()}
+            className={`${button} mt-2 w-full`}
+          >
+            {wholeLiveChecking ? '检测中…' : '整场分析'}
+          </button>
+        )}
+        {wholeLiveNotice && <p role="status" className="mt-2 text-[var(--text-muted)]">{wholeLiveNotice}</p>}
         {error && <p role="alert" className="mt-2 text-[var(--warn)]">{error}</p>}
         {(error || ['failed', 'unavailable', 'publish-pending'].includes(plans?.status ?? '')) && <button className={`${button} mt-2`} onClick={() => requestFeedback([error || '结构方案未完成', ...(plans?.issues ?? []).map(issue => issue.message)].join('\n'), 'structure')}>反馈问题</button>}
         {scope && <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
@@ -480,5 +614,70 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     </aside>
     {!plansVisible && !host?.open && <button className={`${button} fixed right-3 top-10 z-50 bg-[var(--surface)]`} onClick={showPlans}><ListVideo size={14} className="mr-1 inline" />{planTitle}</button>}
     {confirmation && <StructureComposeConfirmation {...confirmation} onConfirm={() => void confirmComposition()} onClose={() => setConfirmation(null)} />}
+    {wholeLiveDialog === 'existing' && createPortal(
+      <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="已有分析成果保护" onClick={() => setWholeLiveDialog(null)}>
+        <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={e => e.stopPropagation()}>
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <h2 className="text-[14px] font-semibold">检测到当前工程已有分析成果</h2>
+            <button type="button" aria-label="关闭" onClick={() => setWholeLiveDialog(null)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+          </div>
+          <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+            <p>为防止误触覆盖或重复扣费，请选择处理方式：</p>
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[11.5px] tabular-nums text-[var(--text)]">
+              转写字幕 {existingCounts.transcriptCount} 份 · 已识别商品 {existingCounts.productCount} 个 · 讲解段 {existingCounts.intervalCount} 段（已分析 {existingCounts.analyzedIntervalCount} 段）· 已有方案 {existingCounts.planCount} 条
+            </div>
+          </div>
+          <div className="mt-4 flex flex-col gap-2">
+            <button type="button" disabled={wholeLiveStarting} onClick={() => void startWholeLiveMode('resume')} className="inline-flex h-8 w-full items-center justify-center rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--accent-text,#fff)] hover:brightness-110 disabled:opacity-60">
+              从断点续跑 / 补全缺失项
+            </button>
+            <button type="button" disabled={wholeLiveStarting} onClick={() => setWholeLiveDialog('confirm-reset')} className="inline-flex h-8 w-full items-center justify-center rounded-lg border border-[var(--warn)]/50 px-3 text-[12px] font-medium text-[var(--warn)] hover:bg-[var(--warn)]/10 disabled:opacity-60">
+              全部清空重新分析
+            </button>
+            <button type="button" onClick={() => setWholeLiveDialog(null)} className="inline-flex h-8 w-full items-center justify-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
+              取消
+            </button>
+          </div>
+        </div>
+      </div>,
+      document.body,
+    )}
+    {wholeLiveDialog === 'confirm-reset' && createPortal(
+      <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="二次确认清空重新分析" onClick={() => setWholeLiveDialog(null)}>
+        <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={e => e.stopPropagation()}>
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <h2 className="text-[14px] font-semibold text-[var(--warn)]">二次确认：全部清空重新分析</h2>
+            <button type="button" aria-label="关闭" onClick={() => setWholeLiveDialog(null)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+          </div>
+          <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+            <p>将清空当前工程已有的<strong className="font-medium text-[var(--text)]">转写字幕、已识别商品、话术分析与拼接方案</strong>，并从头重新执行分析（会重新产生模型调用与费用；原始视频文件会保留）。</p>
+          </div>
+          <div className="mt-4 flex items-center justify-end gap-2">
+            <button type="button" disabled={wholeLiveStarting} onClick={() => setWholeLiveDialog('existing')} className="inline-flex h-8 items-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">返回上一步</button>
+            <button type="button" disabled={wholeLiveStarting} onClick={() => void startWholeLiveMode('reset', true)} className="inline-flex h-8 items-center rounded-lg bg-[var(--warn)] px-3 text-[12px] font-medium text-white hover:brightness-110 disabled:opacity-60">{wholeLiveStarting ? '正在清空…' : '确认清空并重新分析'}</button>
+          </div>
+        </div>
+      </div>,
+      document.body,
+    )}
+    {wholeLiveDialog === 'fresh' && createPortal(
+      <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="确认开始整场分析" onClick={() => setWholeLiveDialog(null)}>
+        <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={e => e.stopPropagation()}>
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <h2 className="text-[14px] font-semibold">确认开始整场分析</h2>
+            <button type="button" aria-label="关闭" onClick={() => setWholeLiveDialog(null)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+          </div>
+          <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+            <p>将按顺序执行：<strong className="font-medium text-[var(--text)]">转写 → 拆品 → 并发话术分析 → 逐品拼结构</strong>。</p>
+            <p>过程中可随时点击「暂停分析」，完成后<strong className="font-medium text-[var(--text)]">不会自动导出</strong>视频或剪映草稿。</p>
+          </div>
+          <div className="mt-4 flex items-center justify-end gap-2">
+            <button type="button" disabled={wholeLiveStarting} onClick={() => setWholeLiveDialog(null)} className="inline-flex h-8 items-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">取消</button>
+            <button type="button" disabled={wholeLiveStarting} onClick={() => void startWholeLiveMode('fresh')} className="inline-flex h-8 items-center rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--accent-text,#fff)] hover:brightness-110 disabled:opacity-60">{wholeLiveStarting ? '正在启动…' : '确认开始'}</button>
+          </div>
+        </div>
+      </div>,
+      document.body,
+    )}
   </div>;
 }

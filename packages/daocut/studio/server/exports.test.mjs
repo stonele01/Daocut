@@ -452,7 +452,7 @@ test('several exports at once, into a folder of the person\'s; one wrong ask que
   const exports = createExports();
   const folder = join(scratch, 'Mine', 'Deliveries');
   const jobs = exports.startAll(project('Batch'), { folder, jobs: [{ kind: 'audio', format: 'wav', label: 'Full mix' }, { kind: 'poster', at: 0.1 }] });
-  assert.deepEqual(jobs.map((j) => [j.label, j.status]), [['Full mix', 'waiting'], ['', 'waiting']]);
+  assert.deepEqual(jobs.map((j) => [j.label, j.status]), [['Full mix', 'running'], ['', 'waiting']]);
   const [mix, poster] = await Promise.all(jobs.map((job) => ended(exports, job)));
   assert.deepEqual([mix.status, poster.status], ['done', 'done']);
   assert.ok(mix.finishedAt <= poster.startedAt, 'one at a time, in the order asked');

@@ -302,6 +302,7 @@ export const api = {
   sharedMediaProject: (libraryId: string, videoPath: string, requestId: string) => call<{ project: Project; asset: string; source: Omit<SharedMediaSource, 'status'>; sharedRead?: SharedProjectOpen }>('shared-media/projects', { method: 'POST', json: { libraryId, videoPath, requestId } }),
   sharedProjectOpen: (projectId: string) => call<{ sharedRead: SharedProjectOpen | null }>(`${p(projectId)}/product-workflow/shared-open`),
   resumeSharedAnalyses: (projectId: string, sourceId: string) => call<SharedProjectOpen & { skippedRecords: number; failedRecords: number }>(`${p(projectId)}/product-workflow/resume-shared`, { method: 'POST', json: { sourceId, confirmed: true } }),
+  resumeSharedProgress: (projectId: string, sourceId: string) => call<{ active: boolean; phase: string | null; done: number; total: number }>(`${p(projectId)}/product-workflow/resume-shared/progress?sourceId=${encodeURIComponent(sourceId)}`),
   sharedMediaAdd: (projectId: string, libraryId: string, folder: string, videoPaths: string[]) => call<{ assets: string[] }>(`${p(projectId)}/shared-media/add`, { method: 'POST', json: { libraryId, folder, videoPaths } }),
   associateSharedMediaLibrary: (projectId: string, libraryId: string, root: string) => call<{ library: SharedMediaLibrary }>(`${p(projectId)}/shared-media/associate`, { method: 'POST', json: { libraryId, root } }).then((r) => r.library),
   rename: (id: string, name: string) => call<{ project: Project }>(p(id), { method: 'PATCH', json: { name } }).then((r) => {

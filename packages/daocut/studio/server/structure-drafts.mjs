@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { filmHtml } from '../../src/film-doc.mjs';
-import { mediaContentHash } from '../../src/shared-media-reference.mjs';
+import { mediaEditingIdentity } from '../../src/shared-media-reference.mjs';
 import { readable } from './files.mjs';
 import { readProjectFilm } from './film.mjs';
 import { readSubtitleStyle, writeSubtitleStyle } from './captions.mjs';
@@ -49,20 +49,29 @@ export async function listStructureDrafts(parentRoot) {
 
 /** Compare private work while an asynchronous shared import is in progress. */
 export async function structureDraftPrivateState(parentRoot) {
-  const base = join(parentRoot, STRUCTURE_DRAFTS_DIR), result = [];
+  const base = join(parentRoot, STRUCTURE_DRAFTS_DIR);
   const entries = await readdir(base, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const drafts = entries.filter(item => item.isDirectory() && /^[a-f0-9]{24}$/.test(item.name)).sort((a, b) => a.name.localeCompare(b.name));
   const smallState = new Set(['settings.json', 'subtitles.json', 'markers.json', 'product-analysis.json', 'source-takes.json', 'structure-draft.json']);
-  async function walk(root, prefix = '') {
+  async function walk(root, prefix, out) {
     for (const item of await readdir(root, { withFileTypes: true })) {
       const rel = prefix ? `${prefix}/${item.name}` : item.name;
       if (item.isSymbolicLink()) fail('结构草稿不能通过链接保存个人修改');
       if (prefix.endsWith('/.film') && !smallState.has(item.name)) continue;
-      if (item.isDirectory()) { if (item.name === '.film' || item.name === 'assets' || prefix.includes('/assets')) await walk(join(root, item.name), rel); }
-      else if (item.isFile() && (item.name === 'film.html' || /\.(json|vtt)$/i.test(item.name))) result.push([rel, digest(await readFile(join(root, item.name), 'utf8'))]);
+      if (item.isDirectory()) { if (item.name === '.film' || item.name === 'assets' || prefix.includes('/assets')) await walk(join(root, item.name), rel, out); }
+      else if (item.isFile() && (item.name === 'film.html' || /\.(json|vtt)$/i.test(item.name))) out.push([rel, digest(await readFile(join(root, item.name), 'utf8'))]);
     }
   }
-  for (const entry of entries.filter(item => item.isDirectory() && /^[a-f0-9]{24}$/.test(item.name))) await walk(join(base, entry.name), entry.name);
-  return result.sort((a, b) => a[0].localeCompare(b[0]));
+  const perDraft = new Array(drafts.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(4, drafts.length) }, async () => {
+    while (cursor < drafts.length) {
+      const index = cursor++, entry = drafts[index], out = [];
+      await walk(join(base, entry.name), entry.name, out);
+      perDraft[index] = out;
+    }
+  }));
+  return perDraft.flat().sort((a, b) => a[0].localeCompare(b[0]));
 }
 
 /** Restore child identities only after project-backup has verified all source bytes. */
@@ -178,7 +187,7 @@ async function create(parentRoot, parentProjectId, plan) {
   const parentManifest = await sharedMediaManifest(parent), shared = parentManifest.items[source.assetPath];
   const record = shared?.mode === 'reference' ? structuredClone(shared) : {
     libraryId: `project-${digest(parentProjectId).slice(0, 24)}`, libraryName: '个人工程原片', relativePath: source.assetPath,
-    mode: 'project-reference', parentProjectId, parentAssetPath: source.assetPath, size: info.size, mtimeMs: info.mtimeMs, sha256: await mediaContentHash(sourcePath),
+    mode: 'project-reference', parentProjectId, parentAssetPath: source.assetPath, size: info.size, mtimeMs: info.mtimeMs, ...(await mediaEditingIdentity(sourcePath)),
   };
   await writeFile(join(stage, 'assets/.daocut-source-media.json'), JSON.stringify({ version: 1, items: { [source.assetPath]: record } }, null, 2));
   for (const rel of ['.film/settings.json', '.film/subtitles.json', '.film/markers.json', '.film/product-analysis.json', '.film/source-takes.json']) await copySmallFile(parent, stage, rel);

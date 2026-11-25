@@ -6,8 +6,10 @@ import { spawn } from 'node:child_process';
 import { cpus } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { clipSpan, kindOf, filmHtml, readFilmFile } from '../../src/film-doc.mjs';
+import { broken, encoders, hardwareEncoder, hardwareOptions } from '../../src/encoders.mjs';
 import { kill as killProcess } from '../../src/shared.mjs';
 import { mediaContentHash, SAMPLED_MEDIA_IDENTITY } from '../../src/shared-media-reference.mjs';
+import { verifySourceIdentity } from './export-source-guard.mjs';
 import { probeSource } from './nle.mjs';
 import { clipCues } from './captions.mjs';
 import { parseVtt, transcriptPath, translationsOf, vttOf } from './transcripts.mjs';
@@ -40,14 +42,24 @@ const abortError = () => Object.assign(new Error('已取消'), { name: 'AbortErr
 const checkAborted = signal => { if (signal?.aborted) throw abortError(); };
 
 async function checkSource(source, verifiedSources) {
-  if (!sameSource(await fs.stat(source.sourcePath), source.identity)) throw error('原片在排队期间发生变化，请重新选择方案导出');
+  const info = await fs.stat(source.sourcePath);
+  if (!sameSource(info, source.identity)) throw error('原片在排队期间发生变化，请重新选择方案导出');
   const verify = async () => {
     if (await mediaContentHash(source.sourcePath, { identityKind: SAMPLED_MEDIA_IDENTITY }) !== source.captureHash) throw error('原片内容已变化，未导出其他版本');
-    // Old project references use a full digest. Reuse its verified cache, but never treat it as a sampled digest.
-    if (source.sha256 && !source.identityKind && await mediaContentHash(source.sourcePath) !== source.sha256) throw error('原片内容与保存的身份不一致');
+    // Old project references use a full digest. Reuse its verified cache or size+sampled binding without streaming multi-hour files.
+    if (source.sha256 && !source.identityKind) {
+      try {
+        await verifySourceIdentity(source.sourcePath, source.sha256, undefined, info, source.identity?.size, {
+          allowSampledBinding: source.mode !== 'verified-copy',
+          mismatchMessage: '原片内容与保存的身份不一致',
+        });
+      } catch (err) {
+        throw error(err instanceof Error ? err.message : String(err));
+      }
+    }
   };
   if (!verifiedSources) { await verify(); return; }
-  const key = JSON.stringify([source.sourcePath, source.identity, source.captureHash, source.sha256 ?? null, source.identityKind ?? null]);
+  const key = JSON.stringify([source.sourcePath, source.identity, source.captureHash, source.sha256 ?? null, source.identityKind ?? null, source.mode !== 'verified-copy']);
   let pending = verifiedSources.get(key);
   if (!pending) {
     pending = verify();
@@ -57,9 +69,27 @@ async function checkSource(source, verifiedSources) {
   await pending;
 }
 
-async function encode(source, range, facts, part, preroll, { signal, encodeTimeoutMs } = {}) {
+/** @param {any} facts @param {{ exclude?: string[] }} [options] @returns {Promise<string | null>} */
+export async function chooseHardwareEncoder(facts, { exclude = [] } = {}) {
+  if (!facts?.hasVideo || (facts.w ?? 0) < 256 || (facts.h ?? 0) < 256) return null;
+  const have = new Set(await encoders());
+  for (const name of exclude) have.delete(name);
+  return hardwareEncoder('h264', have);
+}
+
+async function encode(source, range, facts, part, preroll, { signal, encodeTimeoutMs, videoEncoder = null, faststart = true } = {}) {
   checkAborted(signal);
-  const video = facts.hasVideo ? ['-map', '0:v:0', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-threads', '2', '-fps_mode', 'passthrough'] : ['-vn'];
+  const fps = facts.fps || 30;
+  const bits = Math.max(6_000_000, Math.min(24_000_000, Math.round((facts.w || 1080) * (facts.h || 1920) * fps * 0.22)));
+  const video = facts.hasVideo
+    ? [
+      '-map', '0:v:0',
+      ...(videoEncoder
+        ? hardwareOptions(videoEncoder, bits, { gop: Math.max(15, Math.round(fps * 2)), forcedIdr: true })
+        : ['-c:v', 'libx264', '-preset', 'superfast', '-crf', '18', '-threads', '2']),
+      '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough',
+    ]
+    : ['-vn'];
   const audio = facts.hasAudio ? ['-map', '0:a:0', '-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac', '-b:a', '192k'] : ['-an'];
   const timeoutMs = Number.isFinite(encodeTimeoutMs) && encodeTimeoutMs > 0
     ? encodeTimeoutMs
@@ -68,7 +98,7 @@ async function encode(source, range, facts, part, preroll, { signal, encodeTimeo
     const seek = Math.max(0, range.from - preroll);
     const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', '-v', 'error', '-y', ...(seek > 0 ? ['-ss', String(seek)] : []), '-i', source.sourcePath,
       ...(range.from > seek ? ['-ss', String(range.from - seek)] : []),
-      '-t', String(range.to - range.from), ...video, ...audio, '-sn', '-dn', '-movflags', '+faststart', part], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      '-t', String(range.to - range.from), ...video, ...audio, '-sn', '-dn', ...(faststart ? ['-movflags', '+faststart'] : []), part], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     let message = '', settled = false, timedOut = false, aborted = false;
     const finish = (fn, arg) => {
       if (settled) return;
@@ -95,7 +125,7 @@ async function encode(source, range, facts, part, preroll, { signal, encodeTimeo
       if (aborted) return finish(reject, abortError());
       if (timedOut) return finish(reject, error('选段编码超时，已中止 ffmpeg；请检查原片是否损坏或网络盘读取卡顿后重试'));
       if (code === 0) return finish(done);
-      return finish(reject, Object.assign(error(`选段保存失败：${message.trim() || `ffmpeg ${code}`}`), /space left|disk.*full/i.test(message) ? { code: 'ENOSPC' } : {}));
+      return finish(reject, Object.assign(error(`选段保存失败：${message.trim() || `ffmpeg ${code}`}`), /space left|disk.*full/i.test(message) ? { code: 'ENOSPC' } : {}, { isFfmpegFailure: true }));
     });
   });
 }
@@ -106,17 +136,37 @@ function coversRange(actual, duration, fps) {
     actual.trackTimes.every(track => Math.abs(track.start) <= tolerance && Math.abs(track.start + track.duration - duration) <= tolerance);
 }
 
-async function encodeVerifiedRange(source, range, facts, part, options = {}) {
+export async function encodeVerifiedRange(source, range, facts, part, options = {}) {
   const duration = range.to - range.from;
   // Transport streams may seek to an inter frame. Decode ahead of the cut to obtain its references.
-  const windows = facts.formatName === 'mpegts' ? [10, 60] : [0, 10, 60];
+  const windows = facts.formatName === 'mpegts' ? [4, 15, 60] : [0, 10, 60];
+  let hw = options.hardware === false ? null : await chooseHardwareEncoder(facts, { exclude: options.excludeEncoders });
   let actual;
+  const runAndProbe = async (preroll, videoEncoder) => {
+    await encode(source, range, facts, part, preroll, { ...options, videoEncoder });
+    const probed = await probeSource(part, true, { signal: options.signal });
+    checkAborted(options.signal);
+    return probed;
+  };
   for (const preroll of new Set(windows.map(seconds => Math.min(range.from, seconds)))) {
     checkAborted(options.signal);
-    await encode(source, range, facts, part, preroll, options);
-    actual = await probeSource(part, true, { signal: options.signal });
-    checkAborted(options.signal);
-    if (actual.hasVideo === facts.hasVideo && actual.hasAudio === facts.hasAudio && coversRange(actual, duration, facts.fps)) return;
+    if (hw) {
+      try {
+        actual = await runAndProbe(preroll, hw);
+        if (actual.hasVideo === facts.hasVideo && actual.hasAudio === facts.hasAudio && coversRange(actual, duration, facts.fps)) return actual;
+        broken(hw);
+        hw = null;
+        actual = await runAndProbe(preroll, null);
+      } catch (err) {
+        if (!err?.isFfmpegFailure || options.signal?.aborted || err?.code === 'ENOSPC') throw err;
+        broken(hw);
+        hw = null;
+        actual = await runAndProbe(preroll, null);
+      }
+    } else {
+      actual = await runAndProbe(preroll, null);
+    }
+    if (actual.hasVideo === facts.hasVideo && actual.hasAudio === facts.hasAudio && coversRange(actual, duration, facts.fps)) return actual;
   }
   const tracks = actual?.trackTimes?.map(t => `${t.kind === 'video' ? '视频' : '音频'} ${t.start.toFixed(3)}–${(t.start + t.duration).toFixed(3)} 秒`).join('，') || '未读到音视频轨';
   throw error(`${source.assetPath}（${range.from}–${range.to} 秒）选段时长或音画轨道不符：预期 ${duration.toFixed(3)} 秒，实际${tracks}`);

@@ -55,16 +55,16 @@ const HARDWARE = /** @type {Record<string, Partial<Record<ChipCodec, string[]>>>
  * A hardware H.264 or HEVC encoder's options at a bitrate (they take no quality number that means the same on every
  * chip): peaks allowed at half again, for cuts and screen text. `gop`: frames from one key frame to the next (left
  * to itself, the Mac's puts one every 12 frames, and a bitrate spent on key frames is lost to the picture).
- * @param {string} encoder @param {number} bits a second @param {{ gop?: number }} [options]
+ * @param {string} encoder @param {number} bits a second @param {{ gop?: number, forcedIdr?: boolean }} [options]
  */
-export function hardwareOptions(encoder, bits, { gop } = {}) {
+export function hardwareOptions(encoder, bits, { gop, forcedIdr = false } = {}) {
   const k = (/** @type {number} */ n) => `${Math.round(n / 1000)}k`;
   const rate = ['-b:v', k(bits), '-maxrate', k(bits * 1.5), '-bufsize', k(bits * 2)];
   const hevc = encoder.startsWith('hevc_');
   const tag = [...(hevc ? ['-tag:v', 'hvc1'] : []), ...(gop ? ['-g', String(Math.max(1, Math.round(gop)))] : [])];
   switch (encoder.slice(encoder.indexOf('_') + 1)) {
     case 'videotoolbox': return ['-c:v', encoder, ...(hevc ? [] : ['-profile:v', 'high']), '-b:v', k(bits), ...tag];
-    case 'nvenc': return ['-c:v', encoder, '-preset', 'p5', '-rc', 'vbr', ...rate, ...tag];
+    case 'nvenc': return ['-c:v', encoder, '-preset', 'p5', '-rc', 'vbr', ...(forcedIdr ? ['-forced-idr', '1'] : []), ...rate, ...tag];
     case 'qsv': return ['-c:v', encoder, '-preset', 'medium', ...rate, ...tag];
     case 'amf': return ['-c:v', encoder, '-quality', 'quality', '-rc', 'vbr_peak', ...rate, ...tag];
     /* the chip's own encoder, never Windows' software one (x264 is better at that) */
