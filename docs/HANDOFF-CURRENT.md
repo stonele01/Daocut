@@ -15,9 +15,14 @@
   - `npx pnpm@9.15.9 typecheck`：退出码 `0`
   - 清理 `dist` 后 `npx pnpm@9.15.9 build`：退出码 `0`
   - 末次代码与测试改动后串行运行 11 组导出与核心回归套件（`structure-export-media`、`structure-export-snapshot`、`structure-export-hang`、`structure-batch-exports`、`structure-speed-export-integration`、`structure-version-workspace-exports`、`production-0286-fixes`、`milestone1-whole-live`、`acceptance-1123`、`acceptance-1123-browser`、`structure-batch-ui-browser`）：**81/81 通过，0 失败**（`structure-export-hang.test.mjs` 修复自身测试缓存复用顺序后单独重跑 **5/5 通过**）。
-- **重建 Windows NSIS 安装包**：
+- **重建 Windows NSIS 安装包与公司通道正式发布**：
+  - **已发布代码提交**：`79ab9d11bbb2c49f4c143af1f87e9d598e0bd3f5`（分支 `feat/whole-live-pipeline-0.2.91`）
   - **安装包完整路径**：`D:\CodexWork\Daocut\.feat-0291\apps\desktop\.release\win-x64\out-1795538732099\Daocut-Setup-0.2.91-x64.exe`
-  - **大小 / SHA-256**：`279535488` 字节 / `1CB0FE018B89C4E38D903598EB8E5C0119CF6A5C816787B38FE4C7A25F05A3EF`
+  - **大小 / SHA-256 / SHA-512**：`279535488` 字节 / `1CB0FE018B89C4E38D903598EB8E5C0119CF6A5C816787B38FE4C7A25F05A3EF` / `aV1AXiK4Bm27La+AOdcP7voTKeyJ9jJ3pPffy96+6eVt4UqJv3w+YCw0giWLfHgK1VMyApQQ2rUsaOTuB/0w6w==`
+  - **原更新清单备份**：发布前已备份 `0.2.89` 的 `latest.yml` 至 `D:\CodexWork\Daocut\.feat-0291\.tmp\release-0291\latest.yml.before-0.2.91.bak`（原 `sha512: zKpQmNLltaXU9mvQ49bLMkFm8QaQfrL717BcTpq7sXJwOdAD4A9utnUMr6QwEZRq2o4+CvoF4iqzgp16OyeubQ==`、`size: 275322610`）。
+  - **公司通道发布与实时 HTTPS 核验**：
+    - 执行 `node apps/desktop/scripts/publish-lan-update.mjs --from=D:\CodexWork\Daocut\.feat-0291\apps\desktop\.release\win-x64\out-1795538732099 --data-dir=D:\Daocut\CompanyData`（退出码 `0`），推送 `Daocut-Setup-0.2.91-x64.exe`、`Daocut-Setup-0.2.91-x64.exe.blockmap` 与 `latest.yml` 至 `D:\Daocut\CompanyData\updates\win\x64`。
+    - 实时 HTTPS 核验 `https://192.168.10.32:4715/updates/win/x64`：`GET latest.yml` 返回 `200`（`version: 0.2.91`、`size: 279535488`，与本地 `latest.yml` 逐字节一致）；`HEAD Daocut-Setup-0.2.91-x64.exe` 返回 `200`（`content-length: 279535488`）；`GET Range: bytes=0-1023` 返回 `206`（`1024` 字节）；`HEAD Daocut-Setup-0.2.91-x64.exe.blockmap` 返回 `200`（`content-length: 292088`）。
   - **解包校验**：已通过 `7za.exe` 解包校验 `resources/company-profile.json`（`https://192.168.10.32:4715`）、`product.json`（`company.required: true`、`desktop.updates: "https://192.168.10.32:4715/updates"`）、`app-update.yml`，并对解包后的 `studio/ui/dist` 通过 `acceptance-1123-browser.test.mjs` 验证通过。
 
 ---
