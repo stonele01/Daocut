@@ -37,7 +37,7 @@ export function createStudioAnalysisBridge({ send, subscribe, timeoutMs = 310000
   return request => new Promise((resolve, reject) => {
     const id = String(++sequence);
     const visual = request.operation === 'execute-visual' || request.operation === 'public-visual-config';
-    const wait = request.operation === 'public-config' || request.operation === 'public-visual-config' || request.operation === 'company-asr-settings' ? Math.min(timeoutMs, 15000) : visual ? visualTimeoutMs : timeoutMs;
+    const wait = request.operation === 'public-config' || request.operation === 'public-visual-config' || request.operation === 'company-asr-settings' || request.operation === 'company-user' ? Math.min(timeoutMs, 15000) : visual ? visualTimeoutMs : timeoutMs;
     const timer = setTimeout(() => { pending.delete(id); reject(Object.assign(new Error(`${visual ? '画面' : '文字'}服务响应超时，请核查后明确重试；不会自动重发`), { code: 'MODEL_TIMEOUT' })); }, wait);
     pending.set(id, { resolve, reject, timer });
     try { send({ type: 'analysis-request', id, request }); }

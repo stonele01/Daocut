@@ -9,13 +9,22 @@ export function toggleStructurePlan(selected: ReadonlySet<string>, id: string): 
 export function selectedStructurePlanIds(plans: readonly { id: string }[], selected: ReadonlySet<string>): string[] {
   return plans.filter(plan => selected.has(plan.id)).map(plan => plan.id);
 }
+import type { StructurePlanExportSummary } from './structure-workspace';
+
+export interface StructureExportedPlanItem {
+  planId: string;
+  ordinal: number;
+  summary: StructurePlanExportSummary;
+}
 export interface StructureBatchExportSelection {
   projectId: string;
   title: string;
   ordinals: number[];
-  onExport: (options: StructureBatchExportOptions) => Promise<void>;
+  selectedPlanIds?: string[];
+  exportedPlans?: StructureExportedPlanItem[];
+  onExport: (options: StructureBatchExportOptions, overridePlanIds?: string[]) => Promise<void>;
 }
-export interface StructureBatchExportOptions { name: string; folder: string; destination: 'jianying' | 'folder'; mode?: 'separate' | 'combined' }
+export interface StructureBatchExportOptions { name: string; folder: string; destination: 'jianying' | 'folder'; mode?: 'separate' | 'combined'; exporterName?: string; exporterAccount?: string }
 export interface StructureExportItem {
   id: string; planId: string; label: string; exportName?: string; origin?: 'private' | 'public' | 'mixed'; revision?: string;
   status: 'preparing' | 'waiting' | 'running' | 'done' | 'failed' | 'interrupted' | 'cancelled';

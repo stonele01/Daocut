@@ -6,6 +6,7 @@ import { openProject } from './projects.mjs';
 import { HttpError, json, readJson } from './http.mjs';
 import { isSavedStructurePlanUsable } from './structure-plan-availability.mjs';
 import { readProductAnalysis } from './product-analysis.mjs';
+import { readExportHistory, summarizeExportHistory } from './structure-export-history.mjs';
 
 export function createStructureWorkspace({ plans, batches, exports: directExports, readAnalysis = readProductAnalysis, register = openProject }) {
   const assertOwner = async project => { if (await structureDraftContext(project.path)) throw new HttpError(409, '请从原工程打开公共方案'); };
@@ -137,7 +138,16 @@ export function createStructureWorkspace({ plans, batches, exports: directExport
     else if (req.method === 'GET' && rest === 'structure-workspace') body = await read(project);
     else if (req.method === 'POST' && rest === 'structure-workspace/select') body = await select(project, (await readJson(req)).projectId);
     else if (req.method === 'POST' && rest === 'structure-drafts') body = await edit(project, await readJson(req));
-    else if (req.method === 'GET' && rest === 'structure-plans') { await assertOwner(project); body = await plans.status(project.path, query); }
+    else if (req.method === 'GET' && rest === 'structure-plans') {
+      await assertOwner(project);
+      const state = await plans.status(project.path, query);
+      const historyDoc = await readExportHistory(project.path);
+      body = { ...state, exportHistory: summarizeExportHistory(historyDoc, (state.plans ?? []).map(plan => plan.id)) };
+    }
+    else if (req.method === 'GET' && rest === 'structure-export-history') {
+      await assertOwner(project);
+      body = { history: summarizeExportHistory(await readExportHistory(project.path)) };
+    }
     else if (req.method === 'POST' && rest === 'structure-plans/generate') { await assertOwner(project); await authorize(); body = await plans.generate(project.path, await readJson(req)); }
     else if (req.method === 'POST' && rest === 'structure-plans/retry') { await assertOwner(project); await authorize(); body = await plans.retry(project.path, await readJson(req)); }
     else if (req.method === 'POST' && rest === 'structure-plans/recover') { await assertOwner(project); body = await plans.recover(project.path, await readJson(req)); }

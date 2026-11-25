@@ -1,10 +1,10 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUpRight, ChevronDown, ListVideo, Play, X } from 'lucide-react';
-import { api, ApiError } from '@/api';
+import { api, ApiError, projectEvents } from '@/api';
 import { requestFeedback } from '@/lib/feedback-request';
-import { useHostPanel } from '@/lib/host';
-import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type StructurePlan, type StructurePlansState, type StructureScope, type StructureWorkspaceState, type WholeLiveProgress } from '@/lib/structure-workspace';
+import { studioHost, useHostPanel, type HostCompanyUser } from '@/lib/host';
+import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type StructurePlan, type StructurePlanExportSummary, type StructurePlansState, type StructureScope, type StructureWorkspaceState, type WholeLiveProgress } from '@/lib/structure-workspace';
 import { readProductAnalysis, sourceTime } from '@/lib/product-analysis';
 import { structureDraftLabel, structurePlanCard } from '@/lib/structure-plan-card';
 import { ProjectView } from './ProjectView';
@@ -25,6 +25,12 @@ export interface StructureEditorBridge {
 }
 const button = 'rounded border border-[var(--border)] px-2 py-1 text-[12px] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40';
 const scopeKey = (scope: StructureScope | null) => scope ? `${scope.sourceId}:${scope.productId}:${scope.intervalId}:${scope.startMs ?? ''}:${scope.endMs ?? ''}` : '';
+const formatExportTime = (iso: string) => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
 const planPollKey = (state: StructurePlansState | null) => state ? JSON.stringify([
   state.status, state.version, state.currentRulesVersion, state.taskKey, state.complete, state.recoverable, state.retryable, state.canContinue,
   state.savedVersions?.map(item => `${item.version}:${item.taskKey}`),
@@ -69,8 +75,16 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     const version = next.version ?? requestedVersion;
     if (currentRules.current !== version) { setPreview(null); setOpeningTypeFilter(''); }
     currentRules.current = version; setRulesVersion(version);
+    if (next.exportHistory) {
+      setExportHistory(previous => {
+        const merged = { ...previous, ...next.exportHistory };
+        return JSON.stringify(previous) === JSON.stringify(merged) ? previous : merged;
+      });
+    }
     setPlans(previous => planPollKey(previous) === planPollKey(next) ? previous : next);
   }, []);
+  const [exportHistory, setExportHistory] = React.useState<Record<string, StructurePlanExportSummary>>({});
+  const [companyUser, setCompanyUser] = React.useState<HostCompanyUser | null>(null);
   const [folder, setFolder] = React.useState('');
   const [projectTitle, setProjectTitle] = React.useState('结构视频');
   const [error, setError] = React.useState(''), [working, setWorking] = React.useState(false), [switching, setSwitching] = React.useState(false);
@@ -111,6 +125,34 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   }, []);
   const isSelectionChanged = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 409 && e.body?.code === 'STRUCTURE_SELECTION_CHANGED';
   const showPlans = React.useCallback(() => { hostSet.current?.(false); setPlansOpen(true); }, []);
+  const refreshExportHistory = React.useCallback(async () => {
+    try {
+      const { history } = await api.structureExportHistory(projectId);
+      setExportHistory(previous => JSON.stringify(previous) === JSON.stringify(history) ? previous : history);
+    } catch { /* ignore transient refresh errors */ }
+  }, [projectId]);
+  React.useEffect(() => {
+    setExportHistory({});
+    void refreshExportHistory();
+    const stopEvents = projectEvents(projectId, event => {
+      if (event.type === 'structure-export-history') void refreshExportHistory();
+    });
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshExportHistory();
+    }, 15_000);
+    return () => { stopEvents(); window.clearInterval(timer); };
+  }, [projectId, refreshExportHistory]);
+  React.useEffect(() => {
+    if (batchRevision > 0) void refreshExportHistory();
+  }, [batchRevision, refreshExportHistory]);
+  React.useEffect(() => {
+    const company = studioHost?.company;
+    if (!company) return;
+    let alive = true;
+    void company.state().then(s => { if (alive) setCompanyUser(s.status === 'signed-in' ? s.user ?? null : null); }).catch(() => {});
+    const unsub = company.onChange(s => { if (alive) setCompanyUser(s.status === 'signed-in' ? s.user ?? null : null); });
+    return () => { alive = false; unsub(); };
+  }, []);
   React.useEffect(() => { setSelectedPlans(new Set()); pendingExport.current = null; }, [projectId, scopeKey(scope), plans?.taskKey]);
   React.useLayoutEffect(() => {
     const element = listContainer.current; if (!element) return;
@@ -350,16 +392,24 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   const usablePlans = (plans?.plans ?? []).filter(plan => isSavedStructurePlanUsable(plans, plan.id));
   const usableShown = shown.filter(plan => isSavedStructurePlanUsable(plans, plan.id));
   const selectedIds = selectedStructurePlanIds(usablePlans, selectedPlans);
-  const exportSelected = async (options: StructureBatchExportOptions) => {
-    if (!scope || !plans?.taskKey || !selectedIds.length || selectedIds.some(id => !isSavedStructurePlanUsable(plans, id)) || switchLock.current) throw new Error('请等待保存完成后，重新勾选已保存的方案');
+  const exportSelected = async (options: StructureBatchExportOptions, overridePlanIds?: string[]) => {
+    const targetIds = overridePlanIds ?? selectedIds;
+    if (!scope || !plans?.taskKey || !targetIds.length || targetIds.some(id => !isSavedStructurePlanUsable(plans, id)) || switchLock.current) throw new Error('请等待保存完成后，重新勾选已保存的方案');
     switchLock.current = true; setSwitching(true); setBatchPreparing(true); setError('');
-    const selection = { scope: { ...scope }, taskKey: plans.taskKey, planIds: [...selectedIds] };
-    const signature = JSON.stringify({ ...selection, ...options });
+    const exporterName = options.exporterName || companyUser?.name || companyUser?.username || undefined;
+    const exporterAccount = options.exporterAccount || companyUser?.username || undefined;
+    const payloadOptions: StructureBatchExportOptions = {
+      ...options,
+      ...(exporterName ? { exporterName } : {}),
+      ...(exporterAccount ? { exporterAccount } : {}),
+    };
+    const selection = { scope: { ...scope }, taskKey: plans.taskKey, planIds: [...targetIds] };
+    const signature = JSON.stringify({ ...selection, ...payloadOptions });
     if (pendingExport.current?.signature !== signature) pendingExport.current = { signature, requestId: crypto.randomUUID() };
     const requestId = pendingExport.current.requestId;
     try {
       await save.current();
-      await api.exportStructurePlans(projectId, selection.scope, selection.taskKey, selection.planIds, requestId, options);
+      await api.exportStructurePlans(projectId, selection.scope, selection.taskKey, selection.planIds, requestId, payloadOptions);
       setSelectedPlans(new Set()); pendingExport.current = null;
     } catch (e) {
       if (isSelectionChanged(e)) {
@@ -427,7 +477,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       acceptWholeLive(next, false);
     } catch (e) {
       if (e instanceof ApiError && e.body?.code === 'WHOLE_LIVE_EXISTING_DATA') {
-        void api.wholeLiveStatus(projectId).then(latest => acceptWholeLive(latest, false)).catch(() => {});
+        void api.wholeLiveStatus(projectId, { includeExisting: true }).then(latest => acceptWholeLive(latest, false)).catch(() => {});
         setWholeLiveDialog('existing');
       } else if (e instanceof ApiError && e.body?.code === 'WHOLE_LIVE_RESET_CONFIRM_REQUIRED') {
         setWholeLiveDialog('confirm-reset');
@@ -457,7 +507,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     setWholeLiveChecking(true); setError(''); setWholeLiveNotice('');
     try {
       const [latest, localRes] = await Promise.all([
-        api.wholeLiveStatus(projectId),
+        api.wholeLiveStatus(projectId, { includeExisting: true }),
         readProductAnalysis(projectId).catch(() => null),
       ]);
       acceptWholeLive(latest, false);
@@ -485,15 +535,24 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       planCount: ex?.planCount ?? 0,
     };
   }, [wholeLive?.existing, localCounts]);
-  const onExportStable = React.useCallback((options: StructureBatchExportOptions) => exportRef.current(options), []);
+  const onExportStable = React.useCallback((options: StructureBatchExportOptions, overridePlanIds?: string[]) => exportRef.current(options, overridePlanIds), []);
   const bridgeOrdinals = React.useMemo(() => {
     if (!selectedIds.length) return null;
     const idSet = new Set(selectedIds);
     return (plans?.plans ?? []).flatMap((plan, index) => idSet.has(plan.id) ? [index + 1] : []);
   }, [plans?.plans, selectedIds]);
+  const exportedSelectedPlans = React.useMemo(() => {
+    if (!selectedIds.length) return [];
+    const idSet = new Set(selectedIds);
+    return (plans?.plans ?? []).flatMap((plan, index) => {
+      if (!idSet.has(plan.id)) return [];
+      const summary = exportHistory[plan.id];
+      return summary ? [{ planId: plan.id, ordinal: index + 1, summary }] : [];
+    });
+  }, [plans?.plans, selectedIds, exportHistory]);
   const batchExport = React.useMemo<StructureBatchExportSelection | undefined>(
-    () => bridgeOrdinals ? { projectId, title: projectTitle, ordinals: bridgeOrdinals, onExport: onExportStable } : undefined,
-    [projectId, projectTitle, bridgeOrdinals, onExportStable],
+    () => bridgeOrdinals ? { projectId, title: projectTitle, ordinals: bridgeOrdinals, selectedPlanIds: selectedIds, exportedPlans: exportedSelectedPlans, onExport: onExportStable } : undefined,
+    [projectId, projectTitle, bridgeOrdinals, selectedIds, exportedSelectedPlans, onExportStable],
   );
   const onProjectRef = React.useRef(onProject);
   onProjectRef.current = onProject;
@@ -512,32 +571,32 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     {workspace && <div inert={switching} aria-busy={switching}><ProjectView key={active} projectId={active} onProject={onProjectStable} onLeave={onLeaveStable} structure={bridge} /></div>}
     {!workspace && <div className="p-6 text-[13px]">正在读取工程与个人草稿…</div>}
     <aside aria-label={localPlans ? '本机结构方案' : '公共结构方案'} className={`fixed z-40 flex flex-col rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] text-[var(--text)] shadow-lg transition-all duration-200 ${plansVisible ? 'opacity-100' : 'pointer-events-none translate-x-4 opacity-0'}`} style={{ top: 40, right: 8, bottom: 8, width: 334 }} aria-hidden={!plansVisible} inert={!plansVisible}>
-      <div className="flex items-center gap-2 border-b border-[var(--border)] p-3"><ListVideo size={16} /><strong className="flex-1 text-[13px]">{planTitle}</strong><button aria-label="收起方案" className={button} onClick={() => setPlansOpen(false)}><X size={14} /></button></div>
-      <div className="border-b border-[var(--border)] p-3 text-[12px]">
+      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] p-3"><ListVideo size={16} /><strong className="flex-1 text-[13px]">{planTitle}</strong><button aria-label="收起方案" className={button} onClick={() => setPlansOpen(false)}><X size={14} /></button></div>
+      <div className="shrink-0 border-b border-[var(--border)] p-3 text-[12px]">
         {workspace && workspace.drafts.length > 0 ? <div className="flex items-center gap-1"><span className="shrink-0 text-[11px] text-[var(--text-muted)]">当前编辑</span><select aria-label="我的独立草稿" className="min-w-0 flex-1 rounded bg-[var(--surface)] p-1" value={active} disabled={switching} onChange={e => void switchTo(e.target.value)}><option value={projectId}>已有成片</option>{workspace.drafts.map(draft => <option key={draft.projectId} value={draft.projectId}>{structureDraftLabel(draft.planId, plans?.plans ?? [])}</option>)}</select>{activeDraft && <button className={button} disabled={switching} onClick={() => void switchTo(null)}>返回已有成片</button>}</div> : <p className="text-[11px] text-[var(--text-muted)]">当前编辑：已有成片</p>}
       </div>
-      <div className="p-3 text-[12px]">
+      <div className="shrink-0 space-y-2 border-b border-[var(--border)] p-3 text-[12px]">
         {!scope ? <p>先在左侧选择一次商品讲解</p> : <>
-          {plans?.status === 'unavailable' && <p role="alert" className="mt-2 text-[var(--warn)]">暂时不能拼结构：{plans.issues?.[0]?.message ?? '当前话术信息不足，请核对已有分析'}</p>}
+          {plans?.status === 'unavailable' && <p role="alert" className="text-[var(--warn)]">暂时不能拼结构：{plans.issues?.[0]?.message ?? '当前话术信息不足，请核对已有分析'}</p>}
           <p className="font-medium" role="status">{readingPlans ? '正在读取已有方案…' : `${groups.length} 个开头 · ${plans?.plans.length ?? 0} 条方案`}</p>
-          {plans?.coverage && <div role="status" aria-label="开头覆盖进度" className="mt-1 text-[11px] text-[var(--text-muted)] animate-in fade-in duration-150">{['ai-structure-plans-v5', 'ai-structure-plans-v6', 'ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9', 'ai-structure-plans-v10', 'ai-structure-plans-v11'].includes(plans.version ?? '') ? <><p>本轮已处理 {plans.coverage.total - plans.coverage.remainingIds.length}/{plans.coverage.total} 个开头</p>{!!plans.coverage.remainingIds.length && <p className="mt-1">待补充 {plans.coverage.remainingIds.length} 个开头</p>}{plans.coverage.openingCovered != null && plans.coverage.openingCovered < plans.coverage.total && <p className="mt-1">其中 {plans.coverage.total - plans.coverage.openingCovered} 个开头暂未生成可用方案</p>}</> : <><p>开头已覆盖 {plans.coverage.covered}/{plans.coverage.total}</p>{plans.coverage.remainingIds.length > 0 ? <p className="mt-1">还有 {plans.coverage.remainingIds.length} 个开头未生成有效方案</p> : plans.coverage.total > 0 && <p className="mt-1">全部可用开头已有有效方案</p>}</>}</div>}
-          {needsStructureGeneration(plans) && <button className={`${button} mt-2 w-full border-transparent bg-[var(--accent)] text-[var(--accent-text,#fff)] hover:brightness-110`} disabled={working || switching} onClick={() => void compose(scope)}>{working ? '正在读取…' : plans?.status === 'idle' ? '拼结构' : '继续拼结构'}</button>}
-          {canUpgradeStructureRules(plans) && <button className={`${button} mt-2 w-full`} disabled={working || switching} onClick={() => void requestLatestRules()}>按当前规则重拼</button>}
-          {canFillMissingOpenings(plans) && <button className={`${button} mt-2 w-full`} disabled={working || switching} onClick={() => void requestMissingOpenings()}>补充未出方案的开头</button>}
-          {plans?.status === 'busy' && <p className="mt-2">公共任务正在处理或等待恢复，未重复生成</p>}
-          {plans?.status === 'running' && <p className="mt-2 text-[var(--text-muted)]">AI 正在拼结构，返回后自动保存；切换或重开只读取进度，不重复发送</p>}
-          {plans?.status === 'failed' && <p role="alert" className="mt-2 text-[var(--warn)]">本次生成失败，已有方案已保留</p>}
-          {plans?.status === 'failed' && plans.recoverable && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.recoverStructurePlans(projectId, selected, version); if (token === generation.current) acceptPlans(next, version); } catch (e) { if (token === generation.current) { if (isSelectionChanged(e)) { try { const { message } = await handleSelectionChanged(selected, version); if (token === generation.current) setError(message); } catch (err) { if (token === generation.current) setError(String(err)); } } else setError(String(e)); } } finally { if (token === generation.current) setWorking(false); } }}>恢复已保存返回</button>}
-          {plans?.status === 'failed' && plans.retryable && plans.taskKey && <button className={`${button} mt-2 ml-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.retryStructurePlans(projectId, selected, plans.taskKey!, version); if (token === generation.current) { acceptPlans(next, version); if (next.confirmation?.retry) setConfirmation({ scope: selected, plan: next.confirmation }); } } catch (e) { if (token === generation.current) { if (isSelectionChanged(e)) { try { const { message } = await handleSelectionChanged(selected, version); if (token === generation.current) setError(message); } catch (err) { if (token === generation.current) setError(String(err)); } } else setError(String(e)); } } finally { if (token === generation.current) setWorking(false); } }}>重试失败批次</button>}
-          {plans?.status === 'publish-pending' && <p className="mt-2 text-[var(--warn)]">本机结果已保留，公共保存尚未完成；补存只保存已有结果</p>}
-          {plans?.status === 'publish-pending' && <button className={`${button} mt-2`} disabled={working} onClick={async () => { const selected = scope, token = ++generation.current; setWorking(true); try { await api.publishStructurePlans(projectId, selected.sourceId, plans.taskKey!); if (token === generation.current) await refreshPlans(selected); } catch (e) { if (token === generation.current) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>补存已有公共结果</button>}
+          {plans?.coverage && <div role="status" aria-label="开头覆盖进度" className="text-[11px] text-[var(--text-muted)] animate-in fade-in duration-150">{['ai-structure-plans-v5', 'ai-structure-plans-v6', 'ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9', 'ai-structure-plans-v10', 'ai-structure-plans-v11'].includes(plans.version ?? '') ? <><p>本轮已处理 {plans.coverage.total - plans.coverage.remainingIds.length}/{plans.coverage.total} 个开头</p>{!!plans.coverage.remainingIds.length && <p className="mt-1">待补充 {plans.coverage.remainingIds.length} 个开头</p>}{plans.coverage.openingCovered != null && plans.coverage.openingCovered < plans.coverage.total && <p className="mt-1">其中 {plans.coverage.total - plans.coverage.openingCovered} 个开头暂未生成可用方案</p>}</> : <><p>开头已覆盖 {plans.coverage.covered}/{plans.coverage.total}</p>{plans.coverage.remainingIds.length > 0 ? <p className="mt-1">还有 {plans.coverage.remainingIds.length} 个开头未生成有效方案</p> : plans.coverage.total > 0 && <p className="mt-1">全部可用开头已有有效方案</p>}</>}</div>}
+          {needsStructureGeneration(plans) && <button className={`${button} w-full border-transparent bg-[var(--accent)] text-[var(--accent-text,#fff)] hover:brightness-110`} disabled={working || switching} onClick={() => void compose(scope)}>{working ? '正在读取…' : plans?.status === 'idle' ? '拼结构' : '继续拼结构'}</button>}
+          {canUpgradeStructureRules(plans) && <button className={`${button} w-full`} disabled={working || switching} onClick={() => void requestLatestRules()}>按当前规则重拼</button>}
+          {canFillMissingOpenings(plans) && <button className={`${button} w-full`} disabled={working || switching} onClick={() => void requestMissingOpenings()}>补充未出方案的开头</button>}
+          {plans?.status === 'busy' && <p>公共任务正在处理或等待恢复，未重复生成</p>}
+          {plans?.status === 'running' && <p className="text-[var(--text-muted)]">AI 正在拼结构，返回后自动保存；切换或重开只读取进度，不重复发送</p>}
+          {plans?.status === 'failed' && <p role="alert" className="text-[var(--warn)]">本次生成失败，已有方案已保留</p>}
+          {plans?.status === 'failed' && plans.recoverable && <button className={button} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.recoverStructurePlans(projectId, selected, version); if (token === generation.current) acceptPlans(next, version); } catch (e) { if (token === generation.current) { if (isSelectionChanged(e)) { try { const { message } = await handleSelectionChanged(selected, version); if (token === generation.current) setError(message); } catch (err) { if (token === generation.current) setError(String(err)); } } else setError(String(e)); } } finally { if (token === generation.current) setWorking(false); } }}>恢复已保存返回</button>}
+          {plans?.status === 'failed' && plans.retryable && plans.taskKey && <button className={`${button} ml-2`} disabled={working} onClick={async () => { const selected = scope, version = currentRules.current, token = ++generation.current; setWorking(true); try { const next = await api.retryStructurePlans(projectId, selected, plans.taskKey!, version); if (token === generation.current) { acceptPlans(next, version); if (next.confirmation?.retry) setConfirmation({ scope: selected, plan: next.confirmation }); } } catch (e) { if (token === generation.current) { if (isSelectionChanged(e)) { try { const { message } = await handleSelectionChanged(selected, version); if (token === generation.current) setError(message); } catch (err) { if (token === generation.current) setError(String(err)); } } else setError(String(e)); } } finally { if (token === generation.current) setWorking(false); } }}>重试失败批次</button>}
+          {plans?.status === 'publish-pending' && <p className="text-[var(--warn)]">本机结果已保留，公共保存尚未完成；补存只保存已有结果</p>}
+          {plans?.status === 'publish-pending' && <button className={button} disabled={working} onClick={async () => { const selected = scope, token = ++generation.current; setWorking(true); try { await api.publishStructurePlans(projectId, selected.sourceId, plans.taskKey!); if (token === generation.current) await refreshPlans(selected); } catch (e) { if (token === generation.current) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>补存已有公共结果</button>}
         </>}
         {wholeLive?.status === 'running' ? (
           <button
             type="button"
             disabled={wholeLivePausing || Boolean(wholeLive.pauseRequested)}
             onClick={() => void pauseWholeLive()}
-            className={`${button} mt-2 w-full`}
+            className={`${button} w-full`}
           >
             {(wholeLivePausing || wholeLive.pauseRequested) ? '正在暂停…' : '暂停分析'}
           </button>
@@ -546,7 +605,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
             type="button"
             disabled={wholeLiveStarting}
             onClick={() => void startWholeLiveMode('resume')}
-            className={`${button} mt-2 w-full border-[var(--accent)]/40 bg-[var(--accent)]/12 text-[var(--accent)]`}
+            className={`${button} w-full border-[var(--accent)]/40 bg-[var(--accent)]/12 text-[var(--accent)]`}
           >
             {wholeLiveStarting ? '正在继续…' : '继续分析'}
           </button>
@@ -555,26 +614,29 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
             type="button"
             disabled={wholeLiveChecking || wholeLiveStarting}
             onClick={() => void handleWholeLiveClick()}
-            className={`${button} mt-2 w-full`}
+            className={`${button} w-full`}
           >
             {wholeLiveChecking ? '检测中…' : '整场分析'}
           </button>
         )}
-        {wholeLiveNotice && <p role="status" className="mt-2 text-[var(--text-muted)]">{wholeLiveNotice}</p>}
-        {error && <p role="alert" className="mt-2 text-[var(--warn)]">{error}</p>}
-        {(error || ['failed', 'unavailable', 'publish-pending'].includes(plans?.status ?? '')) && <button className={`${button} mt-2`} onClick={() => requestFeedback([error || '结构方案未完成', ...(plans?.issues ?? []).map(issue => issue.message)].join('\n'), 'structure')}>反馈问题</button>}
-        {scope && <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-          <span>{plans?.plans.length && plans.plans.every(plan => plan.speed === 1) ? '原速 · 保留完整表达' : '1.3 倍速 · 30～40 秒'}</span>
-          <button className={button} disabled={working} onClick={() => void refreshPlans(scope)}>刷新读取</button>
-        </div>}
-        {openingTypes.length > 1 && <select aria-label="按开头类型筛选" className="mt-2 w-full rounded bg-[var(--surface)] p-1 transition" value={openingTypeFilter} onChange={event => setOpeningTypeFilter(event.target.value)}><option value="">全部开头 · {groups.length} 组</option>{openingTypes.map(type => <option key={type} value={type}>{type} · {groups.filter(group => structurePlanCard(group.plans[0]!).openingType === type).length} 组</option>)}</select>}
+        {wholeLiveNotice && <p role="status" className="text-[var(--text-muted)]">{wholeLiveNotice}</p>}
+        {error && <p role="alert" className="text-[var(--warn)]">{error}</p>}
+        {(error || ['failed', 'unavailable', 'publish-pending'].includes(plans?.status ?? '')) && <button className={button} onClick={() => requestFeedback([error || '结构方案未完成', ...(plans?.issues ?? []).map(issue => issue.message)].join('\n'), 'structure')}>反馈问题</button>}
+        {scope && (() => {
+          const speedHint = plans?.plans.length && plans.plans.every(plan => plan.speed === 1) ? '原速 · 保留完整表达' : '1.3 倍速 · 30～40 秒';
+          return <div className="flex min-w-0 items-center justify-between gap-2 text-[11px] leading-4 text-[var(--text-muted)]">
+            <span className="min-w-0 flex-1 truncate" title={speedHint}>{speedHint}</span>
+            <button type="button" className={`${button} shrink-0 whitespace-nowrap`} disabled={working} onClick={() => void refreshPlans(scope)}>刷新读取</button>
+          </div>;
+        })()}
+        {openingTypes.length > 1 && <select aria-label="按开头类型筛选" className="w-full rounded bg-[var(--surface)] p-1 transition" value={openingTypeFilter} onChange={event => setOpeningTypeFilter(event.target.value)}><option value="">全部开头 · {groups.length} 组</option>{openingTypes.map(type => <option key={type} value={type}>{type} · {groups.filter(group => structurePlanCard(group.plans[0]!).openingType === type).length} 组</option>)}</select>}
       </div>
-      {!!plans?.plans.length && <div className="flex shrink-0 items-center gap-2 px-3 pb-2 text-[11px]">
+      {!!plans?.plans.length && <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 py-2 text-[11px]">
         <button className={button} disabled={switching || !usablePlans.length} onClick={() => setSelectedPlans(new Set(usablePlans.map(plan => plan.id)))}>全选全部方案</button>
         {openingTypeFilter && <button className={button} disabled={switching || !usableShown.length} onClick={() => setSelectedPlans(previous => new Set([...previous, ...usableShown.map(plan => plan.id)]))}>全选筛选结果</button>}
         <button className={button} disabled={switching || !selectedIds.length} onClick={() => setSelectedPlans(new Set())}>清空选择</button>
       </div>}
-      <div ref={listContainer} className="min-h-0 flex-1 px-3 pb-3">
+      <div ref={listContainer} className="min-h-0 flex-1 overflow-hidden px-3 pb-3">
         <VirtualList label="结构方案列表" items={rows} itemKey={row => row.key} estimateHeight={row => row.kind === 'opening' ? 62 : 190} gap={8} maxHeight={listHeight} renderItem={row => {
           if (row.kind === 'opening') {
             const group = row.group, card = structurePlanCard(group.plans[0]!), expanded = expandedOpenings.has(group.key);
@@ -584,11 +646,18 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           const plan = row.plan;
           const number = (plans?.plans.findIndex(item => item.id === plan.id) ?? 0) + 1;
           const card = structurePlanCard(plan), selected = preview?.id === plan.id;
+          const exported = exportHistory[plan.id];
+          const exportTime = exported ? formatExportTime(exported.latest.exportedAt) : '';
+          const exportTitle = exported ? exported.records.slice(0, 6).map(r => `${r.exporterName} · ${r.methodLabel}（${formatExportTime(r.exportedAt)}）`).join('\n') : undefined;
           return <article data-structure-plan={plan.id} className={`ml-3 flex min-h-[176px] flex-col rounded-lg border p-2.5 transition-all duration-200 animate-in fade-in slide-in-from-top-1 ${selected ? 'border-[var(--accent)]' : 'border-[var(--border)] hover:border-[var(--text-dim)]'}`} style={{ background: selected ? 'color-mix(in srgb, var(--accent) 12%, var(--dock-pane))' : 'var(--surface)' }}>
             <label className="mb-2 flex cursor-pointer items-center gap-2 text-[11px]">
               <input type="checkbox" aria-label={`选择方案 ${number} 导出`} checked={selectedIds.includes(plan.id)} disabled={switching || !isSavedStructurePlanUsable(plans, plan.id)} onChange={() => setSelectedPlans(previous => toggleStructurePlan(previous, plan.id))} className="h-3.5 w-3.5 accent-[var(--accent)] transition" />
               <span className="flex-1">方案 {String(number).padStart(3, '0')}</span><span className="font-semibold tabular-nums">{card.durationLabel}</span>
             </label>
+            {exported && <div data-plan-exported="true" title={exportTitle} className="mb-1.5 inline-flex max-w-full items-center gap-1 self-start rounded bg-[var(--accent)]/12 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+              <span className="truncate">已导出 · {exported.latest.exporterName}{exportTime ? `（${exportTime}）` : ''}</span>
+              {exported.count > 1 && <span className="shrink-0 tabular-nums opacity-85">· 共{exported.count}次</span>}
+            </div>}
             <p className="line-clamp-2 text-[11px] leading-4 text-[var(--text-muted)]" title={card.fullCoreQuotes}>{card.subtitle}</p>
             <div aria-label="方案结构" className="mt-2.5 flex gap-1 overflow-x-auto pb-0.5">
               {card.blocks.map((block, index) => <button type="button" key={index} aria-label={`预览方案 ${number} 第 ${index + 1} 段 ${block.fullLabel}`} title={`点击预览 · ${block.fullLabel} · ${(block.durationMs / 1000).toFixed(1)}秒`} onClick={() => openPreview(plan, index)} className="flex h-6 min-w-[40px] items-center justify-center rounded-sm px-1 text-[9px] text-[var(--text-muted)] transition duration-150 hover:brightness-125 active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--accent)]" style={{ flexGrow: block.durationMs, flexBasis: 0, background: `color-mix(in srgb, ${block.color} 23%, transparent)` }}>{block.label}</button>)}

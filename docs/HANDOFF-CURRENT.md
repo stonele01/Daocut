@@ -1,5 +1,38 @@
 # Daocut 当前交接
 
+## 2026-11-25 `0.2.93` 冷启动提速、UI 布局防重叠、合并导出 5 秒间隔与团队导出状态协同（`feat/whole-live-pipeline-0.2.91`）
+
+- **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于提交 `421d864`（包版本 `0.2.92` → `0.2.93`：`packages/daocut/package.json`、`apps/desktop/package.json`）。严禁并全程未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`.fix286`、`.fix278`、`.p29`。
+- **核心改动清单**：
+  1. **冷启动与打开工程提速**（`packages/daocut/studio/server/server.mjs`、`whole-live-pipeline.mjs`、`studio/ui/src/api.ts`、`StructureWorkspace.tsx`、`acceptance-1123.test.mjs`）：
+     - `GET /api/projects` 仅在 `?includeOverview=1` 时计算 `overviewSummary`，默认列表请求不再逐工程扫描 `.film/`、分析结果和批量导出目录。
+     - `wholeLivePipeline.status(root, { includeExisting = false })` 仅在 `?includeExisting=1` 时调用 `inspectExisting(root)`；`StructureWorkspace.tsx` 挂载及 `1500ms` 轮询调用轻量 `wholeLiveStatus(projectId)`，仅在点击「整场分析」或触发 `409 WHOLE_LIVE_EXISTING_DATA` 保护弹窗时按需传 `{ includeExisting: true }` 拉取已有统计。
+  2. **「整场分析」按钮位置与 2 处 UI 重叠修复**（`packages/daocut/studio/ui/src/components/StructureWorkspace.tsx`、`StructureExportBatches.tsx`）：
+     - 保持「整场分析 / 暂停分析 / 继续分析」位于右侧「公共方案」面板中「按当前规则重拼」下方规则操作区（不放回顶栏），保留已有分析保护三选一弹窗与二次确认清空逻辑。
+     - 规则面板各区块补充 `shrink-0`，`VirtualList` 外层增加 `overflow-hidden`，并将 `1.3 倍速 · 30～40 秒` 与 `刷新读取` 改为 `min-w-0 flex-1 truncate` + `shrink-0 whitespace-nowrap` 弹性排版，消除文字与按钮叠压。
+     - 重构 `StructureExportBatches.tsx` 为纯垂直流式卡片布局（`flex-col gap-2`、`rounded-md border` 卡片、`block cursor-pointer select-none` summary 与 `block h-2 w-full` 进度条），消除「剪映批量导出」展开头部与批次状态/进度条上下叠加问题。
+  3. **批量合并导出剪映草稿间隔放大至 5 倍**（`packages/daocut/studio/server/structure-export-combined.mjs`、`ExportCenter.tsx`）：
+     - 将 `COMBINED_PLAN_GAP_SECONDS`（`planGapSeconds`）从 `1` 秒提升为 `5` 秒（5 倍），同步更新 `ExportCenter.tsx` 说明文案；`materializeCombinedExport` 与 `revisionOf` 继续依据 `snapshot.gapSeconds` 校验，完整兼容历史 `1` 秒及无间隔快照。
+  4. **拼结构方案「导出状态（标记谁导出过）」团队协同**（`packages/daocut/studio/server/structure-export-history.mjs`、`server.mjs`、`structure-batch-exports.mjs`、`structure-workspace.mjs`、`apps/desktop/src/desktop-analysis-service.mjs`、`studio-analysis-bridge.mjs`、`studio-process.mjs`、`studio/ui/src/api.ts`、`lib/structure-workspace.ts`、`lib/structure-export-selection.ts`、`StructureWorkspace.tsx`、`ExportCenter.tsx`）：
+     - 新增 `structure-export-history.mjs`，以每工程串行锁 + `writeAtomic` 原子写入 `.film/structure-export-history.json`（按 `id` 去重、倒序保留最多 50 条/方案）。
+     - 通过桌面端 IPC `company-user` 读取当前登录员工姓名/账号，覆盖批量导出（含合并/独立导出与收据恢复/重试补偿）及个人草稿直接导出（成片/剪映草稿）完成节点；`server.mjs` 对直接导出采用 `recordingDirectExportJobs` + `recordedDirectExportJobs`（持久化成功后标记）与 `GET /exports` 补偿重试及 `shutDown()` 等待落盘，防止偶发写盘失败或退出抢占丢记录。
+     - `GET /structure-plans` 附带 `exportHistory`、`GET /structure-export-history` 暴露完整摘要；前端方案卡显示 `已导出 · [导出人]（MM-DD HH:mm）`（多次附加 `· 共N次`），结合 WebSocket 事件与 15s 可见轮询实时同步。
+     - `ExportCenter.tsx` 导出含已导出记录的方案时弹出「已导出方案提醒」轻量确认框，支持「跳过已导出项，仅导出未导出方案」与「仍全部重新导出」。
+- **独立只读 Codex MCP 审查与复核（`gpt-5.6-sol`, `reasoning_effort: low`, `cwd: D:\CodexWork\Daocut\.feat-0291`）**：
+  - 初审指出 1 项 Medium：`server.mjs` 直接导出在异步 `recordPlanExports` 成功前就写入 `recordedDirectExportJobs` 并吞错，可能导致写失败丢失记录。已改为 `recordingDirectExportJobs` + 仅持久化成功后写入 `recordedDirectExportJobs`、`GET /exports` 补偿重试及 `shutDown()` `Promise.allSettled([...pendingDirectHistoryWrites])` 等待落盘。
+  - 复审返回 **PASS**（0 Blocking / 0 High / 0 Medium）。
+- **隔离实测结果（`.tmp/verify-0293/`，已清除 `OPENFILM_*` 与 `DAOCUT_COMPANY_*`）**：
+  - `npx pnpm@9.15.9 --version`：`9.15.9`
+  - `npx pnpm@9.15.9 typecheck`：退出码 `0`（`shared`、`daocut`、`desktop`）
+  - 清理 `studio/ui/dist` 后 `npx pnpm@9.15.9 build`：退出码 `0`
+  - 11 组服务端与 Playwright 回归套件（`upgrade-0293.test.mjs`、`upgrade-0293-browser.test.mjs`、`acceptance-1123.test.mjs`、`acceptance-1123-browser.test.mjs`、`structure-batch-ui-browser.test.mjs`、`structure-batch-exports.test.mjs`、`structure-export-hang.test.mjs`、`export-perf-0292.test.mjs`、`shared-refresh-perf-0292.test.mjs`、`production-0286-fixes.test.mjs`、`milestone1-whole-live.test.mjs`）：**62/62 通过，0 失败**（其中 `upgrade-0293-browser.test.mjs` 在 `1280×720` 与 `1440×900` 双视口实测 `getBoundingClientRect` 零重叠，验证跳过已导出/全部重导与徽标展示）。
+- **0.2.93 Windows NSIS 测试安装包与冷启动实测（暂未发布至公司更新通道）**：
+  - **安装包完整路径**：`D:\CodexWork\Daocut\.feat-0291\apps\desktop\.release\win-x64-1795583666076\out\Daocut-Setup-0.2.93-x64.exe`
+  - **大小 / SHA-256**：`275475630` 字节 / `3E3126D86F8333194F376C324429AEF5E1976B0DE0AD5CD0EA5EC5529029A826`
+  - **解包与冷启动核验**：`7za.exe` 解包至 `.tmp/verify-0293/installed-app`，确认 `resources/company-profile.json`（`https://192.168.10.32:4715`）与 `daocut` `0.2.93` 就位；隔离 `DAOCUT_HOME=.tmp/verify-0293/cold-launch-2/home` 下启动 `Daocut.exe` 到 `/api/health` 就绪耗时 **`1167 ms`**、`/api/projects` 响应累计 **`1180 ms`**（13 ms 返回），进程稳定保活。
+
+---
+
 ## 2026-11-25 `0.2.92` 导出提速（排队/大原片防全盘哈希/切段缓存）与共享读取优化（`feat/whole-live-pipeline-0.2.91`）
 
 - **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于提交 `6b5ecda`（包版本 `0.2.91` → `0.2.92`：`packages/daocut/package.json`、`apps/desktop/package.json`）。严禁并全程未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`.fix286`、`.fix278`、`.p29`。

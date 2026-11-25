@@ -22,6 +22,19 @@ export interface WholeLiveProgress {
   products: Record<string, { productId: string; name: string; sourceId: string; intervalIds: string[]; analyze: { status: string; completedIntervals: string[]; failedIntervals: Record<string, string> }; compose: { status: string; planCount: number; error?: string } }>;
 }
 
+export interface StructurePlanExportRecord {
+  id: string;
+  exporterName: string;
+  exporterAccount?: string;
+  exportedAt: string;
+  method: string;
+  methodLabel: string;
+}
+export interface StructurePlanExportSummary {
+  count: number;
+  latest: StructurePlanExportRecord;
+  records: StructurePlanExportRecord[];
+}
 export interface StructureScope { sourceId: string; productId: string; intervalId: string; startMs?: number; endMs?: number }
 export interface StructurePlan {
   id: string; version?: string | number; scope: StructureScope; durationMs: number; speed: 1 | 1.3; coreIds: string[];
@@ -43,6 +56,7 @@ export interface StructurePlansState {
   visualReview?: ProductVisualReview;
   visualReviewOrigin?: 'shared' | 'local';
   visualReviewStale?: boolean;
+  exportHistory?: Record<string, StructurePlanExportSummary>;
 }
 export interface StructureDraft { projectId: string; planId: string; planVersion: string | number; scope: StructureScope; durationMs: number }
 export interface StructureWorkspaceState { ownerId: string; activeProjectId: string; drafts: StructureDraft[] }

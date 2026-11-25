@@ -10,7 +10,8 @@ import { filmSubtitleShown } from './film-subtitle.mjs';
 import { createLimiter } from './structure-export-media.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const planGapSeconds = 1;
+export const COMBINED_PLAN_GAP_SECONDS = 5;
+const planGapSeconds = COMBINED_PLAN_GAP_SECONDS;
 const revisionOf = (parts, gapSeconds) => {
   const revisions = parts.map(part => [part.root, part.revision]);
   // Batches saved before timeline gaps were introduced must still resume their original edit.

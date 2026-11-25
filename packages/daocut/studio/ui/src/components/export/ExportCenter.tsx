@@ -284,6 +284,7 @@ export function ExportCenter(props: ExportCenterProps) {
   const [batchDestination, setBatchDestination] = React.useState<'jianying' | 'folder'>('folder');
   const [batchMode, setBatchMode] = React.useState<'separate' | 'combined'>('separate');
   const [jianyingFolder, setJianyingFolder] = React.useState<string | null>(null);
+  const [duplicateConfirmOpen, setDuplicateConfirmOpen] = React.useState(false);
 
   React.useEffect(() => {
     if (!open) return;
@@ -297,6 +298,7 @@ export function ExportCenter(props: ExportCenterProps) {
     setResult(null);
     setWorking(null);
     setFolderDraft(null);
+    setDuplicateConfirmOpen(false);
     /* a name is this export's, not a setting: each visit starts from the project's own */
     setExportName(batch?.title ?? props.title);
     setNameTyped(false);
@@ -318,10 +320,14 @@ export function ExportCenter(props: ExportCenterProps) {
 
   React.useEffect(() => {
     if (!open) return undefined;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !working) onClose(); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || working) return;
+      if (duplicateConfirmOpen) setDuplicateConfirmOpen(false);
+      else onClose();
+    };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose, working]);
+  }, [open, onClose, working, duplicateConfirmOpen]);
 
   const stage = props.stage;
   const totalMs = props.durationMs;
@@ -543,21 +549,32 @@ export function ExportCenter(props: ExportCenterProps) {
     return null;
   })();
 
+  const executeBatchExport = async (overridePlanIds?: string[]) => {
+    if (!batch || working) return;
+    if (!folder) { setResult({ ok: false, text: t('exportCenter.noFolder') }); return; }
+    setDuplicateConfirmOpen(false);
+    setWorking('正在保存并固定所选版本…');
+    try {
+      await batch.onExport({ name: exportName.trim() || batch.title, folder, destination: batchDestination, mode: batchMode }, overridePlanIds);
+      onClose();
+    } catch (e) {
+      if (e instanceof StructureExportSelectionChangedError) onClose();
+      else setResult({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    }
+    finally { setWorking(null); }
+  };
+
   /* ── doing it ── */
   const queue = async (jobs: ExportRequest[]) => {
     if (working) return;
     setResult(null);
     if (batch) {
       if (!folder) { setResult({ ok: false, text: t('exportCenter.noFolder') }); return; }
-      setWorking('正在保存并固定所选版本…');
-      try {
-        await batch.onExport({ name: exportName.trim() || batch.title, folder, destination: batchDestination, mode: batchMode });
-        onClose();
-      } catch (e) {
-        if (e instanceof StructureExportSelectionChangedError) onClose();
-        else setResult({ ok: false, text: e instanceof Error ? e.message : String(e) });
+      if (batch.exportedPlans?.length) {
+        setDuplicateConfirmOpen(true);
+        return;
       }
-      finally { setWorking(null); }
+      await executeBatchExport();
       return;
     }
     if (sharedSourceReason || missingReason) {
@@ -699,7 +716,7 @@ export function ExportCenter(props: ExportCenterProps) {
                   <div className="flex flex-wrap gap-2" role="group" aria-label="工程方式">
                     {(['separate', 'combined'] as const).map(mode => <button key={mode} type="button" disabled={Boolean(working)} aria-pressed={batchMode === mode} onClick={() => { setBatchMode(mode); setResult(null); }} style={batchMode === mode ? { borderColor: 'var(--accent)', backgroundColor: 'var(--accent)', color: 'var(--on-accent)' } : undefined} className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-2 text-[13px] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40"><Check size={13} className={`transition-opacity duration-150 ${batchMode === mode ? 'opacity-100' : 'opacity-0'}`} />{mode === 'separate' ? '每条一个工程' : '合并到一个工程'}</button>)}
                   </div>
-                  <p className="mt-2 text-[12px] leading-relaxed text-[var(--text-muted)]">{batchMode === 'combined' ? '相邻方案之间留 1 秒空白。保留每条方案的片段、字幕和倍速，画布使用第一条方案的尺寸。' : '保持当前方式，每条方案生成独立的剪映工程。'}</p>
+                  <p className="mt-2 text-[12px] leading-relaxed text-[var(--text-muted)]">{batchMode === 'combined' ? '相邻方案之间留 5 秒空白。保留每条方案的片段、字幕和倍速，画布使用第一条方案的尺寸。' : '保持当前方式，每条方案生成独立的剪映工程。'}</p>
                 </Field>
                 <Field label="导出到">
                   <div className="flex gap-2">
@@ -1332,6 +1349,51 @@ export function ExportCenter(props: ExportCenterProps) {
           </div>
         </div>
       </div>
+      {duplicateConfirmOpen && batch?.exportedPlans?.length ? (() => {
+        const exportedIdSet = new Set(batch.exportedPlans.map(item => item.planId));
+        const unexportedIds = (batch.selectedPlanIds ?? []).filter(id => !exportedIdSet.has(id));
+        const formatAt = (iso: string) => {
+          const d = new Date(iso);
+          if (Number.isNaN(d.getTime())) return '';
+          const pad = (n: number) => String(n).padStart(2, '0');
+          return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        };
+        return (
+          <div className="fixed inset-0 z-[10060] flex items-center justify-center bg-black/55 p-4" onClick={() => setDuplicateConfirmOpen(false)}>
+            <div role="dialog" aria-modal="true" aria-label="已导出方案提醒" className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane,var(--surface))] p-4 text-[12px] text-[var(--text)] shadow-2xl" onClick={e => e.stopPropagation()}>
+              <div className="flex items-center justify-between gap-2 pb-2">
+                <h2 className="text-[14px] font-semibold">部分所选方案已有导出记录</h2>
+                <button type="button" aria-label="关闭" onClick={() => setDuplicateConfirmOpen(false)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+              </div>
+              <p className="text-[var(--text-muted)]">以下方案之前已由团队成员导出，避免重复导出可选择跳过：</p>
+              <ul className="mt-2 max-h-40 space-y-1.5 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5 text-[11.5px]">
+                {batch.exportedPlans.slice(0, 6).map(item => (
+                  <li key={item.planId} className="flex items-center justify-between gap-2">
+                    <span className="font-medium">方案 {String(item.ordinal).padStart(3, '0')}</span>
+                    <span className="min-w-0 truncate text-[var(--text-muted)]">
+                      {item.summary.latest.exporterName}（{formatAt(item.summary.latest.exportedAt)}）{item.summary.count > 1 ? ` · 共${item.summary.count}次` : ''}
+                    </span>
+                  </li>
+                ))}
+                {batch.exportedPlans.length > 6 && <li className="text-[var(--text-muted)]">其余 {batch.exportedPlans.length - 6} 条也有导出记录</li>}
+              </ul>
+              <div className="mt-4 flex flex-col gap-2">
+                {unexportedIds.length > 0 && (
+                  <button type="button" disabled={Boolean(working)} onClick={() => void executeBatchExport(unexportedIds)} className="inline-flex h-8 w-full items-center justify-center rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--accent-text,#fff)] hover:brightness-110 disabled:opacity-60">
+                    跳过已导出项，仅导出未导出方案（{unexportedIds.length} 条）
+                  </button>
+                )}
+                <button type="button" disabled={Boolean(working)} onClick={() => void executeBatchExport()} className="inline-flex h-8 w-full items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 text-[12px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-60">
+                  仍全部重新导出
+                </button>
+                <button type="button" onClick={() => setDuplicateConfirmOpen(false)} className="inline-flex h-8 w-full items-center justify-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
+                  取消
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })() : null}
     </div>,
     document.body,
   );

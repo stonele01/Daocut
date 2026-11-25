@@ -9,7 +9,7 @@ import type { ProductAnalysis, Product, ProductInterval, UnassignedProductRange 
 import { studioHost } from '@/lib/host';
 import { watchStudioVersion } from '@/lib/studio-version';
 import { trackDraftWrite } from '@/lib/draft-save-barrier';
-import type { StructureScope, StructurePlansState, StructureWorkspaceState, WholeLiveProgress } from '@/lib/structure-workspace';
+import type { StructureScope, StructurePlansState, StructurePlanExportSummary, StructureWorkspaceState, WholeLiveExistingSummary, WholeLiveProgress } from '@/lib/structure-workspace';
 import type { StructureExportBatch, StructureBatchExportOptions } from '@/lib/structure-export-selection';
 import type { ProductMediaReview } from '@/lib/product-media-review';
 import type { ProductVisualReview, ProductVisualPlan } from '@/lib/product-visual-review';
@@ -220,7 +220,9 @@ export const api = {
   reviewProductMedia: (id: string, scope: StructureScope) => call<LiveAnalysisState>(`${p(id)}/live-analysis/review-media`, { method: 'POST', json: { ...scope, confirmed: true } }),
   productVisualPlan: (id: string, scope: StructureScope) => call<ProductVisualPlan>(`${p(id)}/live-analysis/visual-plan?${new URLSearchParams(Object.entries(scope).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]))}`),
   reviewProductVisual: (id: string, plan: ProductVisualPlan, retryAcknowledged = false) => call<LiveAnalysisState>(`${p(id)}/live-analysis/review-visual`, { method: 'POST', json: { confirmed: true, plan, retryAcknowledged } }),
-  wholeLiveStatus: (id: string) => call<WholeLiveProgress>(`${p(id)}/whole-live/status`),
+  wholeLiveStatus: (id: string, opts?: { includeExisting?: boolean }) => call<WholeLiveProgress>(`${p(id)}/whole-live/status${opts?.includeExisting ? '?includeExisting=1' : ''}`),
+  wholeLiveInspect: (id: string) => call<WholeLiveExistingSummary>(`${p(id)}/whole-live/inspect`),
+  structureExportHistory: (id: string) => call<{ history: Record<string, StructurePlanExportSummary> }>(`${p(id)}/structure-export-history`),
   startWholeLive: (id: string, options: { mode?: 'fresh' | 'resume' | 'reset'; confirmReset?: boolean; maxConcurrency?: number; retryAcknowledged?: boolean } = {}) => call<WholeLiveProgress>(`${p(id)}/whole-live/start`, { method: 'POST', json: { confirmed: true, maxConcurrency: 3, ...options } }),
   pauseWholeLive: (id: string) => call<WholeLiveProgress>(`${p(id)}/whole-live/pause`, { method: 'POST', json: {} }),
   structurePlans: (id: string, scope: StructureScope, rulesVersion?: string, options?: { fillMissingOpenings?: boolean }) => call<StructurePlansState>(`${p(id)}/structure-plans?${new URLSearchParams({ sourceId: scope.sourceId, productId: scope.productId, intervalId: scope.intervalId, ...(scope.startMs != null ? { startMs: String(scope.startMs), endMs: String(scope.endMs) } : {}), ...(rulesVersion ? { rulesVersion } : {}), ...(options?.fillMissingOpenings ? { fillMissingOpenings: 'true' } : {}) })}`),
@@ -367,6 +369,7 @@ export type StudioNotice = { id: string; kind: 'balance'; provider: string; prov
 export type FolderEvent = { type: 'film'; rev: string } | { type: 'files'; paths?: string[] } | { type: 'history' } | { type: 'export'; job: ExportJob } | { type: 'open'; to: string }
   | { type: 'history-progress'; op: string; phase: string; done: number; total: number }
   | { type: 'ask'; ask: SpendAsk } | { type: 'asked'; id: string } | { type: 'notice'; notice: StudioNotice } | { type: 'project'; project: Project }
+  | { type: 'structure-export-history' }
   /* the project was deleted, or its folder is not there any more: its pages leave it */
   | { type: 'gone' };
 

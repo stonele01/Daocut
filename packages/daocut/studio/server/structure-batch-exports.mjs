@@ -8,6 +8,7 @@ import { writeAtomic } from './atomic.mjs';
 import { exportDirectory, exportBaseName } from './exports.mjs';
 import { captureCombinedExport, materializeCombinedExport } from './structure-export-combined.mjs';
 import { createLimiter } from './structure-export-media.mjs';
+import { recordPlanExports } from './structure-export-history.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const validId = id => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id);
@@ -74,7 +75,21 @@ function view(batch) {
       ({ id, planId, label, exportName, origin, revision, sourceProjectId, status, progress, error, outputs, retryable, jobId })) });
 }
 
-export function createStructureBatchExports({ plans, exports, outputRoot, capture = captureDefault, materialize = materializeDefault, pollMs = 250, revealFolder, draftsRoot = () => null }) {
+export function createStructureBatchExports({
+  plans,
+  exports,
+  outputRoot,
+  capture = captureDefault,
+  materialize = materializeDefault,
+  pollMs = 250,
+  revealFolder,
+  draftsRoot = () => null,
+  resolveExporter = async (name, account) => ({
+    exporterName: String(name || '').trim().slice(0, 60) || '本机员工',
+    ...(String(account || '').trim() ? { exporterAccount: String(account).trim().slice(0, 60) } : {}),
+  }),
+  onPlanExported,
+}) {
   const cached = new Map(), active = new Map(), creating = new Map(), writes = new Map();
   let closed = false, tail = Promise.resolve();
   const keyOf = (project, id) => `${resolve(project.path)}:${id}`;
@@ -95,6 +110,29 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
     if (!project?.id || typeof project.path !== 'string') throw new HttpError(400, '请先打开原工程');
     if ((await readFile(join(project.path, '.film/id'), 'utf8')).trim() !== project.id) throw new HttpError(409, '工程身份已变化，未导出');
     if (await readJson(join(project.path, '.film/structure-draft.json'))) throw new HttpError(409, '请从原工程勾选公共方案');
+  }
+
+  async function recordItemExport(project, batch, item) {
+    if (item.historyRecorded || item.status !== 'done') return false;
+    const planIds = Array.isArray(item.planIds) && item.planIds.length
+      ? item.planIds
+      : (batch.mode === 'combined' && typeof item.planId === 'string' ? item.planId.split(',').filter(Boolean) : [item.planId]).filter(Boolean);
+    if (!planIds.length) { item.historyRecorded = true; return true; }
+    const exporter = batch.exporter ?? await resolveExporter();
+    const method = batch.mode === 'combined' ? 'jianying-batch-combined' : 'jianying-batch-separate';
+    const methodLabel = batch.mode === 'combined' ? '剪映合并草稿' : '剪映草稿';
+    const exportedAt = new Date().toISOString();
+    await recordPlanExports(project.path, planIds.map(planId => ({
+      id: `batch:${batch.id}:${item.id}:${planId}`,
+      planId,
+      ...exporter,
+      exportedAt,
+      method,
+      methodLabel,
+    })));
+    item.historyRecorded = true;
+    await Promise.resolve(onPlanExported?.(project.path)).catch(() => {});
+    return true;
   }
 
   async function persist(project, batch) {
@@ -167,7 +205,11 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
           }
           reconcile(project, batch, item, receipts);
         }
-        if (JSON.stringify(candidates) !== before) await persist(project, batch);
+        let recorded = false;
+        for (const item of batch.items) {
+          if (item.status === 'done' && !item.historyRecorded && await recordItemExport(project, batch, item)) recorded = true;
+        }
+        if (recorded || JSON.stringify(candidates) !== before) await persist(project, batch);
       }
     }
     return batch;
@@ -187,7 +229,11 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
   async function interrupt(project, batch) {
     for (const item of batch.items.filter(item => pending(item.status))) {
       const job = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
-      if (job?.status === 'done') { reconcile(project, batch, item); continue; }
+      if (job?.status === 'done') {
+        reconcile(project, batch, item);
+        await recordItemExport(project, batch, item);
+        continue;
+      }
       if (job && ['failed', 'cancelled'].includes(job.status)) item.attempted = false;
       item.status = batch.cancelRequested ? 'cancelled' : 'interrupted';
       item.retryable = !batch.cancelRequested && Boolean(item.snapshot);
@@ -242,7 +288,7 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
           }
           const current = exports.list(project.id).find(value => value.id === job.id);
           if (!current) throw new Error('导出任务已中断，已固定版本仍然保留');
-          if (current.status === 'done') { item.status = 'done'; item.progress = 1; item.outputs = [...(current.outputs ?? [])]; item.retryable = false; break; }
+          if (current.status === 'done') { item.status = 'done'; item.progress = 1; item.outputs = [...(current.outputs ?? [])]; item.retryable = false; await recordItemExport(project, batch, item); break; }
           if (current.status === 'failed') throw new Error(current.error || '剪映草稿导出失败');
           if (current.status === 'cancelled') { item.status = 'cancelled'; item.error = '已取消'; item.retryable = false; break; }
           const rawProgress = Math.max(0, Math.min(1, current.progress || 0));
@@ -328,9 +374,10 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
       await mkdir(folder, { recursive: true });
       if (!within(await realpath(outputBase), await realpath(folder))) throw new HttpError(409, '批量导出目录不能指向输出目录之外');
       const name = chosenName ?? project.name;
-      const batch = { version: 1, id, projectId: project.id, requestId: request.requestId, inputHash, taskKey: request.taskKey, name,
+      const exporter = await resolveExporter(request.exporterName, request.exporterAccount);
+      const batch = { version: 1, id, projectId: project.id, requestId: request.requestId, inputHash, taskKey: request.taskKey, name, exporter,
         createdAt: new Date().toISOString(), outputBase, folder, destination, mode, planCount: selected.length, draftsFolder: destination === 'jianying' ? outputBase : folder, cancelRequested: false,
-        items: mode === 'combined' ? [{ id: '000', planId: selected.map(({ plan }) => plan.id).join(','), label: `合并 ${selected.length} 条方案`,
+        items: mode === 'combined' ? [{ id: '000', planId: selected.map(({ plan }) => plan.id).join(','), planIds: selected.map(({ plan }) => plan.id), label: `合并 ${selected.length} 条方案`,
           exportName: exportBaseName(name), status: 'preparing', progress: 0, outputs: [], retryable: false }] : selected.map(({ plan, ordinal }) => {
           const suffix = `_方案${String(ordinal).padStart(3, '0')}`;
           return { id: String(ordinal).padStart(3, '0'), planId: plan.id, label: `方案 ${String(ordinal).padStart(3, '0')}`,
@@ -372,6 +419,7 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
       const previousJob = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
       if (previousJob?.status === 'done') {
         Object.assign(item, { status: 'done', progress: 1, outputs: [...(previousJob.outputs ?? [])], retryable: false }); delete item.error;
+        await recordItemExport(project, batch, item);
       } else if (previousJob && ['waiting', 'running'].includes(previousJob.status)) {
         throw new HttpError(409, '这条任务仍在导出，未重复加入队列');
       } else items.push(item);

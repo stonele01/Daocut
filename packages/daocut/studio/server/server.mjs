@@ -71,6 +71,8 @@ import { createStructurePlanInputReader, readProductRecoveryState } from './stru
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
 import { createStructureWorkspace } from './structure-workspace.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
+import { structureDraftContext } from './structure-drafts.mjs';
+import { recordPlanExports } from './structure-export-history.mjs';
 import { createWholeLivePipeline } from './whole-live-pipeline.mjs';
 import { transcriptReviewRoute } from './transcript-review.mjs';
 import { createProjectMoveGate } from './project-move-gate.mjs';
@@ -121,9 +123,9 @@ export function desktopInstaller(os, arch, base = DESKTOP_FILES) {
  * which its window needs). `editorDir`: the built editor to serve (by default studio/ui/dist); an app that builds
  * Studio's editor into a page of its own (its chat beside it) serves that one. `working`: the folders an app's agent
  * is working in right now (an app with a chat), which cannot be renamed or deleted meanwhile. Resolves once both servers listen.
- * @param {{ port?: number, key?: string, openBrowser?: (url: string) => void, advertise?: boolean, onQuit?: () => void, stays?: boolean, editorDir?: string, working?: () => string[], authorizeTask?: () => Promise<unknown>, liveAnalysis?: Parameters<typeof createLiveAnalysis>[0], productDiscovery?: Parameters<typeof createProductDiscovery>[0], sharedAnalysis?: Parameters<typeof createSharedAnalysis>[0], requireAnalysisPlan?: boolean, analysisServices?: () => Promise<unknown>, structureDraftsRoot?: () => string | null | Promise<string | null> }} [options]
+ * @param {{ port?: number, key?: string, openBrowser?: (url: string) => void, advertise?: boolean, onQuit?: () => void, stays?: boolean, editorDir?: string, working?: () => string[], authorizeTask?: () => Promise<unknown>, getCompanyUser?: () => Promise<{ id?: string | null, username?: string | null, name?: string | null } | null>, liveAnalysis?: Parameters<typeof createLiveAnalysis>[0], productDiscovery?: Parameters<typeof createProductDiscovery>[0], sharedAnalysis?: Parameters<typeof createSharedAnalysis>[0], requireAnalysisPlan?: boolean, analysisServices?: () => Promise<unknown>, structureDraftsRoot?: () => string | null | Promise<string | null> }} [options]
  */
-export async function startStudio({ port = 4747, key, openBrowser = systemBrowser, advertise = false, onQuit, stays = false, editorDir = EDITOR_DIR, working = () => [], authorizeTask = async () => {}, liveAnalysis, productDiscovery, requireAnalysisPlan = false, analysisServices, sharedAnalysis, structureDraftsRoot = () => installedDraftsFolder('jianying') } = {}) {
+export async function startStudio({ port = 4747, key, openBrowser = systemBrowser, advertise = false, onQuit, stays = false, editorDir = EDITOR_DIR, working = () => [], authorizeTask = async () => {}, getCompanyUser = async () => null, liveAnalysis, productDiscovery, requireAnalysisPlan = false, analysisServices, sharedAnalysis, structureDraftsRoot = () => installedDraftsFolder('jianying') } = {}) {
   // Service callbacks can only be supplied by trusted startup code; browser requests cannot enable them.
   const liveAnalysisRoute = createLiveAnalysis(liveAnalysis);
   const productDiscoveryRoute = createProductDiscovery(productDiscovery);
@@ -165,8 +167,68 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
 
   /** where each project's exports report their progress: the pages watching it */
   const exportRoots = new Map();
-  const exports = createExports({ onChange: (job) => { const root = exportRoots.get(job.project); if (root) watchers.emit(root, { type: 'export', job }); } });
-  const structureBatches = createStructureBatchExports({ plans: structurePlans, exports, outputRoot: exportsRoot, revealFolder: openFile, draftsRoot: structureDraftsRoot });
+  const recordedDirectExportJobs = new Set();
+  const recordingDirectExportJobs = new Set();
+  const pendingDirectHistoryWrites = new Set();
+  const resolveExporter = async (fallbackName, fallbackAccount) => {
+    const companyUser = await Promise.resolve(getCompanyUser()).catch(() => null);
+    const exporterName = String(companyUser?.name || companyUser?.username || fallbackName || '').trim().slice(0, 60) || '本机员工';
+    const exporterAccount = String(companyUser?.username || fallbackAccount || '').trim().slice(0, 60) || undefined;
+    return { exporterName, ...(exporterAccount ? { exporterAccount } : {}) };
+  };
+  const markDirectJobRecorded = (jobId) => {
+    if (recordedDirectExportJobs.size >= 2000) recordedDirectExportJobs.clear();
+    recordedDirectExportJobs.add(jobId);
+  };
+  const syncDirectExportJob = (job, knownRoot) => {
+    if (!job || job.internal || job.status !== 'done') return;
+    if (recordedDirectExportJobs.has(job.id) || recordingDirectExportJobs.has(job.id)) return;
+    const root = knownRoot || exportRoots.get(job.project);
+    if (!root) return;
+    recordingDirectExportJobs.add(job.id);
+    const task = (async () => {
+      const draftCtx = await structureDraftContext(root);
+      if (!draftCtx?.parentRoot || !draftCtx?.planId) {
+        markDirectJobRecorded(job.id);
+        return;
+      }
+      const exporter = await resolveExporter();
+      const method = job.kind || 'export';
+      const methodLabel = method === 'nle' ? '剪映草稿' : ['video', 'social', 'alpha'].includes(method) ? '导出成片' : (job.label || '导出');
+      await recordPlanExports(draftCtx.parentRoot, [{
+        id: `direct:${job.id}:${draftCtx.planId}`,
+        planId: draftCtx.planId,
+        ...exporter,
+        exportedAt: new Date(job.finishedAt || Date.now()).toISOString(),
+        method,
+        methodLabel,
+      }]);
+      markDirectJobRecorded(job.id);
+      watchers.emit(draftCtx.parentRoot, { type: 'structure-export-history' });
+    })().catch((err) => {
+      console.error('[export-history] direct export record failed:', err);
+    }).finally(() => {
+      recordingDirectExportJobs.delete(job.id);
+      pendingDirectHistoryWrites.delete(task);
+    });
+    pendingDirectHistoryWrites.add(task);
+  };
+  const exports = createExports({
+    onChange: (job) => {
+      const root = exportRoots.get(job.project);
+      if (root) watchers.emit(root, { type: 'export', job });
+      syncDirectExportJob(job, root);
+    },
+  });
+  const structureBatches = createStructureBatchExports({
+    plans: structurePlans,
+    exports,
+    outputRoot: exportsRoot,
+    revealFolder: openFile,
+    draftsRoot: structureDraftsRoot,
+    resolveExporter,
+    onPlanExported: (root) => watchers.emit(root, { type: 'structure-export-history' }),
+  });
   const structureWorkspace = createStructureWorkspace({ plans: structurePlans, batches: structureBatches, exports });
   /** films fetched from GitHub into the library (fetch-repo.mjs), each opened as a project when it lands */
   const fetches = createFetches({ library: libraryRoot, open: (folder) => openProject(folder) });
@@ -572,6 +634,9 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
     if (parts.length === 1) {
       if (req.method === 'GET') {
         const list = (await listProjects()).filter(p => !internalStructureDraft(p.path));
+        if (url.searchParams.get('includeOverview') !== '1') {
+          return json(res, 200, { projects: list.map(p => (agentIn(p.path) ? { ...p, working: true } : p)) });
+        }
         const projects = new Array(list.length);
         let cursor = 0;
         const worker = async () => {
@@ -992,7 +1057,9 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
        how many subtitle cues the film has (the subtitle choices need some), and how big the project and its parts are */
     if (rest === 'exports') {
       if (req.method === 'GET') {
-        return json(res, 200, { exports: exports.list(project.id), folder: exportsRoot(), can: await exportCapabilities(), drafts: draftApps(), subtitles: await exports.subtitles(project.path), project: await projectSizes(project.path) });
+        const list = exports.list(project.id);
+        for (const job of list) syncDirectExportJob(job, project.path);
+        return json(res, 200, { exports: list, folder: exportsRoot(), can: await exportCapabilities(), drafts: draftApps(), subtitles: await exports.subtitles(project.path), project: await projectSizes(project.path) });
       }
       if (req.method === 'POST') {
         exportRoots.set(project.id, project.path);
@@ -1173,6 +1240,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
     for (const socket of streamSockets) socket.destroy();
     await new Promise((done) => editor.close(() => done(undefined)));
     await exporting;
+    await Promise.allSettled([...pendingDirectHistoryWrites]);
   }
   return studio;
 }

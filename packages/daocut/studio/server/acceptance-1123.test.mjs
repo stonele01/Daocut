@@ -503,7 +503,12 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
     assert.equal(ovBefore.exportStarted, false);
     assert.equal(ovBefore.unfinishedExportFiles, 0);
 
-    const listBefore = await api('/api/projects');
+    const listFast = await api('/api/projects');
+    const listedFast = listFast.projects.find(p => p.id === projectId);
+    assert.ok(listedFast, 'default GET /api/projects returns project quickly');
+    assert.equal(listedFast.overview, undefined, 'default GET /api/projects skips expensive overview scan');
+
+    const listBefore = await api('/api/projects?includeOverview=1');
     const listed = listBefore.projects.find(p => p.id === projectId);
     assert.equal(listed.overview.productsWithoutFirstPlan, 3);
     assert.equal(listed.overview.unusedCandidateOpenings, 3);

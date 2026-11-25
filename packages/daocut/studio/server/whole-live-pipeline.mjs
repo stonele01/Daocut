@@ -158,15 +158,18 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     }
   }
 
-  async function status(root) {
-    const [saved, existing] = await Promise.all([readProgress(root), inspectExisting(root)]);
+  async function status(root, { includeExisting = false } = {}) {
+    const [saved, existing] = await Promise.all([
+      readProgress(root),
+      includeExisting ? inspectExisting(root) : Promise.resolve(undefined),
+    ]);
     const active = activeRuns.has(root);
     const pauseRequested = Boolean(saved?.pauseRequested || pauseRequests.has(root));
-    if (!saved) return { status: 'idle', active: false, pauseRequested, existing, sources: {}, products: {} };
+    if (!saved) return { status: 'idle', active: false, pauseRequested, ...(existing ? { existing } : {}), sources: {}, products: {} };
     if (saved.status === 'running' && !active) {
-      return { ...saved, status: 'interrupted', active: false, pauseRequested: false, resumable: true, existing };
+      return { ...saved, status: 'interrupted', active: false, pauseRequested: false, resumable: true, ...(existing ? { existing } : {}) };
     }
-    return { ...saved, active, existing, ...(active ? { pauseRequested } : {}) };
+    return { ...saved, active, ...(existing ? { existing } : {}), ...(active ? { pauseRequested } : {}) };
   }
 
   async function pause(root) {
@@ -504,7 +507,8 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
       return true;
     }
     if (rest === 'whole-live/status' && req.method === 'GET') {
-      json(res, 200, await status(root));
+      const includeExisting = new URL(req.url, 'http://localhost').searchParams.get('includeExisting') === '1';
+      json(res, 200, await status(root, { includeExisting }));
       return true;
     }
     if (rest === 'whole-live/start' && req.method === 'POST') {

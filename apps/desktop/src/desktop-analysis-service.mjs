@@ -9,6 +9,10 @@ export function createDesktopTextService({ roster, company = () => null, quota =
       if (!client) throw Object.assign(new Error('请先配置并登录公司服务以使用共享分析'), { code: 'SHARED_COMPANY_UNAVAILABLE' });
       return client.sharedAnalysis(message.action, message.body);
     }
+    if (message?.operation === 'company-user') {
+      const user = company()?.state?.()?.user;
+      return user ? { id: user.id ?? null, username: user.username ?? null, name: user.name ?? null } : null;
+    }
     if (message?.operation === 'company-asr-settings') {
       const client = company();
       if (!client) return null;
