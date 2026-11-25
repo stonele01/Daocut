@@ -63,10 +63,13 @@
 1. **接口与协议**（保持现有 `flash` 默认 100% 向后兼容）：
    - Submit：`POST https://openspeech.bytedance.com/api/v3/auc/bigmodel/submit`（`X-Api-Resource-Id: volc.seedasr.auc`、`X-Api-Sequence: -1`）
    - Query：`POST https://openspeech.bytedance.com/api/v3/auc/bigmodel/query`（同 `X-Api-Request-Id`，`body: {}`）
-2. **新增可配置增强能力**（默认关闭，仅在配置启用时发送，确保旧测试与旧环境行为不变）：
-   - **情绪/副语言识别**：`doubaoEnableEmotion`（公司后台 `doubaoAsrEnableEmotion`），启用后在 Submit `request` 附加 `enable_emotion_detection: true`；
-   - **上下文热词增强**：`doubaoHotwords`（公司后台 `doubaoAsrHotwords`），支持逗号/换行分隔的品名/成分/价格术语，启用后附加 `corpus: { context: JSON.stringify({ hotwords }) }`；
-   - **回包解析与毫秒级词时间戳透传**：`doubaoResult()` 从 `utterances[i].additions` 提取 `emotion`、副语言 `events`/`paralinguistic`、`speech_rate` 等，挂载至标准化 `cues[i]`，并完整保留词级毫秒 `words` 供口水边界词级精裁参考。
+2. **新增可配置增强能力与官方 2.0 参数全量补齐**（默认关闭，仅在配置启用时发送，确保 `'flash'` 与旧测试 100% 向后兼容）：
+   - **语义顺滑锁死关闭与数字规范化**：无论极速版或标准版 `2.0`，请求显式固定 **`enable_ddc: false`** 与 **`enable_itn: true`**（严防模型文本去语气词但保留音频口水时长，导致逐字毫秒时间戳与主播嘴型错位）；
+   - **情绪/副语言 + 逐句语速 + 音量联合开关**：`doubaoEnableEmotion`（公司后台 `doubaoAsrEnableEmotion`）开启后，在标准版 `submit` 请求体自动附带 **`enable_emotion_detection: true`**、**`show_speech_rate: true`**、**`show_volume: true`**（亦支持独立布尔覆盖字段）；`doubaoResult()` 同步从 `utterances[i].additions` 与句级兜底提取 `emotion`、`events`/`paralinguistic`、`speechRate`、`volume`，通过 `transcription-seams.mjs` 与 `product-transcript-range.mjs` 全链透传至分析阶段，并将**高音量 + 高语速 + 情绪标签**联合加权识别「破价呐喊钩子」与「高潮逼单」（`acousticBoost` / `climaxPush`）；
+   - **说话人分离与场控/助播杂音剔除（`enable_speaker_info`）**：开启增强模式后提交 **`enable_speaker_info: true`**，透传每句 `speaker` 标签；在 `analyzeSpeakers()` 按累计发言时长占比自动判定最高者为主讲主播（Primary Speaker），对非主讲人的短促插话（「扣个1」「换好电池了」「321上链接」等）标记 **`speakerRole: 'offscreen_assistant'`**、降级为 `pending` 并在 `inspectAiOrderInput` 中硬拦截（`AI_ORDER_OFFSCREEN_SPEAKER`），禁止混入钩子或成片主体；未返回或仅单一说话人时安全回退；
+   - **热词与商品名称自动注入 `corpus.context`**：通过 `mergeHotwords()` 将手动 `doubaoHotwords` 与当前工程可见商品名称（`productNames`，由 `live-analysis.mjs` -> `desktop-analysis-services.mjs` -> `product-transcription.mjs` 传入）自动合并去重，按官方结构注入 `corpus: { context: JSON.stringify({ hotwords: [{ word }] }) }`；
+   - **提交阶段优雅降级**：若服务商账号尚未开通某增强参数导致 `submit` 排队前被明确拒绝（HTTP `400`/`403` 或 `X-Api-Status-Code` `45000001`/`45000010`），以新 `X-Api-Request-Id` 自动回退为基础标准版参数重提一次，同时保留外层 `requestId` 维持收据恢复一致性（`402`/`429`/`5xx`/网络错误及受理成功均绝不触发重提）；
+   - **官方 `image_url` 视觉上下文接口边界核实结论**：经核对火山引擎 `openspeech.bytedance.com/api/v3/auc/bigmodel`（`volc.seedasr.auc`）官方多模态文档，`image_url` 上下文要求传入**外部公网可访问的图片 URL**（如 TOS 签名/公开链接，单图体积等受网关限制），标准音频识别接口并不提供稳定的本地视频帧二进制/Base64 直传协议。为严格防止将客户本地未公开素材外传至第三方公网图床，Daocut **不在 ASR 阶段上传本地视频帧到外部 `image_url`**，视觉画面协同全部通过本地 FFmpeg 管道 `lightweight-visual-tags.mjs` 离线完成。
 3. **配置链路**：
    - `keys.mjs` (`AsrOptions`) ↔ `providers/index.mjs` (`/api/providers/doubao/options`) ↔ `apps/company-service` (`company-data.mjs` + `app.js`) ↔ `desktop-analysis-services.mjs` ↔ Studio UI `ProvidersSection.tsx`（在已连接的豆包行下方提供紧凑配置项）。
 

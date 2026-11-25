@@ -345,7 +345,16 @@ export function validateAiPricedResponse(input, value, options = {}) {
       const hasIntro = sequence.some(id => checked.reviews.get(id)?.review.roles.includes('intro'));
       const priceEarly = sequence.slice(0, 2).some(id => prices.get(id)?.kind === 'current' || isPriceComparisonText(units.get(id)?.text, checked.reviews.get(id)?.review.roles));
       const pricePushMatched = sequence.some((id, idx) => idx > 0 && checked.reviews.get(id)?.review.roles.includes('purchase') && (prices.has(sequence[idx - 1]) || checked.reviews.get(sequence[idx - 1])?.review.roles.includes('price')));
-      editorMeta = { hasIntro, priceEarly, pricePushMatched, bodyChronological: true, fissionRole };
+      const openingAcousticBoost = checked.reviews.get(sequence[0])?.review.acousticBoost ?? 0;
+      const climaxPurchasePush = sequence.some((id) => {
+        const rev = checked.reviews.get(id)?.review;
+        return rev?.roles.includes('purchase') && (rev.climaxPush || rev.highVolume || rev.fastSpeechRate || (rev.acousticBoost ?? 0) >= 15);
+      });
+      editorMeta = {
+        hasIntro, priceEarly, pricePushMatched, bodyChronological: true, fissionRole,
+        ...(openingAcousticBoost > 0 ? { acousticHookBoost: openingAcousticBoost } : {}),
+        ...(climaxPurchasePush ? { climaxPurchasePush: true } : {}),
+      };
     }
     counts.set(sequence[0], count + 1);
     plans.push({ ...checked.plans[index], ...editorMeta, id: `ai-${hash([inspected.version, checked.plans[index].id, selected.map(id => prices.get(id))])}`,
@@ -353,7 +362,11 @@ export function validateAiPricedResponse(input, value, options = {}) {
     sequences.push(sequence);
   }
   if (editorGrade && plans.length > 1) {
-    const scorePlan = (plan) => (plan.priceEarly ? 30 : 0) + (plan.pricePushMatched ? 25 : 0) + Math.round((plan.visualContinuityScore ?? 70) * 0.2);
+    const scorePlan = (plan) => (plan.priceEarly ? 30 : 0)
+      + (plan.pricePushMatched ? 25 : 0)
+      + (plan.climaxPurchasePush ? 15 : 0)
+      + Math.round((plan.acousticHookBoost ?? 0) * 0.5)
+      + Math.round((plan.visualContinuityScore ?? 70) * 0.2);
     const ranked = plans.map((plan, idx) => ({ plan, sequence: sequences[idx], idx, score: scorePlan(plan) }))
       .sort((a, b) => b.score - a.score || a.idx - b.idx);
     plans.splice(0, plans.length, ...ranked.map(item => item.plan));

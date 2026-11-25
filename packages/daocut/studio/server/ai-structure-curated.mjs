@@ -29,9 +29,12 @@ export function inspectAiCuratedInput(engineInput) {
     if (engineInput.editorGradeRules) {
       const score = (item) => {
         let s = 0;
-        if (item.review.priceComparison || isPriceComparisonText(item.text, item.review.roles)) s += 100;
+        const isPriceComp = Boolean(item.review.priceComparison || isPriceComparisonText(item.text, item.review.roles));
+        if (isPriceComp) s += 100;
         if (item.review.roles.includes('price') && item.review.roles.includes('purchase')) s += 40;
         if (item.review.emotionHook || detectEmotionHook(item.text).isEmotionHook) s += 30;
+        if (Number.isFinite(item.review.acousticBoost)) s += item.review.acousticBoost;
+        if (isPriceComp && (item.review.highVolume || item.review.fastSpeechRate || item.review.emotionHook)) s += 20;
         return s;
       };
       const diff = score(b) - score(a);

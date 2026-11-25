@@ -2,10 +2,13 @@ import { validateTranscriptCues } from './transcription-segments.mjs';
 
 const normalize = text => text.replace(/[\s，。！？；、]/gu, '');
 const overlaps = (a, b) => a.startMs < b.endMs && a.endMs > b.startMs;
-const plain = ({ text, startMs, endMs, emotion, events, additions }) => ({
+const plain = ({ text, startMs, endMs, emotion, events, speechRate, volume, speaker, additions }) => ({
   text, startMs, endMs,
   ...(emotion ? { emotion } : {}),
   ...(Array.isArray(events) && events.length ? { events } : {}),
+  ...(typeof speechRate === 'number' && Number.isFinite(speechRate) ? { speechRate } : {}),
+  ...(typeof volume === 'number' && Number.isFinite(volume) ? { volume } : {}),
+  ...(typeof speaker === 'string' && speaker ? { speaker } : {}),
   ...(additions && typeof additions === 'object' ? { additions } : {}),
 });
 const reviewError = () => Object.assign(new Error('转写接缝待核对；已完成分段保留，无需重新上传音频。'), { code: 'ASR_BOUNDARY_REVIEW' });

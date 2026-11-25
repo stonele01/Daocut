@@ -17,22 +17,41 @@ const STANDARD_SLOW_POLL_INTERVAL_MS = 12_000;
 const AUDIO_FORMATS = new Set(['wav', 'ogg', 'mp3', 'm4a']);
 
 /**
- * Parse hotword strings or arrays into a clean deduplicated list (max 100).
- * @param {unknown} raw
+ * Merge manual hotwords and product names into a clean deduplicated list (max 100).
+ * @param {...unknown} inputs
  * @returns {string[]}
  */
-function parseHotwords(raw) {
-  const parts = Array.isArray(raw)
-    ? raw.flatMap((item) => typeof item === 'string' ? item.split(/[\r\n,;，；]+/u) : [])
-    : typeof raw === 'string' ? raw.split(/[\r\n,;，；]+/u) : [];
+export function mergeHotwords(...inputs) {
   const seen = new Set();
-  for (const part of parts) {
-    const clean = part.trim();
-    if (clean && clean.length <= 64) seen.add(clean);
+  const pushItem = (/** @type {unknown} */ raw) => {
+    const parts = Array.isArray(raw)
+      ? raw.flatMap((item) => {
+        if (typeof item === 'string') return item.split(/[\r\n,;，；]+/u);
+        if (item && typeof item === 'object' && typeof (/** @type {any} */ (item)).word === 'string') {
+          return (/** @type {any} */ (item)).word.split(/[\r\n,;，；]+/u);
+        }
+        return [];
+      })
+      : typeof raw === 'string' ? raw.split(/[\r\n,;，；]+/u) : [];
+    for (const part of parts) {
+      const clean = part.trim();
+      if (clean && clean.length <= 64) seen.add(clean);
+      if (seen.size >= 100) return;
+    }
+  };
+  for (const input of inputs) {
+    pushItem(input);
     if (seen.size >= 100) break;
   }
   return [...seen];
 }
+
+/**
+ * Resolve optional boolean with fallback to default value.
+ * @param {unknown} explicit
+ * @param {boolean} fallback
+ */
+const resolveOptBool = (explicit, fallback) => typeof explicit === 'boolean' ? explicit : fallback;
 
 /**
  * Resolve Flash vs Standard 2.0 configuration with strict backward compatibility ('flash' default).
@@ -48,7 +67,10 @@ export function resolveDoubaoAsrConfig(options = {}) {
     : '';
   const trimmedId = rawId.trim();
   const enableEmotion = Boolean(options?.enableEmotion ?? options?.doubaoEnableEmotion ?? options?.doubaoAsrEnableEmotion);
-  const hotwords = parseHotwords(options?.hotwords ?? options?.doubaoHotwords ?? options?.doubaoAsrHotwords);
+  const showSpeechRate = resolveOptBool(options?.showSpeechRate ?? options?.doubaoShowSpeechRate ?? options?.doubaoAsrShowSpeechRate, enableEmotion);
+  const showVolume = resolveOptBool(options?.showVolume ?? options?.doubaoShowVolume ?? options?.doubaoAsrShowVolume, enableEmotion);
+  const enableSpeakerInfo = resolveOptBool(options?.enableSpeakerInfo ?? options?.doubaoEnableSpeakerInfo ?? options?.doubaoAsrEnableSpeakerInfo, enableEmotion);
+  const hotwords = mergeHotwords(options?.hotwords ?? options?.doubaoHotwords ?? options?.doubaoAsrHotwords, options?.productNames);
   if (mode === 'standard') {
     const resourceId = trimmedId && trimmedId !== DOUBAO_FLASH_MODEL ? trimmedId : DOUBAO_STANDARD_MODEL;
     const submitEndpoint = serviceUrl('DOUBAO_SUBMIT', options?.submitEndpoint || DOUBAO_STANDARD_SUBMIT_ENDPOINT);
@@ -61,6 +83,9 @@ export function resolveDoubaoAsrConfig(options = {}) {
       submitEndpoint,
       queryEndpoint,
       enableEmotion,
+      showSpeechRate,
+      showVolume,
+      enableSpeakerInfo,
       hotwords,
     };
   }
@@ -74,7 +99,44 @@ export function resolveDoubaoAsrConfig(options = {}) {
     submitEndpoint: endpoint,
     queryEndpoint: null,
     enableEmotion,
+    showSpeechRate,
+    showVolume,
+    enableSpeakerInfo,
     hotwords,
+  };
+}
+
+/**
+ * Build Volcengine Seed-ASR / BigModel ASR request payload.
+ * Explicitly locks `enable_ddc: false` and `enable_itn: true` to preserve exact word-level mouth-sync bounds.
+ * @param {ReturnType<typeof resolveDoubaoAsrConfig>} config
+ * @param {{ audioBase64: string, audioFormat: string, productNames?: unknown, disableOptionalExtensions?: boolean }} params
+ */
+export function buildDoubaoRequestBody(config, { audioBase64, audioFormat, productNames, disableOptionalExtensions = false }) {
+  /** @type {Record<string, any>} */
+  const request = {
+    model_name: 'bigmodel',
+    enable_itn: true,
+    enable_punc: true,
+    enable_ddc: false,
+    show_utterances: true,
+  };
+  if (config.mode === 'standard' && !disableOptionalExtensions) {
+    if (config.enableEmotion) request.enable_emotion_detection = true;
+    if (config.showSpeechRate) request.show_speech_rate = true;
+    if (config.showVolume) request.show_volume = true;
+    if (config.enableSpeakerInfo) request.enable_speaker_info = true;
+    const mergedHotwords = mergeHotwords(config.hotwords, productNames);
+    if (mergedHotwords.length) {
+      request.corpus = {
+        context: JSON.stringify({ hotwords: mergedHotwords.map((word) => ({ word })) }),
+      };
+    }
+  }
+  return {
+    user: { uid: 'daocut-local' },
+    audio: { data: audioBase64, format: audioFormat },
+    request,
   };
 }
 
@@ -111,24 +173,38 @@ function flashQuotaError({ httpStatus, status, requestId }) {
   );
 }
 
-/** Extract optional Seed-ASR 2.0 emotion / paralinguistic additions from an utterance.
+/** Extract optional Seed-ASR 2.0 emotion / paralinguistic / acoustic / speaker additions from an utterance.
  * @param {any} line */
 function parseUtteranceAdditions(line) {
-  const raw = line?.additions;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const raw = line?.additions && typeof line.additions === 'object' && !Array.isArray(line.additions) ? line.additions : {};
   const emotion = typeof raw.emotion === 'string' && raw.emotion.trim() ? raw.emotion.trim().toLowerCase() : '';
   const rawEvents = Array.isArray(raw.events) ? raw.events
     : Array.isArray(raw.paralinguistic) ? raw.paralinguistic
     : Array.isArray(raw.sound_events) ? raw.sound_events : [];
   const events = [...new Set(rawEvents.map((/** @type {any} */ item) => typeof item === 'string' ? item.trim().toLowerCase() : typeof item?.type === 'string' ? item.type.trim().toLowerCase() : '').filter(Boolean))];
-  const speechRate = Number.isFinite(Number(raw.speech_rate)) ? Number(raw.speech_rate) : undefined;
+  const rawRate = raw.speech_rate ?? raw.speechRate ?? line?.speech_rate ?? line?.speechRate;
+  const speechRate = rawRate !== null && rawRate !== undefined && rawRate !== '' && Number.isFinite(Number(rawRate)) ? Number(rawRate) : undefined;
+  const rawVolume = raw.volume ?? raw.Volume ?? line?.volume;
+  const volume = rawVolume !== null && rawVolume !== undefined && rawVolume !== '' && Number.isFinite(Number(rawVolume)) ? Number(rawVolume) : undefined;
+  const rawSpeaker = raw.speaker ?? raw.speaker_id ?? line?.speaker ?? line?.speaker_id;
+  const speaker = typeof rawSpeaker === 'string' && rawSpeaker.trim()
+    ? rawSpeaker.trim()
+    : typeof rawSpeaker === 'number' && Number.isFinite(rawSpeaker)
+      ? String(rawSpeaker)
+      : '';
+  /** @type {Record<string, any>} */
   const additions = {};
   if (emotion) additions.emotion = emotion;
   if (events.length) additions.events = events;
   if (speechRate !== undefined) additions.speechRate = speechRate;
+  if (volume !== undefined) additions.volume = volume;
+  if (speaker) additions.speaker = speaker;
   return {
     ...(emotion ? { emotion } : {}),
     ...(events.length ? { events } : {}),
+    ...(speechRate !== undefined ? { speechRate } : {}),
+    ...(volume !== undefined ? { volume } : {}),
+    ...(speaker ? { speaker } : {}),
     ...(Object.keys(additions).length ? { additions } : {}),
   };
 }
@@ -205,42 +281,76 @@ async function postWithReconnect(send, ctx, requestId, phaseLabel) {
 
 /** @param {Record<string, unknown>} args @param {any} ctx @param {ReturnType<typeof resolveDoubaoAsrConfig>} config @param {string} src @param {Buffer} bytes @param {string} audioFormat @param {string} requestId */
 async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId) {
+  const anyCtx = /** @type {any} */ (ctx);
   const timeoutMs = Number.isFinite(ctx?.timeoutMs) && ctx.timeoutMs > 0 ? ctx.timeoutMs : STANDARD_TIMEOUT_MS;
   const fastMs = Number.isFinite(ctx?.fastPollIntervalMs) && ctx.fastPollIntervalMs > 0 ? ctx.fastPollIntervalMs : STANDARD_FAST_POLL_INTERVAL_MS;
   const slowMs = Number.isFinite(ctx?.slowPollIntervalMs) && ctx.slowPollIntervalMs > 0 ? ctx.slowPollIntervalMs : STANDARD_SLOW_POLL_INTERVAL_MS;
   const fastWindowMs = Number.isFinite(ctx?.fastPollWindowMs) && ctx.fastPollWindowMs >= 0 ? ctx.fastPollWindowMs : STANDARD_FAST_POLL_WINDOW_MS;
-  const secrets = [ctx.key, bytes.toString('base64')];
-  const baseHeaders = {
-    'Content-Type': 'application/json',
-    'X-Api-Key': ctx.key,
-    'X-Api-Resource-Id': config.resourceId,
-    'X-Api-Request-Id': requestId,
-  };
-  const submitRes = await postWithReconnect(() => fetch(config.submitEndpoint, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(180_000)]),
-    headers: { ...baseHeaders, 'X-Api-Sequence': '-1' },
-    body: JSON.stringify({
-      user: { uid: 'daocut-local' },
-      audio: { data: bytes.toString('base64'), format: audioFormat },
-      request: {
-        model_name: 'bigmodel', enable_itn: true, enable_punc: true, enable_ddc: false, show_utterances: true,
-        ...(config.enableEmotion ? { enable_emotion_detection: true } : {}),
-        ...(config.hotwords?.length ? { corpus: { context: JSON.stringify({ hotwords: config.hotwords }) } } : {}),
+  const audioBase64 = bytes.toString('base64');
+  const secrets = [ctx.key, audioBase64];
+  const productNames = args?.productNames ?? anyCtx?.productNames;
+  const submitWith = async (/** @type {string} */ activeId, /** @type {boolean} */ disableOptionalExtensions) => {
+    const reqBody = buildDoubaoRequestBody(config, { audioBase64, audioFormat, productNames, disableOptionalExtensions });
+    const res = await postWithReconnect(() => fetch(config.submitEndpoint, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(180_000)]),
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Api-Key': ctx.key,
+        'X-Api-Resource-Id': config.resourceId,
+        'X-Api-Request-Id': activeId,
+        'X-Api-Sequence': '-1',
       },
-    }),
-  }), ctx, requestId, 'standard submit ');
+      body: JSON.stringify(reqBody),
+    }), ctx, activeId, 'standard submit ');
+    return { res, reqBody };
+  };
 
-  const submitStatus = submitRes.headers.get('X-Api-Status-Code');
-  const submitMessage = submitRes.headers.get('X-Api-Message') || '';
+  let activeRequestId = requestId;
+  let { res: submitRes, reqBody } = await submitWith(activeRequestId, false);
+  let submitStatus = submitRes.headers.get('X-Api-Status-Code');
+  let submitMessage = submitRes.headers.get('X-Api-Message') || '';
+  const hasOptionalExtensions = Boolean(
+    reqBody.request.enable_emotion_detection
+    || reqBody.request.show_speech_rate
+    || reqBody.request.show_volume
+    || reqBody.request.enable_speaker_info
+    || reqBody.request.corpus,
+  );
+  let degradedExtensions = false;
+  let degradedReason = '';
+
+  // Graceful fallback only when submit explicitly refuses optional 2.0 parameters or permissions before queueing.
+  // Never retry after 20000000 acceptance or on billing (402), rate-limit (429), or 5xx responses even if a status code appears.
+  const canDegradeSubmit = hasOptionalExtensions
+    && submitStatus !== '20000000'
+    && submitRes.status !== 402
+    && submitRes.status !== 429
+    && submitRes.status < 500
+    && (submitRes.status === 400 || submitRes.status === 403 || submitStatus === '45000001' || submitStatus === '45000010');
+  if (canDegradeSubmit) {
+    degradedExtensions = true;
+    degradedReason = submitMessage || (submitStatus ? `status ${submitStatus}` : `HTTP ${submitRes.status}`);
+    activeRequestId = randomUUID();
+    ({ res: submitRes, reqBody } = await submitWith(activeRequestId, true));
+    submitStatus = submitRes.headers.get('X-Api-Status-Code');
+    submitMessage = submitRes.headers.get('X-Api-Message') || '';
+  }
+
   if (!submitRes.ok) {
     if (submitRes.status === 402) throw Object.assign(noBalance(NAME), { diagnostic: '服务返回 HTTP 402（余额或计费问题）' });
-    throw Object.assign(new Error(`Doubao Standard 2.0 submit HTTP ${submitRes.status}${submitMessage ? ` (${submitMessage})` : ''}. Request id: ${requestId}. Not retried.`), { diagnostic: `标准版 2.0 提交返回 HTTP ${submitRes.status}` });
+    throw Object.assign(new Error(`Doubao Standard 2.0 submit HTTP ${submitRes.status}${submitMessage ? ` (${submitMessage})` : ''}. Request id: ${activeRequestId}. Not retried.`), { diagnostic: `标准版 2.0 提交返回 HTTP ${submitRes.status}` });
   }
   if (submitStatus !== '20000000') {
-    throw Object.assign(new Error(`Doubao Standard 2.0 submit returned status ${submitStatus || 'unknown'}${submitMessage ? ` (${submitMessage})` : ''}. Request id: ${requestId}. Not retried.`), { diagnostic: `标准版 2.0 提交未受理（${submitStatus || '未知状态'}）` });
+    throw Object.assign(new Error(`Doubao Standard 2.0 submit returned status ${submitStatus || 'unknown'}${submitMessage ? ` (${submitMessage})` : ''}. Request id: ${activeRequestId}. Not retried.`), { diagnostic: `标准版 2.0 提交未受理（${submitStatus || '未知状态'}）` });
   }
 
   const queryEndpoint = config.queryEndpoint ?? DOUBAO_STANDARD_QUERY_ENDPOINT;
+  const queryHeaders = {
+    'Content-Type': 'application/json',
+    'X-Api-Key': ctx.key,
+    'X-Api-Resource-Id': config.resourceId,
+    'X-Api-Request-Id': activeRequestId,
+  };
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
   for (;;) {
@@ -249,29 +359,32 @@ async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId
     await sleep(Math.min(waitMs, Math.max(1, deadline - Date.now())), ctx.signal);
     const queryRes = await postWithReconnect(() => fetch(queryEndpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(60_000)]),
-      headers: baseHeaders,
+      headers: queryHeaders,
       body: '{}',
-    }), ctx, requestId, 'standard query ');
+    }), ctx, activeRequestId, 'standard query ');
     const queryStatus = queryRes.headers.get('X-Api-Status-Code');
     const queryMessage = queryRes.headers.get('X-Api-Message') || '';
     if (!queryRes.ok) {
       if (queryRes.status === 402) throw Object.assign(noBalance(NAME), { diagnostic: '服务返回 HTTP 402（余额或计费问题）' });
-      throw Object.assign(new Error(`Doubao Standard 2.0 query HTTP ${queryRes.status}${queryMessage ? ` (${queryMessage})` : ''}. Request id: ${requestId}. Not retried.`), { diagnostic: `标准版 2.0 查询返回 HTTP ${queryRes.status}` });
+      throw Object.assign(new Error(`Doubao Standard 2.0 query HTTP ${queryRes.status}${queryMessage ? ` (${queryMessage})` : ''}. Request id: ${activeRequestId}. Not retried.`), { diagnostic: `标准版 2.0 查询返回 HTTP ${queryRes.status}` });
     }
     if (queryStatus === '20000001' || queryStatus === '20000002') {
       if (Date.now() >= deadline) {
-        throw Object.assign(new Error(`豆包标准版 2.0 轮询超时（已超过 ${Math.round(timeoutMs / 60_000)} 分钟）；任务已提交，请在控制台核查。请求编号：${requestId}。`), { diagnostic: '标准版 2.0 轮询超时（60 分钟上限）' });
+        throw Object.assign(new Error(`豆包标准版 2.0 轮询超时（已超过 ${Math.round(timeoutMs / 60_000)} 分钟）；任务已提交，请在控制台核查。请求编号：${activeRequestId}。`), { diagnostic: '标准版 2.0 轮询超时（60 分钟上限）' });
       }
       continue;
     }
     let body;
     try { body = await queryRes.json(); }
     catch {
-      throw Object.assign(new Error(`Doubao response could not be read and may have charged. Check the console before retrying. Request id: ${requestId}. Not retried.`), { diagnostic: '标准版 2.0 查询回包未能完整读取' });
+      throw Object.assign(new Error(`Doubao response could not be read and may have charged. Check the console before retrying. Request id: ${activeRequestId}. Not retried.`), { diagnostic: '标准版 2.0 查询回包未能完整读取' });
     }
     if (ctx.onResponse && body !== undefined) {
       await ctx.onResponse({
-        provider: 'doubao', model: config.resourceId, requestId, httpStatus: queryRes.status,
+        provider: 'doubao', model: config.resourceId, requestId,
+        ...(activeRequestId !== requestId ? { providerRequestId: activeRequestId } : {}),
+        ...(degradedExtensions ? { degradedExtensions: true, degradedReason } : {}),
+        httpStatus: queryRes.status,
         serviceStatus: /** @type {string | null} */ (archivedBody(queryStatus, secrets)),
         body: archivedBody(body, secrets),
       });
@@ -283,7 +396,11 @@ async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId
     }
     return {
       files: [], index: [{ src, ...result, transcribed: true }],
-      receipt: { provider: 'doubao', model: config.resourceId, mode: 'standard', format: audioFormat, src, text: result.text, words: result.words.length, requestId },
+      receipt: {
+        provider: 'doubao', model: config.resourceId, mode: 'standard', format: audioFormat, src, text: result.text, words: result.words.length, requestId,
+        ...(activeRequestId !== requestId ? { providerRequestId: activeRequestId } : {}),
+        ...(degradedExtensions ? { degradedExtensions: true, degradedReason } : {}),
+      },
       cost: billedBy(NAME),
     };
   }
@@ -309,7 +426,7 @@ export default {
     const response = await postWithReconnect(() => fetch(config.endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(180_000)]),
       headers: { 'Content-Type': 'application/json', 'X-Api-Key': ctx.key, 'X-Api-Resource-Id': config.resourceId, 'X-Api-Request-Id': requestId, 'X-Api-Sequence': '-1' },
-      body: JSON.stringify({ user: { uid: 'daocut-local' }, audio: { data: bytes.toString('base64'), format: audioFormat }, request: { model_name: 'bigmodel', enable_itn: true, enable_punc: true, enable_ddc: false, show_utterances: true } }),
+      body: JSON.stringify(buildDoubaoRequestBody(config, { audioBase64: bytes.toString('base64'), audioFormat })),
     }), ctx, requestId, '');
     const status = response.headers.get('X-Api-Status-Code');
     let body;

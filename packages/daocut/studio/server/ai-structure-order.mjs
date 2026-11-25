@@ -43,6 +43,7 @@ export function inspectAiOrderInput(engineInput) {
       item.issues.push(issue); issues.push(issue);
     };
     if (counts.get(item.candidateId) !== 1) add('AI_ORDER_DUPLICATE_ID', '话术编号重复，不能确认取用的是哪一段。');
+    if (item.review?.speakerRole === 'offscreen_assistant') add('AI_ORDER_OFFSCREEN_SPEAKER', '助播/场控插话（offscreen_assistant），不能作为主讲述话术或开头进入成片。');
     const range = candidate?.cueRange;
     const first = Array.isArray(range) ? indices.indexOf(range[0]) : -1;
     const last = Array.isArray(range) ? indices.indexOf(range[1]) : -1;

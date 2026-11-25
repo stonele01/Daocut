@@ -1,5 +1,14 @@
 # Daocut 当前交接
 
+- **阶段二（补充轮次，基线 `2e174bd`，包版本保持 `0.2.94`，未打包 `.exe`）豆包 ASR 2.0 官方 4 项能力补齐**：
+  1. **语速与音量开关及声学高潮加权**（`doubao.mjs`、`transcription-seams.mjs`、`product-transcript-range.mjs`、`speech-granularity.mjs`、`text-structure.mjs`、`ai-structure-curated.mjs`、`ai-structure-priced.mjs`）：修复仅解析未开开关的遗漏，启用豆包 2.0 增强时透传 `show_speech_rate: true` 与 `show_volume: true`；跨接缝与词界完整保留 `speechRate` / `volume`，通过 `analyzeAcousticIntensity()` 将高音量 + 快语速 + 情绪标签加权识别「破价呐喊钩子」与「高潮逼单」（`acousticBoost` / `climaxPush`）。
+  2. **说话人分离剔除场控/助播杂音**：开启 `enable_speaker_info: true` 并透传 `speaker`；`analyzeSpeakers()` 按有效发言总时长识别主讲人，将助播/场控短促插话标为 `offscreen_assistant`（置 `status: 'pending'` 并由 `AI_ORDER_OFFSCREEN_SPEAKER` 硬拦截），单说话人或无标签时安全回退；`live-analysis.mjs` 同步扩展 `transcriptHash` 对 2.0 元数据敏感失效并在已完窗口恢复路径透传完整 `speakerStats` / `baselineCues`。
+  3. **显式锁死语义顺滑关闭与数字规范化**：全模式请求锁死 `enable_ddc: false`、`enable_itn: true`，避免字词时间戳与嘴型错位。
+  4. **商品名自动注入 `corpus.context`、优雅降级与 `image_url` 边界核实**：`live-analysis.mjs` → `desktop-analysis-services.mjs` → `product-transcription.mjs` 自动将可见商品名合并入 `corpus.context`（`{"hotwords":[{"word":"..."}]}`）；`submit` 仅在明确 `400`/`403`/`45000001`/`45000010` 且非 `20000000`/`402`/`429`/`5xx` 时用新 `X-Api-Request-Id` 优雅降级重提一次（保留外层 `requestId`）；[EDITOR-REVERSE-AND-ALGORITHM-DESIGN-0.2.94.md](./EDITOR-REVERSE-AND-ALGORITHM-DESIGN-0.2.94.md) 已记录 `image_url` 须外部公网 URL 的官方边界，视觉协同保持本地离线处理。
+  5. **审查与实测（`.tmp/verify-0294/`）**：Codex MCP（`gpt-5.6-sol`）初审指出 `doubao.mjs` 降级条件未显式排除 `402`/`429`/`5xx`/`20000000`（Blocking）及 `live-analysis.mjs` `transcriptHash`/恢复路径缺少完整上下文（High ×2），全部修复后复审返回 **`PASS`**；`npx pnpm@9.15.9 typecheck` 通过、`108/108` 服务端测试（含 `upgrade-0294.test.mjs` 6/6）及 `47/47` 公司服务测试全部通过，并已清理 `.release/win-x64*` 过渡构建目录。
+
+---
+
 ## 2026-11-25 `0.2.94` 实证切碎算法升级、豆包 2.0 情绪/热词转写、轻量化画面标签与 `v12` 一钩多出 2+1 拼结构引擎（`feat/whole-live-pipeline-0.2.91`）
 
 - **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于提交 `8bcbe69`（包版本 `0.2.93` → `0.2.94`：`packages/daocut/package.json`、`apps/desktop/package.json`）。严禁并全程未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`.fix286`、`.fix278`、`.p29`，也未修改 `G:\直播片段` 与 `G:\DaocutRecovery` 原片目录。

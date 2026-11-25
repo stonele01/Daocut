@@ -260,7 +260,7 @@ function rawResponseWriter(loc, requestId) {
   };
 }
 
-export async function transcribeProductSource(root, source, { getKey, signal = new AbortController().signal, retryUncertain = false, runProvider = doubao.run.bind(doubao), readAudio = extractAudio, audioFormat, asrConfig, audioPolicy = AUDIO_SEGMENT_POLICY, probeSource = probe, onProgress } = {}) {
+export async function transcribeProductSource(root, source, { getKey, signal = new AbortController().signal, retryUncertain = false, runProvider = doubao.run.bind(doubao), readAudio = extractAudio, audioFormat, asrConfig, productNames, audioPolicy = AUDIO_SEGMENT_POLICY, probeSource = probe, onProgress } = {}) {
   const key = `${root}\0${source?.id}`;
   if (running.has(key)) return running.get(key);
   const job = (async () => {
@@ -288,7 +288,7 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
       if (!Number.isFinite(durationMs) || durationMs <= 0) throw notSubmitted('source');
       source = { ...source, durationMs }; loc.durationMs = durationMs;
     }
-    if (Number.isFinite(source.durationMs) && source.durationMs > audioPolicy.targetMs) return transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, audioPolicy, onProgress });
+    if (Number.isFinite(source.durationMs) && source.durationMs > audioPolicy.targetMs) return transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, productNames, audioPolicy, onProgress });
     if (previous?.status === 'pending' && !retryUncertain) throw Object.assign(new Error('The previous transcription may have been submitted. Check the service before retrying.'), { code: 'ASR_SUBMISSION_UNCERTAIN' });
     if (typeof getKey !== 'function') throw notSubmitted('configuration');
     let credential;
@@ -304,8 +304,9 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
     const requestId = randomUUID();
     const state = { version: 1, status: 'pending', sourceId: loc.sourceId, assetPath: loc.assetPath, durationMs: source.durationMs, fingerprint: loc.fingerprint, requestId, attempts: [...(same(previous ?? {}, loc) ? previous?.attempts ?? [] : []), { requestId, startedAt: new Date().toISOString(), status: 'submitted' }] };
     await save(loc, state);
+    const cleanProductNames = Array.isArray(productNames) ? productNames.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim()) : [];
     let result;
-    try { result = await runProvider('asr', { src: source.assetPath, requestId: state.requestId, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}) }, { key: credential, signal, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, state.requestId) }); }
+    try { result = await runProvider('asr', { src: source.assetPath, requestId: state.requestId, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}) }, { key: credential, signal, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}), read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, state.requestId) }); }
     catch (error) {
       const recovered = await savedResponse(loc, state);
       if (recovered) { await save(loc, recovered); return view(recovered); }
@@ -335,7 +336,7 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
   try { return await job; } finally { if (running.get(key) === job) running.delete(key); }
 }
 
-async function transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, audioPolicy, onProgress }) {
+async function transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, productNames, audioPolicy, onProgress }) {
   const plan = planAudioSegments(source.durationMs, audioPolicy);
   const resolvedFormat = audioFormat ?? (readAudio === extractAudio ? 'mp3' : undefined);
   const modelTag = asrConfig?.mode === 'standard' && asrConfig?.model ? asrConfig.model : 'volc.bigasr.auc_turbo';
@@ -383,8 +384,9 @@ async function transcribeSegments(root, source, loc, { getKey, signal, retryUnce
     segment.attempts ??= []; segment.attempts.push({ requestId: segment.requestId, startedAt: segment.startedAt, status: 'submitted' });
     await persist(); await save(loc, state);
     await progress('transcribing');
+    const cleanProductNames = Array.isArray(productNames) ? productNames.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim()) : [];
     let result;
-    try { result = await runProvider('asr', { src: source.assetPath, requestId: segment.requestId, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}) }, { key: credential, signal, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, segment.requestId) }); }
+    try { result = await runProvider('asr', { src: source.assetPath, requestId: segment.requestId, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}) }, { key: credential, signal, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}), read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, segment.requestId) }); }
     catch (error) {
       if (await restoreSegment(segment)) continue;
       const attempt = segment.attempts.at(-1);

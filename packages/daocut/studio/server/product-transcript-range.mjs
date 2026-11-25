@@ -1,10 +1,13 @@
 import { HttpError } from './http.mjs';
 import { validateTranscriptCues } from './transcription-segments.mjs';
 
-const segment = ({ startMs, endMs, text, emotion, events, additions }) => ({
+const segment = ({ startMs, endMs, text, emotion, events, speechRate, volume, speaker, additions }) => ({
   startMs, endMs, text,
   ...(emotion ? { emotion } : {}),
   ...(Array.isArray(events) && events.length ? { events } : {}),
+  ...(typeof speechRate === 'number' && Number.isFinite(speechRate) ? { speechRate } : {}),
+  ...(typeof volume === 'number' && Number.isFinite(volume) ? { volume } : {}),
+  ...(typeof speaker === 'string' && speaker ? { speaker } : {}),
   ...(additions && typeof additions === 'object' ? { additions } : {}),
 });
 const overlaps = (a, b) => a.startMs < b.endMs && a.endMs > b.startMs;
@@ -40,6 +43,9 @@ export function productTranscriptRange(transcript, scope, durationMs) {
         text: joinWords(inRange),
         emotion: cue.emotion,
         events: cue.events,
+        speechRate: cue.speechRate,
+        volume: cue.volume,
+        speaker: cue.speaker,
         additions: cue.additions,
       }));
       cueIndices.push(index);

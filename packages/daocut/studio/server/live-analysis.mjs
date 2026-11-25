@@ -10,11 +10,20 @@ import { productTranscriptRange } from './product-transcript-range.mjs';
 import { mediaReviewCandidatesHash, validateProductMediaReview } from './product-media-review.mjs';
 import { validateProductVisualReview, visualReviewCandidatesHash } from './product-visual-review.mjs';
 import { extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
+import { analyzeSpeakers } from './speech-granularity.mjs';
 import { analyzeTextStructure, combineTextStructureWindows, recoverDeepSeekTextResponse, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
 const idle = () => ({ transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } });
 const file = (root, id) => join(root, '.film', 'live-analysis', `${createHash('sha256').update(id).digest('hex')}.json`);
-const segmentsOf = transcript => (transcript?.cues?.length ? transcript.cues : transcript?.words ?? []).map(({ startMs, endMs, text }) => ({ startMs, endMs, text }));
+const segmentsOf = transcript => (transcript?.cues?.length ? transcript.cues : transcript?.words ?? []).map(({ startMs, endMs, text, emotion, events, speechRate, volume, speaker, additions }) => ({
+  startMs, endMs, text,
+  ...(emotion ? { emotion } : {}),
+  ...(Array.isArray(events) && events.length ? { events } : {}),
+  ...(typeof speechRate === 'number' && Number.isFinite(speechRate) ? { speechRate } : {}),
+  ...(typeof volume === 'number' && Number.isFinite(volume) ? { volume } : {}),
+  ...(typeof speaker === 'string' && speaker ? { speaker } : {}),
+  ...(additions && typeof additions === 'object' ? { additions } : {}),
+}));
 const transcriptHash = transcript => createHash('sha256').update(JSON.stringify({ cues: segmentsOf(transcript), words: transcript?.words ?? [], ...(transcript?.unalignedRanges?.length ? { unalignedRanges: transcript.unalignedRanges } : {}), selection: 'whole-words-v1' })).digest('hex');
 export { transcriptHash as structureTranscriptHash };
 const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
@@ -404,7 +413,8 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
           if (expected?.fingerprint && await sourceFingerprint(root, source) !== expected.fingerprint) throw Object.assign(new Error('素材已变化，音频未发送'), { code: 'ASR_NOT_SUBMITTED', reason: 'source' });
           // Only an explicitly confirmed retry passes this authority through to
           // the trusted transcriber; GET/reopen never reach this callback.
-          const transcript = await transcribe(root, source, { retryUncertain, onProgress: async progress => { state.transcription.progress = progress; await persist(); }, ...(expected?.service ? { expectedService: expected.service } : {}) });
+          const productNames = [...new Set((current?.products ?? []).filter(p => !p.sharedLayoutHidden && !p.joinedInto && typeof p.name === 'string' && p.name.trim()).map(p => p.name.trim()))];
+          const transcript = await transcribe(root, source, { retryUncertain, ...(productNames.length ? { productNames } : {}), onProgress: async progress => { state.transcription.progress = progress; await persist(); }, ...(expected?.service ? { expectedService: expected.service } : {}) });
           if (!segmentsOf(transcript).length) throw new Error('转写没有可用的时间段');
           state.transcription = { status: 'complete', confirmationId, segments: [], sourceFingerprint: await sourceFingerprint(root, source), transcriptHash: transcriptHash(transcript) };
         } else {
@@ -422,6 +432,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
           const productId = selected.productId;
           const intervalId = selected.id;
           const baseArgs = { sourceId: id, productId, intervalId, cues, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, prompt: execution.prompt, cueEncoding: execution.cueEncoding, version: structureVersion };
+          const rangeSpeakerStats = analyzeSpeakers(cues);
           const windows = textStructureWindows({ ...baseArgs, ...windowPolicy });
           const attempt = resumedVersion ? previousAttempt : {
             id: randomUUID(), cacheIdentity, prompt: execution.prompt, cueEncoding: execution.cueEncoding, createdAt: new Date().toISOString(), elapsedMs: 0,
@@ -468,7 +479,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
               // Nonempty normalized candidates use the legacy revalidation path
               // so their stored conditions/review survive. Empty output needs
               // its explicit contract marker because there is no candidate.
-              const output = withSourceIndices(await analyzeTextStructure({ ...args, client: async () => ({ ...(!entry.output.candidates.length && entry.output.schema ? { schema: entry.output.schema } : {}), candidates: entry.output.candidates.map(candidate => ({ firstCue: windowCueIndices.indexOf(candidate.cueRange[0]), lastCue: windowCueIndices.indexOf(candidate.cueRange[1]), tags: candidate.tags, details: candidate.details })), issues: entry.output.issues }) }));
+              const output = withSourceIndices(await analyzeTextStructure({ ...args, speakerStats: rangeSpeakerStats, baselineCues: cues, client: async () => ({ ...(!entry.output.candidates.length && entry.output.schema ? { schema: entry.output.schema } : {}), candidates: entry.output.candidates.map(candidate => ({ firstCue: windowCueIndices.indexOf(candidate.cueRange[0]), lastCue: windowCueIndices.indexOf(candidate.cueRange[1]), tags: candidate.tags, details: candidate.details })), issues: entry.output.issues }) }));
               output.candidates.forEach((candidate, index) => { candidate.id = entry.output.candidates[index].id; });
               outputs.push(output);
               continue;
@@ -482,7 +493,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             await saveProgress();
             const startedAt = Date.now();
             try {
-              const output = withSourceIndices(await analyzeTextStructure({ ...args, words: transcript.words, client: async request => {
+              const output = withSourceIndices(await analyzeTextStructure({ ...args, words: transcript.words, speakerStats: rangeSpeakerStats, baselineCues: cues, client: async request => {
                 const recovered = replaceInvalidReply ? undefined : recoverDeepSeekTextResponse(entry.receipt, request);
                 if (recovered !== undefined) { entry.recoveredFromResponse = true; return recovered; }
                 if (expected?.recoverOnly) throw Object.assign(new Error('本窗口没有可离线恢复的完整响应；已恢复窗口已保存，未发送模型请求'), { code: 'MODEL_RESPONSE_REQUIRED' });

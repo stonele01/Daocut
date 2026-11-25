@@ -56,6 +56,7 @@ export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSetting
     return transcribeProductSource(root, source, {
       retryUncertain: options.retryUncertain === true,
       asrConfig: initial.asrConfig,
+      ...(Array.isArray(options.productNames) && options.productNames.length ? { productNames: options.productNames } : {}),
       getKey: async () => (await check()).key,
       onProgress: options.onProgress,
       ...(readAudio ? { readAudio } : {}),

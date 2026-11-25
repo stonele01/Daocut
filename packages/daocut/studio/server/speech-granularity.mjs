@@ -12,6 +12,153 @@ const EMOTION_PHRASE_RE = /(?:疯了|都?颤抖|真没见过这么玩|不服就�
 
 const ASR_HIGH_EMOTION = new Set(['excited', 'angry', 'surprised', 'happy', 'enthusiastic', 'urgent']);
 const ASR_HIGH_EVENTS = new Set(['laughter', 'exclamation', 'cheering', 'gasp', 'scream', 'applause']);
+const OFFSCREEN_ASSISTANT_RE = /(?:扣个?[1一]|打个?[1一]|换好?电池|拿个?样板|拿一?下(?:样品|链接)|3[、，,]?2[、，,]?1[，,]?上链接|已经?上了|改好了|加库存|上\d+单|链接上好|准备好了)/u;
+
+/** @param {number[]} values */
+function median(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Measure volume & speech-rate surges relative to baseline cues (or absolute fallback thresholds).
+ * @param {Array<{ volume?: number, speechRate?: number, additions?: { volume?: number, speechRate?: number } }>} [cues]
+ * @param {Array<{ volume?: number, speechRate?: number, additions?: { volume?: number, speechRate?: number } }>} [baselineCues]
+ */
+export function analyzeAcousticIntensity(cues = [], baselineCues = []) {
+  const num = (/** @type {unknown} */ v) => typeof v === 'number' && Number.isFinite(v) ? v : null;
+  const volumes = cues.map((c) => num(c?.volume ?? c?.additions?.volume)).filter((v) => v !== null);
+  const rates = cues.map((c) => num(c?.speechRate ?? c?.additions?.speechRate)).filter((v) => v !== null);
+  const baseVolumes = baselineCues.map((c) => num(c?.volume ?? c?.additions?.volume)).filter((v) => v !== null);
+  const baseRates = baselineCues.map((c) => num(c?.speechRate ?? c?.additions?.speechRate)).filter((v) => v !== null);
+  const baseVol = baseVolumes.length >= 2 ? median(baseVolumes) : null;
+  const baseRate = baseRates.length >= 2 ? median(baseRates) : null;
+
+  const maxVolume = volumes.length ? Math.max(...volumes) : null;
+  const maxSpeechRate = rates.length ? Math.max(...rates) : null;
+  const highVolume = maxVolume !== null && (
+    baseVol !== null
+      ? maxVolume >= baseVol + 3.0
+      : (maxVolume <= 0 ? maxVolume >= -14 : maxVolume >= 70)
+  );
+  const fastSpeechRate = maxSpeechRate !== null && (
+    baseRate !== null && baseRate > 0
+      ? maxSpeechRate >= baseRate * 1.18
+      : maxSpeechRate >= 4.8
+  );
+  const acousticBoost = (highVolume ? 15 : 0) + (fastSpeechRate ? 12 : 0) + (highVolume && fastSpeechRate ? 8 : 0);
+  return { highVolume, fastSpeechRate, acousticBoost, maxVolume, maxSpeechRate };
+}
+
+/**
+ * Analyze Seed-ASR 2.0 speaker diarization statistics across a product range or recording.
+ * Returns `enabled: false` safely when fewer than 2 distinct speakers exist.
+ * @param {Array<{ startMs?: number, endMs?: number, speaker?: string, additions?: { speaker?: string } }>} [cues]
+ */
+export function analyzeSpeakers(cues = []) {
+  /** @type {Map<string, { durationMs: number, cueCount: number, firstStartMs: number }>} */
+  const stats = new Map();
+  let totalLabeledMs = 0;
+  for (const cue of cues) {
+    const raw = cue?.speaker ?? cue?.additions?.speaker;
+    const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+    if (!speaker) continue;
+    const startMs = Number.isFinite(cue?.startMs) ? Number(cue.startMs) : 0;
+    const endMs = Number.isFinite(cue?.endMs) ? Number(cue.endMs) : startMs;
+    const dur = Math.max(250, endMs - startMs);
+    const prev = stats.get(speaker) ?? { durationMs: 0, cueCount: 0, firstStartMs: startMs };
+    prev.durationMs += dur;
+    prev.cueCount += 1;
+    prev.firstStartMs = Math.min(prev.firstStartMs, startMs);
+    stats.set(speaker, prev);
+    totalLabeledMs += dur;
+  }
+  if (stats.size < 2 || totalLabeledMs <= 0) {
+    return {
+      enabled: false,
+      primarySpeaker: /** @type {string | null} */ (null),
+      speakerDurations: /** @type {Record<string, number>} */ ({}),
+      totalLabeledMs,
+      offscreenSpeakers: new Set(),
+    };
+  }
+  const ranked = [...stats.entries()].sort((a, b) => b[1].durationMs - a[1].durationMs || a[1].firstStartMs - b[1].firstStartMs);
+  const primarySpeaker = ranked[0][0];
+  const offscreenSpeakers = new Set(
+    ranked
+      .slice(1)
+      .filter(([, info]) => info.durationMs / totalLabeledMs <= 0.35)
+      .map(([id]) => id),
+  );
+  const speakerDurations = Object.fromEntries(ranked.map(([id, info]) => [id, info.durationMs]));
+  return { enabled: true, primarySpeaker, speakerDurations, totalLabeledMs, offscreenSpeakers };
+}
+
+/**
+ * Determine whether an individual cue is a brief offscreen assistant/crew interjection.
+ * @param {{ text?: string, startMs?: number, endMs?: number, speaker?: string, additions?: { speaker?: string } }} cue
+ * @param {ReturnType<typeof analyzeSpeakers> | null} [speakerStats]
+ */
+export function isOffscreenAssistantCue(cue, speakerStats = null) {
+  if (!speakerStats?.enabled || !cue) return false;
+  const raw = cue.speaker ?? cue.additions?.speaker;
+  const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+  if (!speaker || !speakerStats.offscreenSpeakers.has(speaker)) return false;
+  const dur = Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) ? Math.max(0, Number(cue.endMs) - Number(cue.startMs)) : 0;
+  const clean = cleanSpan(cue.text);
+  return OFFSCREEN_ASSISTANT_RE.test(clean) || isFillerText(clean) || clean.length <= 18 || dur <= 6000;
+}
+
+/**
+ * Classify a candidate segment's dominant speaker (`host`, `cohost`, or `offscreen_assistant`).
+ * @param {Array<{ text?: string, startMs?: number, endMs?: number, speaker?: string, additions?: { speaker?: string } }>} lines
+ * @param {ReturnType<typeof analyzeSpeakers> | null} [speakerStats]
+ */
+export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
+  if (!speakerStats?.enabled || !Array.isArray(lines) || !lines.length) return null;
+  /** @type {Map<string, number>} */
+  const perSpeaker = new Map();
+  let labeledDuration = 0;
+  let offscreenAssistantDuration = 0;
+  /** @type {typeof lines} */
+  const offscreenLines = [];
+  for (const cue of lines) {
+    const raw = cue?.speaker ?? cue?.additions?.speaker;
+    const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+    if (!speaker) continue;
+    const dur = Number.isFinite(cue?.startMs) && Number.isFinite(cue?.endMs) ? Math.max(250, Number(cue.endMs) - Number(cue.startMs)) : 250;
+    labeledDuration += dur;
+    perSpeaker.set(speaker, (perSpeaker.get(speaker) ?? 0) + dur);
+    if (speakerStats.offscreenSpeakers.has(speaker)) {
+      offscreenAssistantDuration += dur;
+      offscreenLines.push(cue);
+    }
+  }
+  if (!labeledDuration || !perSpeaker.size) return null;
+  const dominantSpeaker = [...perSpeaker.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  const dominantText = offscreenLines.map((c) => cleanSpan(c.text)).join('');
+  const allOffscreenBrief = offscreenLines.length > 0 && (
+    offscreenLines.every((cue) => isOffscreenAssistantCue(cue, speakerStats))
+    || OFFSCREEN_ASSISTANT_RE.test(dominantText)
+  );
+  if (offscreenAssistantDuration / labeledDuration >= 0.75 && allOffscreenBrief) {
+    return {
+      speaker: dominantSpeaker,
+      isPrimarySpeaker: false,
+      isOffscreenAssistant: true,
+      speakerRole: /** @type {const} */ ('offscreen_assistant'),
+    };
+  }
+  const isPrimarySpeaker = dominantSpeaker === speakerStats.primarySpeaker;
+  return {
+    speaker: dominantSpeaker,
+    isPrimarySpeaker,
+    isOffscreenAssistant: false,
+    speakerRole: /** @type {'host' | 'cohost'} */ (isPrimarySpeaker ? 'host' : 'cohost'),
+  };
+}
 
 const VISUAL_ACTION_RE = /(?:(?:你看|看看|看这|看下|摸摸?|拉一?拉|扯一?扯|涂了?|试一?试|测一?测|展示|特写).{0,10}(?:弹性|弹力|区别|纹路|饱满|包边|走线|厚度|毛|绒|面料|水分|油分|上身|版型|细节|好评|截图|报告|对比|色沉)|给你(?:试|看)一下|你摸摸|看区别|看这里|立马饱满|这是涂了的手|这是没涂|上身的感觉|多顺多亮)/u;
 
@@ -42,11 +189,12 @@ export function isFillerText(text) {
 }
 
 /**
- * Detect emotion hook using both Seed-ASR 2.0 emotion/event labels and text cues.
+ * Detect emotion/climax hook using Seed-ASR 2.0 emotion/event labels, acoustic surges (volume + speech rate), and text cues.
  * @param {string} text
- * @param {Array<{ emotion?: string, events?: string[], additions?: { emotion?: string, events?: string[] } }>} [cues]
+ * @param {Array<{ emotion?: string, events?: string[], volume?: number, speechRate?: number, additions?: { emotion?: string, events?: string[], volume?: number, speechRate?: number } }>} [cues]
+ * @param {Array<{ volume?: number, speechRate?: number, additions?: { volume?: number, speechRate?: number } }>} [baselineCues]
  */
-export function detectEmotionHook(text, cues = []) {
+export function detectEmotionHook(text, cues = [], baselineCues = []) {
   const sourceText = String(text ?? '');
   const triggers = [];
   let asrEmotion = '';
@@ -72,13 +220,20 @@ export function detectEmotionHook(text, cues = []) {
   const exclamations = sourceText.match(/[！!]/gu)?.length ?? 0;
   if (exclamations >= 2 || /[！!]{2,}/u.test(sourceText)) triggers.push('punctuation:exclamation');
 
+  const acoustic = analyzeAcousticIntensity(cues, baselineCues);
+  if (acoustic.highVolume) triggers.push('acoustic:high-volume');
+  if (acoustic.fastSpeechRate) triggers.push('acoustic:fast-rate');
+
   const uniqueTriggers = [...new Set(triggers)];
-  const hasAsr = uniqueTriggers.some((t) => t.startsWith('asr'));
-  const hasText = uniqueTriggers.some((t) => !t.startsWith('asr'));
+  const hasAsr = uniqueTriggers.some((t) => t.startsWith('asr') || t.startsWith('acoustic:'));
+  const hasText = uniqueTriggers.some((t) => !t.startsWith('asr') && !t.startsWith('acoustic:'));
+  const isShoutHook = Boolean((acoustic.highVolume && acoustic.fastSpeechRate) || (acoustic.highVolume && (hasAsr || hasText)));
   const source = hasAsr && hasText ? 'hybrid' : hasAsr ? 'asr' : hasText ? 'text' : 'none';
   return {
     isEmotionHook: uniqueTriggers.length > 0,
-    emotion: asrEmotion || (hasText ? 'high-arousal' : null),
+    isShoutHook,
+    acousticBoost: acoustic.acousticBoost,
+    emotion: asrEmotion || (isShoutHook ? 'high-arousal' : hasText ? 'high-arousal' : null),
     triggers: uniqueTriggers,
     source,
   };
@@ -103,12 +258,12 @@ export function detectVisualActionCue(text, visualTag = null) {
 }
 
 /**
- * Trim pure conversational filler cues at the start/end of a multi-cue candidate without harming emotion hooks, visual demos, or cited evidence.
+ * Trim pure conversational filler cues or offscreen assistant/crew interjections at the start/end of a multi-cue candidate without harming emotion hooks, visual demos, or cited evidence.
  * @param {{ firstCue: number, lastCue: number, price?: { evidence?: number[] }, subject?: { evidence?: number[] } }} item
- * @param {Array<{ text: string, emotion?: string, events?: string[] }>} cues
- * @param {{ protectEmotion?: boolean, protectAction?: boolean }} [options]
+ * @param {Array<{ text: string, startMs?: number, endMs?: number, emotion?: string, events?: string[], volume?: number, speechRate?: number, speaker?: string, additions?: { emotion?: string, events?: string[], volume?: number, speechRate?: number, speaker?: string } }>} cues
+ * @param {{ protectEmotion?: boolean, protectAction?: boolean, speakerStats?: ReturnType<typeof analyzeSpeakers> | null }} [options]
  */
-export function trimFillerBoundaryCues(item, cues, { protectEmotion = true, protectAction = true } = {}) {
+export function trimFillerBoundaryCues(item, cues, { protectEmotion = true, protectAction = true, speakerStats = null } = {}) {
   let firstCue = item.firstCue;
   let lastCue = item.lastCue;
   if (!Number.isInteger(firstCue) || !Number.isInteger(lastCue) || firstCue >= lastCue) {
@@ -121,7 +276,9 @@ export function trimFillerBoundaryCues(item, cues, { protectEmotion = true, prot
   const canTrimCue = (/** @type {number} */ index) => {
     if (protectedCues.has(index)) return false;
     const cue = cues[index];
-    if (!cue || !isFillerText(cue.text)) return false;
+    if (!cue) return false;
+    if (isOffscreenAssistantCue(cue, speakerStats)) return true;
+    if (!isFillerText(cue.text)) return false;
     if (protectEmotion && detectEmotionHook(cue.text, [cue]).isEmotionHook) return false;
     if (protectAction && detectVisualActionCue(cue.text).actionProtected) return false;
     return true;

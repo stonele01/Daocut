@@ -5,14 +5,19 @@ import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import doubao, {
+  buildDoubaoRequestBody,
   DOUBAO_FLASH_MODEL,
   DOUBAO_STANDARD_MODEL,
   doubaoResult,
+  mergeHotwords,
   resolveDoubaoAsrConfig,
 } from './providers/doubao.mjs';
 import { inspectAudioSeams } from './transcription-seams.mjs';
 import { productTranscriptRange } from './product-transcript-range.mjs';
 import {
+  analyzeAcousticIntensity,
+  analyzeSpeakers,
+  classifyCandidateSpeaker,
   classifyCoreTiers,
   computeWordLevelTrim,
   detectEmotionHook,
@@ -21,6 +26,7 @@ import {
   isPriceComparisonText,
   trimFillerBoundaryCues,
 } from './speech-granularity.mjs';
+import { analyzeTextStructure } from './text-structure.mjs';
 import {
   computeFrameFeatures,
   extractLightweightVisualTags,
@@ -35,6 +41,8 @@ import {
   validateAiStructureResponse,
 } from './ai-structure.mjs';
 import { inspectAiOrderInput } from './ai-structure-order.mjs';
+import { inspectAiCuratedInput } from './ai-structure-curated.mjs';
+import { structureTranscriptHash } from './live-analysis.mjs';
 import { flexibleInput, inspectAiPricedInput } from './ai-structure-priced.mjs';
 
 const verifyTmpRoot = resolve(import.meta.dirname, '../../../../.tmp/verify-0294/test-runs');
@@ -207,7 +215,14 @@ test('Doubao 2.0 ASR sends enable_emotion_detection & corpus.context only when c
 
   const submitReq = capturedBodies.find((c) => c.url === '/submit')?.body?.request;
   assert.equal(submitReq.enable_emotion_detection, true);
-  assert.deepEqual(JSON.parse(submitReq.corpus.context), { hotwords: ['美丽诺全羊毛', '重组胶原', '防脱洗发水'] });
+  assert.equal(submitReq.show_speech_rate, true);
+  assert.equal(submitReq.show_volume, true);
+  assert.equal(submitReq.enable_speaker_info, true);
+  assert.equal(submitReq.enable_ddc, false);
+  assert.equal(submitReq.enable_itn, true);
+  assert.deepEqual(JSON.parse(submitReq.corpus.context), {
+    hotwords: [{ word: '美丽诺全羊毛' }, { word: '重组胶原' }, { word: '防脱洗发水' }],
+  });
   const resultCues = result.index[0].cues;
   assert.equal(resultCues[0].emotion, 'excited');
   assert.deepEqual(resultCues[0].events, ['exclamation']);
@@ -614,5 +629,275 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
     plans: [['c0', 'c1', 'c3', 'c5']],
   });
   assert.equal(mixedFollowupOk.plans.length, 1, `mixed core+purchase opening followup must not trigger chronology violation: ${JSON.stringify(mixedFollowupOk.issues)}`);
+});
+
+test('Doubao 2.0 ASR enhanced parameters: speech_rate, volume, speaker diarization, enable_ddc: false, project product hotwords, graceful fallback, and acoustic/assistant ranking', async (t) => {
+  // 1) Strict request lock & backward compatibility
+  const flashBody = buildDoubaoRequestBody(resolveDoubaoAsrConfig(), { audioBase64: 'AAAA', audioFormat: 'mp3', productNames: ['全羊毛马甲'] });
+  assert.equal(flashBody.request.enable_ddc, false);
+  assert.equal(flashBody.request.enable_itn, true);
+  assert.equal(Object.hasOwn(flashBody.request, 'enable_speaker_info'), false);
+  assert.equal(Object.hasOwn(flashBody.request, 'show_speech_rate'), false);
+  assert.equal(Object.hasOwn(flashBody.request, 'show_volume'), false);
+  assert.equal(Object.hasOwn(flashBody.request, 'corpus'), false);
+
+  const mergedWords = mergeHotwords('防脱洗发水, 美丽诺', ['全羊毛马甲', '防脱洗发水', '  ']);
+  assert.deepEqual(mergedWords, ['防脱洗发水', '美丽诺', '全羊毛马甲']);
+
+  const stdWithProducts = buildDoubaoRequestBody(
+    resolveDoubaoAsrConfig({ mode: 'standard', enableEmotion: true, hotwords: '抗起球' }),
+    { audioBase64: 'AAAA', audioFormat: 'mp3', productNames: ['美丽诺全羊毛马甲', '抗起球'] },
+  );
+  assert.equal(stdWithProducts.request.enable_emotion_detection, true);
+  assert.equal(stdWithProducts.request.show_speech_rate, true);
+  assert.equal(stdWithProducts.request.show_volume, true);
+  assert.equal(stdWithProducts.request.enable_speaker_info, true);
+  assert.equal(stdWithProducts.request.enable_ddc, false);
+  assert.equal(stdWithProducts.request.enable_itn, true);
+  assert.deepEqual(JSON.parse(stdWithProducts.request.corpus.context), {
+    hotwords: [{ word: '抗起球' }, { word: '美丽诺全羊毛马甲' }],
+  });
+
+  // 2) Metadata propagation for speaker, volume, speechRate through doubaoResult -> seams -> productTranscriptRange (full + sliced)
+  const parsed20 = doubaoResult({
+    audio_info: { duration: 10000 },
+    result: {
+      text: '扣个1全羊毛29块9',
+      utterances: [
+        {
+          text: '老铁们扣个1',
+          start_time: 0,
+          end_time: 1200,
+          additions: { speaker: 'speaker_1', speech_rate: 3.1, volume: -20.5 },
+          words: [{ text: '老铁们', start_time: 0, end_time: 600 }, { text: '扣个1', start_time: 600, end_time: 1200 }],
+        },
+        {
+          text: '269改价29块9手速快点',
+          start_time: 1500,
+          end_time: 5000,
+          additions: { speaker: 'speaker_0', emotion: 'excited', speech_rate: 6.2, volume: -7.5, events: ['exclamation'] },
+          words: [{ text: '269改价', start_time: 1500, end_time: 2600 }, { text: '29块9手速快点', start_time: 2600, end_time: 5000 }],
+        },
+      ],
+    },
+  }, '20000000');
+  assert.equal(parsed20.cues[0].speaker, 'speaker_1');
+  assert.equal(parsed20.cues[0].volume, -20.5);
+  assert.equal(parsed20.cues[1].speaker, 'speaker_0');
+  assert.equal(parsed20.cues[1].speechRate, 6.2);
+  assert.equal(parsed20.cues[1].volume, -7.5);
+
+  const seamRes = inspectAudioSeams([
+    { id: 's0', startMs: 0, endMs: 6000, coreStartMs: 0, coreEndMs: 5500, cues: parsed20.cues, words: [] },
+    { id: 's1', startMs: 5200, endMs: 10000, coreStartMs: 5500, coreEndMs: 10000, cues: [{ text: '一号链接马上下单', startMs: 600, endMs: 2800, speaker: 'speaker_0', volume: -10.0, speechRate: 5.5 }], words: [] },
+  ], 10000);
+  const seamShout = seamRes.outside.find((c) => c.text.includes('269'));
+  assert.equal(seamShout?.speaker, 'speaker_0');
+  assert.equal(seamShout?.volume, -7.5);
+  assert.equal(seamShout?.speechRate, 6.2);
+
+  const slicedRange = productTranscriptRange({
+    cues: parsed20.cues,
+    words: parsed20.rawWords.map((w) => ({ text: w.text, startMs: w.start_time, endMs: w.end_time })),
+  }, { startMs: 600, endMs: 5000 }, 5000);
+  assert.equal(slicedRange.segments[0].text, '扣个1');
+  assert.equal(slicedRange.segments[0].speaker, 'speaker_1');
+  assert.equal(slicedRange.segments[1].speaker, 'speaker_0');
+  assert.equal(slicedRange.segments[1].volume, -7.5);
+  assert.equal(slicedRange.segments[1].speechRate, 6.2);
+
+  // 3) Graceful submit-stage degradation on 45000001 / HTTP 400 with new providerRequestId while keeping outer requestId
+  const submitCalls = [];
+  const degradeServer = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    submitCalls.push({ url: req.url, reqId: req.headers['x-api-request-id'], body });
+    if (req.url === '/submit') {
+      if (submitCalls.length === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '45000001', 'X-Api-Message': 'unsupported optional flags' }).end('{}');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '20000000' }).end('{}');
+      return;
+    }
+    if (req.url === '/query') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '20000000' }).end(JSON.stringify({
+        audio_info: { duration: 3000 },
+        result: { text: '降级转写成功', utterances: [{ text: '降级转写成功', start_time: 100, end_time: 2100, words: [{ text: '降级转写成功', start_time: 100, end_time: 2100 }] }] },
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => degradeServer.listen(0, '127.0.0.1', r));
+  t.after(() => degradeServer.close());
+  const { port: degradePort } = degradeServer.address();
+
+  const outerReqId = '33333333-4444-4555-8666-777777777777';
+  const degradedOut = await doubao.run('asr', {
+    src: 'clip.mp3',
+    requestId: outerReqId,
+    productNames: ['防脱洗发水'],
+    asrConfig: resolveDoubaoAsrConfig({
+      mode: 'standard',
+      enableEmotion: true,
+      submitEndpoint: `http://127.0.0.1:${degradePort}/submit`,
+      queryEndpoint: `http://127.0.0.1:${degradePort}/query`,
+    }),
+  }, {
+    key: 'synthetic-key',
+    signal: new AbortController().signal,
+    fastPollIntervalMs: 5,
+    slowPollIntervalMs: 5,
+    read: async () => Buffer.from('ID3-test-audio'),
+    onResponse: async () => {},
+  });
+  assert.equal(submitCalls.filter((c) => c.url === '/submit').length, 2);
+  assert.equal(submitCalls[0].body.request.enable_speaker_info, true);
+  assert.equal(submitCalls[1].body.request.enable_ddc, false);
+  assert.equal(submitCalls[1].body.request.enable_speaker_info, undefined);
+  assert.equal(submitCalls[1].body.request.corpus, undefined);
+  assert.notEqual(submitCalls[1].reqId, outerReqId);
+  assert.equal(submitCalls[2].reqId, submitCalls[1].reqId);
+  assert.equal(degradedOut.receipt.requestId, outerReqId);
+  assert.equal(degradedOut.receipt.degradedExtensions, true);
+
+  // Never degrades on HTTP 402/429/5xx (even with 45000001 status header) or HTTP 400 with 20000000 acceptance
+  let billingHits = 0;
+  const billingServer = createServer((_req, res) => {
+    billingHits += 1;
+    res.writeHead(402, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '45000001' }).end('{}');
+  });
+  await new Promise((r) => billingServer.listen(0, '127.0.0.1', r));
+  t.after(() => billingServer.close());
+  await assert.rejects(
+    doubao.run('asr', {
+      src: 'clip.mp3',
+      requestId: outerReqId,
+      asrConfig: resolveDoubaoAsrConfig({ mode: 'standard', enableEmotion: true, submitEndpoint: `http://127.0.0.1:${billingServer.address().port}/submit` }),
+    }, { key: 'k', signal: new AbortController().signal, read: async () => Buffer.from('ID3-test') }),
+    /balance/i,
+  );
+  assert.equal(billingHits, 1, '402 with 45000001 status header must never trigger a fallback retry');
+
+  let acceptedBadHttpHits = 0;
+  const acceptedBadHttpServer = createServer((_req, res) => {
+    acceptedBadHttpHits += 1;
+    res.writeHead(400, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '20000000' }).end('{}');
+  });
+  await new Promise((r) => acceptedBadHttpServer.listen(0, '127.0.0.1', r));
+  t.after(() => acceptedBadHttpServer.close());
+  await assert.rejects(
+    doubao.run('asr', {
+      src: 'clip.mp3',
+      requestId: outerReqId,
+      asrConfig: resolveDoubaoAsrConfig({ mode: 'standard', enableEmotion: true, submitEndpoint: `http://127.0.0.1:${acceptedBadHttpServer.address().port}/submit` }),
+    }, { key: 'k', signal: new AbortController().signal, read: async () => Buffer.from('ID3-test') }),
+    /submit HTTP 400/,
+  );
+  assert.equal(acceptedBadHttpHits, 1, 'HTTP 400 with status 20000000 must never retry');
+
+  // structureTranscriptHash invalidates when Doubao 2.0 metadata changes while keeping plain hashes unchanged
+  const plainHash = structureTranscriptHash({ cues: [{ startMs: 0, endMs: 1000, text: '测试' }], words: [] });
+  const enrichedHash = structureTranscriptHash({ cues: [{ startMs: 0, endMs: 1000, text: '测试', speaker: 'spk_crew', volume: -10, speechRate: 5.5 }], words: [] });
+  assert.notEqual(plainHash, enrichedHash);
+
+  // 4) Speaker diarization identifies host vs offscreen assistant, marks assistant pending & blocks in order inspection
+  const diarizedCues = [
+    { startMs: 0, endMs: 12000, text: '平时专柜四五百，这个美丽诺全羊毛今天破价只收29块9', speaker: 'spk_host', volume: -19, speechRate: 3.4 },
+    { startMs: 12000, endMs: 24000, text: '采用百分百美丽诺全羊毛，抗起球自发热非常保暖', speaker: 'spk_host', volume: -18, speechRate: 3.5 },
+    { startMs: 24000, endMs: 36000, text: '黑白米三个主推色百搭显瘦，洗后不缩水', speaker: 'spk_host', volume: -18, speechRate: 3.6 },
+    { startMs: 36000, endMs: 38000, text: '扣个1换好电池了321上链接', speaker: 'spk_crew', volume: -22, speechRate: 3.2 },
+    { startMs: 38000, endMs: 46000, text: '原价269今天疯狂破价29块9，只留前二十单现在立刻一号链接抢', speaker: 'spk_host', volume: -8, speechRate: 5.8, emotion: 'excited', events: ['exclamation'] },
+  ];
+  const spkStats = analyzeSpeakers(diarizedCues);
+  assert.equal(spkStats.enabled, true);
+  assert.equal(spkStats.primarySpeaker, 'spk_host');
+  assert.ok(spkStats.offscreenSpeakers.has('spk_crew'));
+  assert.equal(classifyCandidateSpeaker([diarizedCues[0]], spkStats)?.speakerRole, 'host');
+  assert.equal(classifyCandidateSpeaker([diarizedCues[3]], spkStats)?.speakerRole, 'offscreen_assistant');
+
+  const acousticSurged = analyzeAcousticIntensity([diarizedCues[4]], diarizedCues);
+  assert.equal(acousticSurged.highVolume, true);
+  assert.equal(acousticSurged.fastSpeechRate, true);
+  assert.equal(acousticSurged.acousticBoost, 35);
+
+  // Single-speaker safe fallback
+  assert.equal(analyzeSpeakers([{ startMs: 0, endMs: 3000, text: '测试' }]).enabled, false);
+
+  const analyzed = await analyzeTextStructure({
+    sourceId: 's-diar',
+    productId: 'p-diar',
+    intervalId: 'i-diar',
+    cues: diarizedCues,
+    rangeStartMs: 0,
+    rangeEndMs: 46000,
+    speakerStats: spkStats,
+    baselineCues: diarizedCues,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 0, lastCue: 0, tags: ['价格机制', '钩子'], price: { kind: 'current', evidence: [0] }, subject: { kind: 'self', evidence: [0] }, opening: { group: '价格开场', followup: '接卖点' } },
+        { firstCue: 3, lastCue: 3, tags: ['钩子'], subject: { kind: 'self', evidence: [3] }, opening: { group: '杂音误选', followup: '不能进成片' } },
+        { firstCue: 4, lastCue: 4, tags: ['价格机制', '逼单'], price: { kind: 'current', evidence: [4] }, subject: { kind: 'self', evidence: [4] }, opening: { group: '呐喊破价钩子', followup: '接卖点' } },
+      ],
+      issues: [],
+    }),
+  });
+  const assistantCand = analyzed.candidates.find((c) => c.cueRange[0] === 3);
+  const shoutCand = analyzed.candidates.find((c) => c.cueRange[0] === 4);
+  assert.equal(assistantCand?.details?.composition?.speakerRole, 'offscreen_assistant');
+  assert.equal(assistantCand?.details?.composition?.status, 'pending');
+  assert.equal(shoutCand?.details?.composition?.highVolume, true);
+  assert.equal(shoutCand?.details?.composition?.fastSpeechRate, true);
+  assert.equal(shoutCand?.details?.composition?.climaxPush, true);
+  assert.equal(shoutCand?.details?.composition?.acousticBoost, 35);
+
+  const orderCheck = inspectAiOrderInput({
+    scope: { sourceId: 's-diar', productId: 'p-diar', intervalId: 'i-diar', startMs: 0, endMs: 46000 },
+    cues: diarizedCues,
+    cueIndices: [0, 1, 2, 3, 4],
+    candidates: analyzed.candidates,
+    editorGradeRules: true,
+    flexibleClosing: true,
+  });
+  assert.equal(orderCheck.openingIds.includes(assistantCand.id), false);
+  assert.ok(orderCheck.issues.some((i) => i.code === 'AI_ORDER_OFFSCREEN_SPEAKER'));
+
+  // 5) Acoustic shout hook + climax purchase boosts ranking in curated openings and v12 plans
+  const curated = inspectAiCuratedInput({
+    scope: { sourceId: 's-diar', productId: 'p-diar', intervalId: 'i-diar', startMs: 0, endMs: 46000 },
+    cues: diarizedCues,
+    cueIndices: [0, 1, 2, 3, 4],
+    editorGradeRules: true,
+    flexibleClosing: true,
+    candidates: [
+      { id: 'flat-price', sourceId: 's-diar', productId: 'p-diar', intervalId: 'i-diar', startMs: 0, endMs: 12000, text: diarizedCues[0].text, cueRange: [0, 0], tags: [], details: analyzed.candidates[0].details },
+      { id: 'calm-core', sourceId: 's-diar', productId: 'p-diar', intervalId: 'i-diar', startMs: 12000, endMs: 24000, text: diarizedCues[1].text, cueRange: [1, 1], tags: [], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], requires: [], excludes: [], conditions: {} } } },
+      { id: 'shout-price', sourceId: 's-diar', productId: 'p-diar', intervalId: 'i-diar', startMs: 38000, endMs: 46000, text: diarizedCues[4].text, cueRange: [4, 4], tags: [], details: shoutCand.details },
+    ],
+  });
+  assert.equal(curated.openingIds[0], 'shout-price', 'acoustic shout price hook outranks flat price opening');
+
+  // High-volume + fast-rate shout hook + climax purchase push boosts plan score ahead of calm alternative
+  const scoredInput = makeEditorGradeFixture();
+  scoredInput.engineInput.candidates[8].details.composition.acousticBoost = 35;
+  scoredInput.engineInput.candidates[8].details.composition.highVolume = true;
+  scoredInput.engineInput.candidates[8].details.composition.fastSpeechRate = true;
+  scoredInput.engineInput.candidates[9].details.composition.climaxPush = true;
+  scoredInput.engineInput.candidates[9].details.composition.acousticBoost = 27;
+  const rankRes = validateAiStructureResponse(scoredInput, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [
+      ['c0', 'c2', 'c3', 'c6', 'c10', 'c9'], // calm price opening + climax push
+      ['c8', 'c2', 'c3', 'c6', 'c10', 'c9'], // shout price opening + climax push
+    ],
+  });
+  assert.equal(rankRes.plans.length, 2);
+  assert.equal(rankRes.sequences[0][0], 'c8');
+  assert.equal(rankRes.plans[0].acousticHookBoost, 35);
+  assert.equal(rankRes.plans[0].climaxPurchasePush, true);
 });
 
