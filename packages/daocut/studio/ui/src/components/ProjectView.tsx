@@ -10,10 +10,10 @@ import '../lib/storage-migration.ts';
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import type { StructureEditorBridge } from './StructureWorkspace';
-import type { ProjectOverviewSummary, WholeLiveProgress } from '@/lib/structure-workspace';
 import { StructurePlanPreview } from './StructurePlanPreview';
 import { settleDraftWrites } from '@/lib/draft-save-barrier';
-import { BookmarkPlus, ClipboardCopy, ClipboardPaste, GalleryVerticalEnd, Layers, LibraryBig, MessageSquarePlus, MonitorDown, Plus, Settings2, TriangleAlert, Upload, X } from 'lucide-react';
+import { BookmarkPlus, ClipboardCopy, ClipboardPaste, GalleryVerticalEnd, Layers, LibraryBig, MessageSquarePlus, MonitorDown, Settings2, TriangleAlert, Upload, X } from 'lucide-react';
+import type { WholeLiveProgress } from '@/lib/structure-workspace';
 import { applyOps } from '../../../server/ops.mjs';
 import { api, ApiError, PREFS_EVENT, projectEvents, type Clip, type Film, type Listing, type Op, type ProjectFilm, type ProjectSettings } from '@/api';
 import { useT } from '@/i18n';
@@ -1614,7 +1614,7 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
   const addProductCandidate = React.useCallback(async (id: string) => {
     const data = productData?.analysis;
     const candidate = data?.candidates.find((item) => item.id === id);
-    if (candidate && candidateUnavailable(candidate)) { toast.show('当前商品话术状态待核对，请点击商品卡「版本」徽标或「分析」按钮确认后再加入'); return; }
+    if (candidate && candidateUnavailable(candidate)) { toast.show('话术状态尚未核对，请刷新读取已有分析'); return; }
     const source = data?.sources.find((item) => item.id === candidate?.sourceId);
     const file = listing?.files.find((item) => item.path === source?.assetPath);
     if (!candidate || !file || file.link?.missing || (file.link?.source && file.link.source.status !== 'available')) { toast.show('来源视频不可用，无法加入成片'); return; }
@@ -1645,7 +1645,7 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
   const dragProductCandidate = React.useCallback((id: string, event: React.DragEvent, take?: { startMs: number; endMs: number }) => {
     const data = productData?.analysis;
     const candidate = data?.candidates.find((item) => item.id === id);
-    if (candidate && candidateUnavailable(candidate)) { event.preventDefault(); toast.show('当前商品话术状态待核对，请点击商品卡「版本」徽标或「分析」按钮确认后再加入'); return; }
+    if (candidate && candidateUnavailable(candidate)) { event.preventDefault(); toast.show('话术状态尚未核对，请刷新读取已有分析'); return; }
     const source = data?.sources.find((item) => item.id === candidate?.sourceId);
     const file = listing?.files.find((item) => item.path === source?.assetPath);
     if (!candidate || !file || !canDragCandidate(id)) {
@@ -1696,31 +1696,6 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
     if (paths.length && paths.every(Boolean)) return savedActions.bring(paths, into);
     return savedActions.upload(files, into, onProgress, t('assets.uploadFailed'));
   }, [t]);
-  const attachAssetsToProducts = React.useCallback((assets: string[]) => {
-    void api.files(projectId).then(setRawListing);
-    setFilesTick((n) => n + 1);
-    const current = productDataRef.current?.analysis;
-    if (!current || !assets.length) return;
-    const targetProduct = current.products.find((item) => item.id === selectedProductId) ?? current.products[0];
-    const sources = [...current.sources];
-    for (const assetPath of assets) {
-      if (!sources.some((item) => item.assetPath === assetPath)) {
-        sources.push({ id: productId(), assetPath, durationMs: null });
-      }
-    }
-    const products = targetProduct ? current.products.map((item) => {
-      if (item.id !== targetProduct.id) return item;
-      const ids = [...item.sourceIds];
-      for (const assetPath of assets) {
-        const source = sources.find((s) => s.assetPath === assetPath);
-        if (source && !ids.includes(source.id)) ids.push(source.id);
-      }
-      return { ...item, sourceIds: ids };
-    }) : current.products;
-    void saveProducts({ ...current, sources, products }, current)
-      .catch((error: unknown) => toast.showError(`视频已接入，但商品关联未保存：${error instanceof Error ? error.message : String(error)}`));
-  }, [projectId, selectedProductId, saveProducts, toast]);
-
   const mediaPool = () => (<div className="flex min-h-0 flex-1 flex-col">
     <div className="flex shrink-0 gap-1 border-b border-[var(--border)] px-2 py-1 text-[12px]">
       <button type="button" aria-pressed={assetsMode === 'media'} onClick={() => { assetsModeTouched.current = true; setAssetsMode('media'); }} className={`rounded px-2 py-1 transition ${assetsMode === 'media' ? 'bg-[var(--bg-hover)] font-semibold text-[var(--accent)] ring-1 ring-inset ring-[var(--accent)]' : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'}`}>素材</button>
@@ -1732,7 +1707,20 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
       <ProductPanel currentSourcePath={sourceFile?.path} tag={selectedTag} onTagChange={setSelectedTag} canDragCandidate={canDragCandidate} candidateUnavailable={candidateUnavailable} candidateHistorical={candidateHistorical} projectId={analysisProjectId} onReturnToProject={analysisProjectId !== projectId ? structure?.onReturnToProject : undefined} onAnalysisComplete={async () => { const result = await readProductAnalysis(analysisProjectId); productDataRef.current = result; setProductData(result); structure?.onAnalysisUpdated?.(); }} analysis={productData.analysis} history={productData.history} files={listing?.files ?? []} selectedProductId={selectedProductId}
         onSelectProduct={selectProduct} rangeSelection={selectedProductRange} onRangeSelectionChange={setProductRangeSelection} onCompose={structure?.onCompose} onSave={(next) => saveProducts(next, productData.analysis)} onRestore={async () => { if (productData.history) await saveProducts(productData.history, productData.analysis); }}
         onLocate={(sourceId, ms, candidateId, play) => { if (candidateId) setCandidateSelectionTick(value => value + 1); locateProductSource(sourceId, ms, candidateId, play); }} onAddCandidate={addProductCandidate} onDragCandidate={dragProductCandidate} onDragCandidateEnd={clearResourceDrag}
-        onOpenAddVideo={() => setAddVideoOpen(true)} onOpenSettings={() => setSettingsOpen('general')} />
+        sharedAdd={<SharedMediaAddPanel projectId={projectId} onAdded={(assets) => {
+          void api.files(projectId).then(setRawListing);
+          const product = productData.analysis.products.find((item) => item.id === selectedProductId);
+          if (!product) return;
+          const sources = [...productData.analysis.sources];
+          const ids = [...product.sourceIds];
+          for (const assetPath of assets) {
+            let source = sources.find((item) => item.assetPath === assetPath);
+            if (!source) { source = { id: productId(), assetPath, durationMs: null }; sources.push(source); }
+            if (!ids.includes(source.id)) ids.push(source.id);
+          }
+          void saveProducts({ ...productData.analysis, sources, products: productData.analysis.products.map((item) => item.id === product.id ? { ...item, sourceIds: ids } : item) }, productData.analysis)
+            .catch((error: unknown) => toast.showError(`视频已接入，但商品关联未保存：${error instanceof Error ? error.message : String(error)}`));
+        }} />} />
     ) : <p className="p-3 text-[12px] text-[var(--text-muted)]">正在读取商品数据</p> : mediaScope === 'saved' ? (
     <MediaPool
       key="saved"
@@ -3126,10 +3114,6 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
     void subs.transcribe().then((r) => { if (!r.ok) setSubtitleProblem({ text: r.error ?? '', connect: !!r.needsTranscriber }); });
   }, [subs, subtitleProblem]);
   const [desktopOpen, setDesktopOpen] = React.useState(false);
-  const [addVideoOpen, setAddVideoOpen] = React.useState(false);
-  const [addVideoBusy, setAddVideoBusy] = React.useState(false);
-  const [addVideoError, setAddVideoError] = React.useState('');
-  const addVideoInputRef = React.useRef<HTMLInputElement>(null);
   const headerOpsRef = React.useRef<HTMLDivElement>(null);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [historyAnchor, setHistoryAnchor] = React.useState<{ x: number; y: number } | null>(null);
@@ -3162,93 +3146,6 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
   };
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportClipId, setExportClipId] = React.useState<string | null>(null);
-  const ownerProjectId = structure?.ownerId ?? projectId;
-  const [overviewSummary, setOverviewSummary] = React.useState<ProjectOverviewSummary | null>(null);
-  const [wholeLive, setWholeLive] = React.useState<WholeLiveProgress | null>(null);
-  const [wholeLiveStarting, setWholeLiveStarting] = React.useState(false);
-  const [wholeLivePausing, setWholeLivePausing] = React.useState(false);
-  const [wholeLiveConfirmOpen, setWholeLiveConfirmOpen] = React.useState(false);
-  const [wholeLiveDetailOpen, setWholeLiveDetailOpen] = React.useState(false);
-  const prevWholeLiveStatusRef = React.useRef<WholeLiveProgress['status'] | null>(null);
-  const refreshOverview = React.useCallback(async () => {
-    try { setOverviewSummary(await api.overviewSummary(ownerProjectId)); } catch { /* Keep existing counters if summary is momentarily unavailable. */ }
-  }, [ownerProjectId]);
-  const acceptWholeLive = React.useCallback((next: WholeLiveProgress, notifyOnFinish: boolean) => {
-    const prev = prevWholeLiveStatusRef.current;
-    prevWholeLiveStatusRef.current = next.status;
-    setWholeLive(next);
-    if (notifyOnFinish && prev === 'running' && next.status !== 'running') {
-      void refreshOverview();
-      structure?.onAnalysisUpdated?.();
-      if (next.status === 'complete') toast.show('整场分析与拼结构已完成（未自动导出）');
-      else if (next.status === 'partial') toast.show('整场分析部分完成，请点进度标签查看失败或待确认项');
-      else if (next.status === 'paused') toast.show('整场分析已暂停，已完成进度已保留');
-      else if (next.status === 'failed') toast.showError(next.error || '整场分析未完成');
-    }
-  }, [refreshOverview, structure, toast]);
-  React.useEffect(() => {
-    prevWholeLiveStatusRef.current = null;
-    void refreshOverview();
-    void api.wholeLiveStatus(ownerProjectId).then(next => acceptWholeLive(next, false)).catch(() => {});
-  }, [ownerProjectId, refreshOverview, acceptWholeLive]);
-  React.useEffect(() => {
-    if (wholeLive?.status !== 'running') return;
-    const timer = window.setInterval(() => {
-      void api.wholeLiveStatus(ownerProjectId).then(next => {
-        acceptWholeLive(next, true);
-        void refreshOverview();
-      }).catch(() => {});
-    }, 1200);
-    return () => window.clearInterval(timer);
-  }, [ownerProjectId, wholeLive?.status, refreshOverview, acceptWholeLive]);
-  const wholeLiveProgressText = React.useMemo(() => {
-    if (!wholeLive || wholeLive.status === 'idle') return '';
-    if (wholeLive.pauseRequested) return '暂停中…';
-    if (wholeLive.status === 'paused') return '已暂停';
-    if (wholeLive.status === 'interrupted') return '已中断';
-    const sources = Object.values(wholeLive.sources ?? {});
-    if (wholeLive.status === 'running' && sources.some(s => s.transcribe === 'running')) return '转写中';
-    if (wholeLive.status === 'running' && sources.some(s => s.discover === 'running')) return '拆品中';
-    const prods = Object.values(wholeLive.products ?? {});
-    if (prods.length) {
-      const doneAnalyze = prods.filter(p => p.analyze?.status === 'complete').length;
-      const doneCompose = prods.filter(p => p.compose?.status === 'complete').length;
-      const prefix = wholeLive.status === 'running' ? '' : wholeLive.status === 'complete' ? '完成 · ' : wholeLive.status === 'partial' ? '部分完成 · ' : '未完成 · ';
-      return `${prefix}分析 ${doneAnalyze}/${prods.length} · 拼结构 ${doneCompose}/${prods.length}`;
-    }
-    if (wholeLive.status === 'running') return '准备中…';
-    if (wholeLive.status === 'complete') return '已完成';
-    if (wholeLive.status === 'partial') return '部分完成';
-    return '已失败';
-  }, [wholeLive]);
-  const confirmWholeLive = async () => {
-    if (wholeLiveStarting || wholeLive?.status === 'running') return;
-    setWholeLiveConfirmOpen(false);
-    setWholeLiveStarting(true);
-    try {
-      const next = await api.startWholeLive(ownerProjectId);
-      acceptWholeLive(next, false);
-      toast.show('已开始整场分析，已完成的步骤会自动跳过');
-      void refreshOverview();
-    } catch (e) {
-      toast.showError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setWholeLiveStarting(false);
-    }
-  };
-  const pauseWholeLive = async () => {
-    if (wholeLivePausing || wholeLive?.status !== 'running' || wholeLive.pauseRequested) return;
-    setWholeLivePausing(true);
-    try {
-      const next = await api.pauseWholeLive(ownerProjectId);
-      acceptWholeLive(next, true);
-      toast.show('已请求暂停：当前在途步骤完成后停止，不再发起新请求');
-    } catch (e) {
-      toast.showError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setWholeLivePausing(false);
-    }
-  };
   /* the picture's menu is built before this: it reaches export through a ref */
   const exportTrayRef = React.useRef<ExportTrayHandle>(null);
   const openClipExport = React.useCallback((clipId: string) => {
@@ -3267,6 +3164,100 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
     () => (film.film ? filmShape(film.film as unknown as FilmDoc, info?.spans ?? [], mediaFacts) : null),
     [film.film, info, mediaFacts],
   );
+
+  const [wholeLive, setWholeLive] = React.useState<WholeLiveProgress | null>(null);
+  const [wholeLiveChecking, setWholeLiveChecking] = React.useState(false);
+  const [wholeLiveStarting, setWholeLiveStarting] = React.useState(false);
+  const [wholeLivePausing, setWholeLivePausing] = React.useState(false);
+  const [wholeLiveDialog, setWholeLiveDialog] = React.useState<null | 'fresh' | 'existing' | 'confirm-reset'>(null);
+  const prevWholeLiveStatusRef = React.useRef<WholeLiveProgress['status'] | null>(null);
+  const acceptWholeLive = React.useCallback((next: WholeLiveProgress, notifyOnFinish: boolean) => {
+    const prev = prevWholeLiveStatusRef.current;
+    prevWholeLiveStatusRef.current = next.status;
+    setWholeLive(next);
+    if (notifyOnFinish && prev === 'running' && next.status !== 'running') {
+      void readProductAnalysis(analysisProjectId).then((res) => { productDataRef.current = res; setProductData(res); }).catch(() => {});
+      structure?.onAnalysisUpdated?.();
+      if (next.status === 'complete') toast.show('整场分析与拼结构已完成（未自动导出）');
+      else if (next.status === 'partial') toast.show('整场分析部分完成，已保留已完成进度');
+      else if (next.status === 'paused') toast.show('整场分析已暂停，已完成进度已保留');
+      else if (next.status === 'failed') toast.showError(next.error || '整场分析未完成');
+    }
+  }, [analysisProjectId, structure, toast]);
+  React.useEffect(() => {
+    prevWholeLiveStatusRef.current = null;
+    void api.wholeLiveStatus(analysisProjectId).then((next) => acceptWholeLive(next, false)).catch(() => {});
+  }, [analysisProjectId, acceptWholeLive]);
+  React.useEffect(() => {
+    if (wholeLive?.status !== 'running') return undefined;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void api.wholeLiveStatus(analysisProjectId).then((next) => { if (!cancelled) acceptWholeLive(next, true); }).catch(() => {});
+    }, 1500);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [analysisProjectId, wholeLive?.status, acceptWholeLive]);
+  const startWholeLiveMode = React.useCallback(async (mode: 'fresh' | 'resume' | 'reset', confirmReset = false) => {
+    if (wholeLiveStarting) return;
+    setWholeLiveStarting(true);
+    try {
+      const next = await api.startWholeLive(analysisProjectId, { mode, ...(confirmReset ? { confirmReset: true } : {}) });
+      setWholeLiveDialog(null);
+      acceptWholeLive(next, false);
+    } catch (e) {
+      if (e instanceof ApiError && e.body?.code === 'WHOLE_LIVE_EXISTING_DATA') {
+        void api.wholeLiveStatus(analysisProjectId).then((latest) => acceptWholeLive(latest, false)).catch(() => {});
+        setWholeLiveDialog('existing');
+      } else if (e instanceof ApiError && e.body?.code === 'WHOLE_LIVE_RESET_CONFIRM_REQUIRED') {
+        setWholeLiveDialog('confirm-reset');
+      } else {
+        toast.showError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setWholeLiveStarting(false);
+    }
+  }, [analysisProjectId, acceptWholeLive, toast, wholeLiveStarting]);
+  const pauseWholeLive = React.useCallback(async () => {
+    if (wholeLivePausing) return;
+    setWholeLivePausing(true);
+    try {
+      const next = await api.pauseWholeLive(analysisProjectId);
+      acceptWholeLive(next, true);
+    } catch (e) {
+      toast.showError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWholeLivePausing(false);
+    }
+  }, [analysisProjectId, acceptWholeLive, toast, wholeLivePausing]);
+  const handleWholeLiveClick = React.useCallback(async () => {
+    if (wholeLiveChecking || wholeLiveStarting) return;
+    if (wholeLive?.status === 'running') { await pauseWholeLive(); return; }
+    if (wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') { await startWholeLiveMode('resume'); return; }
+    setWholeLiveChecking(true);
+    try {
+      const latest = await api.wholeLiveStatus(analysisProjectId);
+      acceptWholeLive(latest, false);
+      if (latest.status === 'running') return;
+      const localAnalysis = productDataRef.current?.analysis;
+      const localHasData = Boolean(localAnalysis && (localAnalysis.products.length > 0 || localAnalysis.intervals.length > 0 || localAnalysis.candidates.length > 0));
+      if (latest.existing?.hasExisting || localHasData) setWholeLiveDialog('existing');
+      else setWholeLiveDialog('fresh');
+    } catch (e) {
+      toast.showError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWholeLiveChecking(false);
+    }
+  }, [analysisProjectId, acceptWholeLive, pauseWholeLive, startWholeLiveMode, toast, wholeLive?.status, wholeLiveChecking, wholeLiveStarting]);
+  const existingCounts = React.useMemo(() => {
+    const ex = wholeLive?.existing;
+    const local = productData?.analysis;
+    return {
+      transcriptCount: ex?.transcriptCount ?? 0,
+      productCount: Math.max(ex?.productCount ?? 0, local?.products.filter((p) => !p.sharedLayoutHidden && !p.joinedInto).length ?? 0),
+      intervalCount: Math.max(ex?.intervalCount ?? 0, local?.intervals.filter((i) => !i.sharedLayoutHidden && !i.joinedScopeIds?.length).length ?? 0),
+      analyzedIntervalCount: ex?.analyzedIntervalCount ?? 0,
+      planCount: ex?.planCount ?? 0,
+    };
+  }, [wholeLive?.existing, productData?.analysis]);
 
   if (failure) {
     return (
@@ -3329,32 +3320,6 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
                 </button>
               </Tooltip>}
               <UpdateButton />
-              <button type="button" onClick={() => { setAddVideoError(''); setAddVideoOpen(true); }} aria-label="添加视频" className="flex h-[26px] shrink-0 items-center gap-1 rounded-md px-2 text-[12px] text-[var(--text-dim)] transition duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text)] active:scale-95">
-                <Plus size={13} />
-                <span>添加视频</span>
-              </button>
-              <button type="button" data-action="whole-live-analyze" disabled={wholeLiveStarting || wholeLive?.status === 'running'} onClick={() => setWholeLiveConfirmOpen(true)} className="flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--text)] transition duration-150 hover:border-[var(--accent)] hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-50">
-                <span>{wholeLive?.status === 'running' ? '整场分析中…' : (wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? '继续整场分析' : '整场分析'}</span>
-              </button>
-              {wholeLive?.status === 'running' && (
-                <button type="button" data-action="whole-live-pause" disabled={wholeLivePausing || wholeLive.pauseRequested} onClick={() => void pauseWholeLive()} className="flex h-[26px] shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--text-muted)] transition duration-150 hover:border-[var(--warn)] hover:text-[var(--text)] active:scale-95 disabled:opacity-50">
-                  <span>{wholeLive.pauseRequested ? '暂停中…' : '暂停'}</span>
-                </button>
-              )}
-              {wholeLiveProgressText && (
-                <button type="button" data-testid="whole-live-progress-pill" onClick={() => setWholeLiveDetailOpen(v => !v)} className="flex h-[26px] shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] tabular-nums text-[var(--text-muted)] transition hover:border-[var(--accent)] hover:text-[var(--text)]" title="点击查看整场各商品处理进度">
-                  <span>{wholeLiveProgressText}</span>
-                </button>
-              )}
-              {overviewSummary && <div data-testid="project-overview-counters" className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] tabular-nums text-[var(--text-muted)]">
-                <span>待出首条方案商品 <strong className="text-[var(--text)]">{overviewSummary.productsWithoutFirstPlan}</strong></span>
-                <span aria-hidden>·</span>
-                <span>未用候选开头 <strong className="text-[var(--text)]">{overviewSummary.unusedCandidateOpenings}</strong></span>
-                {overviewSummary.exportStarted && <>
-                  <span aria-hidden>·</span>
-                  <span data-testid="unfinished-export-counter" className="text-[var(--accent)]">未写完视频文件 <strong>{overviewSummary.unfinishedExportFiles}</strong></span>
-                </>}
-              </div>}
               <button type="button" onClick={() => requestFeedback()} className="flex h-[26px] shrink-0 items-center rounded-md px-2 text-[12px] text-[var(--text-dim)] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95">问题反馈</button>
               <WebUpdateButton />
               {!studioHost && <Tooltip label={t('desktop.title')} side="bottom">
@@ -3369,6 +3334,34 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
               <TabStrip onRename={renameTab} onNew={() => setProjectsOpen(true)} onCoverFromFrame={coverFromFrame} maxLength={TITLE_MAX_CHARS} />
             ) : <div className="min-w-0 flex-1" />}
             <div ref={headerOpsRef} className="pointer-events-auto flex min-w-0 items-center justify-end gap-1">
+              {wholeLive?.status === 'running' ? (
+                <button
+                  type="button"
+                  disabled={wholeLivePausing || Boolean(wholeLive.pauseRequested)}
+                  onClick={() => void pauseWholeLive()}
+                  className="flex h-[26px] shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--text)] transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                >
+                  {(wholeLivePausing || wholeLive.pauseRequested) ? '正在暂停…' : '暂停分析'}
+                </button>
+              ) : (wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? (
+                <button
+                  type="button"
+                  disabled={wholeLiveStarting}
+                  onClick={() => void startWholeLiveMode('resume')}
+                  className="flex h-[26px] shrink-0 items-center rounded-md border border-[var(--accent)]/40 bg-[var(--accent)]/12 px-2 text-[11.5px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent)]/20 disabled:opacity-60"
+                >
+                  {wholeLiveStarting ? '正在继续…' : '继续分析'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={wholeLiveChecking || wholeLiveStarting}
+                  onClick={() => void handleWholeLiveClick()}
+                  className="flex h-[26px] shrink-0 items-center rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--text)] transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                >
+                  {wholeLiveChecking ? '检测中…' : '整场分析'}
+                </button>
+              )}
               <ProjectLayoutMenu className={TOP_BTN}
                 /* an app that keeps the media in its own panel opens it there, from its own button: not a pane of Studio's */
                 assets={hostAssets ? null : assetsPaneOpen} onAssets={setAssetsPaneOpen}
@@ -3830,57 +3823,6 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
         <ExamplesDialog projectId={projectId} open={examplesOpen === true ? undefined : examplesOpen} onClose={() => setExamplesOpen(false)} />
       ) : null}
       <SettingsModal open={settingsOpen !== null} section={settingsOpen ?? undefined} onClose={() => setSettingsOpen(null)} />
-      {addVideoOpen && createPortal(
-        <div className="fixed inset-0 z-[10100] flex items-center justify-center bg-black/40 p-4 animate-in fade-in duration-150" onClick={() => setAddVideoOpen(false)}>
-          <div role="dialog" aria-modal="true" aria-label="添加视频" className="w-full max-w-[520px] rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[12px] text-[var(--text)] shadow-xl animate-in fade-in zoom-in-95 duration-150" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); setAddVideoOpen(false); } }}>
-            <div className="mb-3 flex items-center justify-between border-b border-[var(--border)] pb-2.5">
-              <strong className="text-[14px]">添加视频</strong>
-              <button type="button" aria-label="关闭添加视频" className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]" onClick={() => setAddVideoOpen(false)}><X size={15} /></button>
-            </div>
-            <div className="space-y-4">
-              <section className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
-                <strong className="block text-[12.5px]">本机视频文件</strong>
-                <p className="text-[11px] text-[var(--text-muted)]">添加后可直接用于转写、拆品或拖入时间线。</p>
-                <input ref={addVideoInputRef} type="file" accept="video/*" multiple className="hidden" onChange={(e) => {
-                  const chosen = Array.from(e.target.files ?? []);
-                  e.target.value = '';
-                  if (!chosen.length) return;
-                  setAddVideoBusy(true); setAddVideoError('');
-                  void onImport(chosen, 'assets', () => {}).then((landed) => {
-                    if (landed.length) attachAssetsToProducts(landed);
-                    setAddVideoOpen(false);
-                  }, (err: unknown) => { setAddVideoError(err instanceof Error ? err.message : String(err)); }).finally(() => setAddVideoBusy(false));
-                }} />
-                <div className="flex flex-wrap gap-2">
-                  <button type="button" disabled={addVideoBusy} className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border)] px-3 text-[12px] transition hover:bg-[var(--bg-hover)] disabled:opacity-50" onClick={async () => {
-                    setAddVideoBusy(true); setAddVideoError('');
-                    try {
-                      const picked = await onPick('选择本机视频', false);
-                      if (picked === 'no-dialog') { addVideoInputRef.current?.click(); return; }
-                      if (picked.length) {
-                        const landed = await onBring(picked, 'assets', 'copy');
-                        if (landed.length) attachAssetsToProducts(landed);
-                        setAddVideoOpen(false);
-                      }
-                    } catch (err) { setAddVideoError(err instanceof Error ? err.message : String(err)); }
-                    finally { setAddVideoBusy(false); }
-                  }}>{addVideoBusy ? '正在导入…' : '选择本机视频…'}</button>
-                </div>
-                {addVideoError && <p role="alert" className="text-[11px] text-red-500">{addVideoError}</p>}
-              </section>
-              <section className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
-                <strong className="block text-[12.5px]">从公司共享素材库添加</strong>
-                <SharedMediaAddPanel projectId={projectId} onAdded={(assets) => { attachAssetsToProducts(assets); setAddVideoOpen(false); }} />
-              </section>
-              <div className="flex items-center justify-between pt-1 text-[11px] text-[var(--text-muted)]">
-                <span>共享分析与素材库目录映射已移至系统设置</span>
-                <button type="button" className="text-[var(--accent)] hover:underline" onClick={() => { setAddVideoOpen(false); setSettingsOpen('general'); }}>打开共享目录设置</button>
-              </div>
-            </div>
-          </div>
-        </div>,
-        document.body,
-      )}
       {/* the host app's media drawer (panel.assets): over its panel, under Studio's top bar, down to the `bottom` px the
           panel keeps for itself (the panel goes on below it, so the two read as one) */}
       {hostAssets?.open && hostPanel ? <PanelSeam panel={hostPanel} bottom={hostAssets.bottom} /> : null}
@@ -3890,57 +3832,6 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
           {mediaPool()}
         </div>
       ) : null}
-      {wholeLiveConfirmOpen && createPortal(
-        <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="确认整场分析" onClick={() => setWholeLiveConfirmOpen(false)}>
-          <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between gap-2 pb-2">
-              <h2 className="text-[14px] font-semibold">{(wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? '确认继续整场分析' : '确认开始整场分析'}</h2>
-              <button type="button" aria-label="关闭" onClick={() => setWholeLiveConfirmOpen(false)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
-            </div>
-            <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
-              <p>将按顺序执行：<strong className="font-medium text-[var(--text)]">转写 → 拆品 → 并发话术分析 → 逐品拼结构</strong>。</p>
-              <p>已完成的转写、拆品、话术和方案会自动跳过复用，不重复发送付费请求；过程中可随时点击「暂停」，完成后<strong className="font-medium text-[var(--text)]">不会自动导出</strong>视频或剪映草稿。</p>
-              {overviewSummary && (
-                <p className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px] tabular-nums text-[var(--text)]">
-                  当前工程概览：待出首条方案商品 {overviewSummary.productsWithoutFirstPlan} 个 · 未用候选开头 {overviewSummary.unusedCandidateOpenings} 个
-                </p>
-              )}
-            </div>
-            <div className="mt-4 flex items-center justify-end gap-2">
-              <button type="button" onClick={() => setWholeLiveConfirmOpen(false)} className="inline-flex h-8 items-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">取消</button>
-              <button type="button" onClick={() => void confirmWholeLive()} className="inline-flex h-8 items-center rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--accent-text,#fff)] hover:brightness-110">{(wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? '确认继续' : '确认开始'}</button>
-            </div>
-          </div>
-        </div>,
-        document.body,
-      )}
-      {wholeLiveDetailOpen && wholeLive && createPortal(
-        <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="整场分析进度详情" onClick={() => setWholeLiveDetailOpen(false)}>
-          <div className="flex max-h-[75vh] w-full max-w-lg flex-col rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between gap-2 pb-2">
-              <h2 className="text-[14px] font-semibold">整场分析进度详情 · {wholeLiveProgressText}</h2>
-              <button type="button" aria-label="关闭" onClick={() => setWholeLiveDetailOpen(false)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
-            </div>
-            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto text-[12px]">
-              {wholeLive.error && <p role="alert" className="rounded-lg border border-[var(--warn)]/40 bg-[var(--surface)] px-2.5 py-1.5 text-[var(--warn)]">{wholeLive.error}</p>}
-              {Object.entries(wholeLive.products ?? {}).map(([pid, item]) => (
-                <div key={pid} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <strong className="text-[12.5px]">{item.name || pid}</strong>
-                    <span className="text-[11px] text-[var(--text-muted)]">分析：{item.analyze?.status ?? 'idle'} · 拼结构：{item.compose?.status ?? 'idle'}（{item.compose?.planCount ?? 0} 条）</span>
-                  </div>
-                  {item.compose?.error && <p className="mt-1 text-[11px] text-[var(--warn)]">{item.compose.error}</p>}
-                  {Object.entries(item.analyze?.failedIntervals ?? {}).map(([iid, msg]) => (
-                    <p key={iid} className="mt-1 text-[11px] text-[var(--warn)]">区间 {iid}：{msg}</p>
-                  ))}
-                </div>
-              ))}
-              {!Object.keys(wholeLive.products ?? {}).length && <p className="text-[var(--text-muted)]">正在准备视频来源转写与拆品，商品进度将在拆品完成后列出。</p>}
-            </div>
-          </div>
-        </div>,
-        document.body,
-      )}
       <DesktopDialog open={desktopOpen} onClose={() => setDesktopOpen(false)} />
       <ExportCenter
         open={exportOpen}
@@ -3965,6 +3856,71 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
       <ExportTray ref={exportTrayRef} projectId={projectId} onError={toast.showError} inset={hostPanel?.open ? hostPanel.width : 0} />
       <SpendAsks projectId={projectId} />
       <Toast toast={toast.current} />
+      {wholeLiveDialog === 'existing' && createPortal(
+        <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="已有分析成果保护" onClick={() => setWholeLiveDialog(null)}>
+          <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between gap-2 pb-2">
+              <h2 className="text-[14px] font-semibold">检测到当前工程已有分析成果</h2>
+              <button type="button" aria-label="关闭" onClick={() => setWholeLiveDialog(null)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+            </div>
+            <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+              <p>为防止误触覆盖或重复扣费，请选择处理方式：</p>
+              <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[11.5px] tabular-nums text-[var(--text)]">
+                转写字幕 {existingCounts.transcriptCount} 份 · 已识别商品 {existingCounts.productCount} 个 · 讲解段 {existingCounts.intervalCount} 段（已分析 {existingCounts.analyzedIntervalCount} 段）· 已有方案 {existingCounts.planCount} 条
+              </div>
+            </div>
+            <div className="mt-4 flex flex-col gap-2">
+              <button type="button" disabled={wholeLiveStarting} onClick={() => void startWholeLiveMode('resume')} className="inline-flex h-8 w-full items-center justify-center rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--accent-text,#fff)] hover:brightness-110 disabled:opacity-60">
+                从断点续跑 / 补全缺失项
+              </button>
+              <button type="button" disabled={wholeLiveStarting} onClick={() => setWholeLiveDialog('confirm-reset')} className="inline-flex h-8 w-full items-center justify-center rounded-lg border border-[var(--warn)]/50 px-3 text-[12px] font-medium text-[var(--warn)] hover:bg-[var(--warn)]/10 disabled:opacity-60">
+                全部清空重新分析
+              </button>
+              <button type="button" onClick={() => setWholeLiveDialog(null)} className="inline-flex h-8 w-full items-center justify-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
+                取消
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {wholeLiveDialog === 'confirm-reset' && createPortal(
+        <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="二次确认清空重新分析" onClick={() => setWholeLiveDialog(null)}>
+          <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between gap-2 pb-2">
+              <h2 className="text-[14px] font-semibold text-[var(--warn)]">二次确认：全部清空重新分析</h2>
+              <button type="button" aria-label="关闭" onClick={() => setWholeLiveDialog(null)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+            </div>
+            <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+              <p>将清空当前工程已有的<strong className="font-medium text-[var(--text)]">转写字幕、已识别商品、话术分析与拼接方案</strong>，并从头重新执行分析（会重新产生模型调用与费用；原始视频文件会保留）。</p>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button type="button" disabled={wholeLiveStarting} onClick={() => setWholeLiveDialog('existing')} className="inline-flex h-8 items-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">返回上一步</button>
+              <button type="button" disabled={wholeLiveStarting} onClick={() => void startWholeLiveMode('reset', true)} className="inline-flex h-8 items-center rounded-lg bg-[var(--warn)] px-3 text-[12px] font-medium text-white hover:brightness-110 disabled:opacity-60">{wholeLiveStarting ? '正在清空…' : '确认清空并重新分析'}</button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {wholeLiveDialog === 'fresh' && createPortal(
+        <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="确认开始整场分析" onClick={() => setWholeLiveDialog(null)}>
+          <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between gap-2 pb-2">
+              <h2 className="text-[14px] font-semibold">确认开始整场分析</h2>
+              <button type="button" aria-label="关闭" onClick={() => setWholeLiveDialog(null)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
+            </div>
+            <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+              <p>将按顺序执行：<strong className="font-medium text-[var(--text)]">转写 → 拆品 → 并发话术分析 → 逐品拼结构</strong>。</p>
+              <p>过程中可随时点击「暂停分析」，完成后<strong className="font-medium text-[var(--text)]">不会自动导出</strong>视频或剪映草稿。</p>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button type="button" disabled={wholeLiveStarting} onClick={() => setWholeLiveDialog(null)} className="inline-flex h-8 items-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">取消</button>
+              <button type="button" disabled={wholeLiveStarting} onClick={() => void startWholeLiveMode('fresh')} className="inline-flex h-8 items-center rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--accent-text,#fff)] hover:brightness-110 disabled:opacity-60">{wholeLiveStarting ? '正在启动…' : '确认开始'}</button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 });

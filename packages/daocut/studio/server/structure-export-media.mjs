@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { constants, createReadStream } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { cpus } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { clipSpan, kindOf, filmHtml, readFilmFile } from '../../src/film-doc.mjs';
 import { kill as killProcess } from '../../src/shared.mjs';
@@ -10,6 +11,25 @@ import { mediaContentHash, SAMPLED_MEDIA_IDENTITY } from '../../src/shared-media
 import { probeSource } from './nle.mjs';
 import { clipCues } from './captions.mjs';
 import { parseVtt, transcriptPath, translationsOf, vttOf } from './transcripts.mjs';
+
+const DEFAULT_ENCODE_CONCURRENCY = Math.max(2, Math.min(4, Math.floor((cpus()?.length || 4) / 2)));
+
+export function createLimiter(limit = DEFAULT_ENCODE_CONCURRENCY) {
+  const max = Math.max(1, Number(limit) || 1);
+  let active = 0;
+  const queue = [];
+  return fn => new Promise((resolve, reject) => {
+    const run = () => {
+      active += 1;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        active -= 1;
+        if (queue.length) queue.shift()();
+      });
+    };
+    if (active < max) run();
+    else queue.push(run);
+  });
+}
 
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const hashFile = async file => { const h = createHash('sha256'); for await (const bytes of createReadStream(file)) h.update(bytes); return h.digest('hex'); };
@@ -19,16 +39,27 @@ const error = message => Object.assign(new Error(message), { code: 'STRUCTURE_EX
 const abortError = () => Object.assign(new Error('已取消'), { name: 'AbortError', code: 'ABORT_ERR' });
 const checkAborted = signal => { if (signal?.aborted) throw abortError(); };
 
-async function checkSource(source) {
+async function checkSource(source, verifiedSources) {
   if (!sameSource(await fs.stat(source.sourcePath), source.identity)) throw error('原片在排队期间发生变化，请重新选择方案导出');
-  if (await mediaContentHash(source.sourcePath, { identityKind: SAMPLED_MEDIA_IDENTITY }) !== source.captureHash) throw error('原片内容已变化，未导出其他版本');
-  // Old project references use a full digest. Reuse its verified cache, but never treat it as a sampled digest.
-  if (source.sha256 && !source.identityKind && await mediaContentHash(source.sourcePath) !== source.sha256) throw error('原片内容与保存的身份不一致');
+  const verify = async () => {
+    if (await mediaContentHash(source.sourcePath, { identityKind: SAMPLED_MEDIA_IDENTITY }) !== source.captureHash) throw error('原片内容已变化，未导出其他版本');
+    // Old project references use a full digest. Reuse its verified cache, but never treat it as a sampled digest.
+    if (source.sha256 && !source.identityKind && await mediaContentHash(source.sourcePath) !== source.sha256) throw error('原片内容与保存的身份不一致');
+  };
+  if (!verifiedSources) { await verify(); return; }
+  const key = JSON.stringify([source.sourcePath, source.identity, source.captureHash, source.sha256 ?? null, source.identityKind ?? null]);
+  let pending = verifiedSources.get(key);
+  if (!pending) {
+    pending = verify();
+    verifiedSources.set(key, pending);
+    void pending.catch(() => { if (verifiedSources.get(key) === pending) verifiedSources.delete(key); });
+  }
+  await pending;
 }
 
 async function encode(source, range, facts, part, preroll, { signal, encodeTimeoutMs } = {}) {
   checkAborted(signal);
-  const video = facts.hasVideo ? ['-map', '0:v:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-threads', '2', '-fps_mode', 'passthrough'] : ['-vn'];
+  const video = facts.hasVideo ? ['-map', '0:v:0', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-threads', '2', '-fps_mode', 'passthrough'] : ['-vn'];
   const audio = facts.hasAudio ? ['-map', '0:a:0', '-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac', '-b:a', '192k'] : ['-an'];
   const timeoutMs = Number.isFinite(encodeTimeoutMs) && encodeTimeoutMs > 0
     ? encodeTimeoutMs
@@ -93,7 +124,7 @@ async function encodeVerifiedRange(source, range, facts, part, options = {}) {
 
 async function segment(source, range, facts, mediaRoot, options = {}) {
   checkAborted(options.signal);
-  await checkSource(source);
+  await checkSource(source, options.verifiedSources);
   const key = sha([range ? 'selected-media-v2' : 'selected-media-v1', source.sourcePath, source.identity, source.captureHash, range]);
   const target = join(mediaRoot, `${key}${range ? facts.hasVideo ? '.mp4' : '.m4a' : extname(source.assetPath)}`), receiptFile = target + '.json';
   const receiptText = await optional(receiptFile);
@@ -113,7 +144,7 @@ async function segment(source, range, facts, mediaRoot, options = {}) {
       await encodeVerifiedRange(source, range, facts, part, options);
     } else await fs.copyFile(source.sourcePath, part, constants.COPYFILE_EXCL);
     checkAborted(options.signal);
-    await checkSource(source);
+    await checkSource(source, options.verifiedSources);
     const saved = { key, sha256: await hashFile(part), size: (await fs.stat(part)).size, range };
     await fs.rename(part, target);
     await fs.writeFile(receiptFile, JSON.stringify(saved), { flag: 'wx' });
@@ -158,7 +189,7 @@ async function legacyRangesCovered(exportRoot, options = {}) {
   return true;
 }
 
-export async function materializeSelectedMedia(snapshot, { mediaRoot, mediaCache, validateSnapshot, signal, onProgress, encodeTimeoutMs }) {
+export async function materializeSelectedMedia(snapshot, { mediaRoot, mediaCache, factsCache = new Map(), verifiedSources = new Map(), limiter, concurrency = DEFAULT_ENCODE_CONCURRENCY, validateSnapshot, signal, onProgress, encodeTimeoutMs }) {
   checkAborted(signal);
   const root = resolve(mediaRoot); await fs.mkdir(root, { recursive: true });
   let exportRoot = join(snapshot.root, 'selected-export');
@@ -169,46 +200,100 @@ export async function materializeSelectedMedia(snapshot, { mediaRoot, mediaCache
     exportRoot = join(snapshot.root, 'selected-export-recut');
     if (await preparedReceipt(exportRoot, snapshot.revision)) { onProgress?.(1); return { ...snapshot, exportRoot }; }
   }
+  const localController = new AbortController();
+  const onExternalAbort = () => localController.abort();
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+  if (signal?.aborted) localController.abort();
+  const workSignal = localController.signal;
   const stage = `${exportRoot}.preparing-${randomUUID()}`;
   await fs.mkdir(join(stage, '.film'), { recursive: true }); await fs.mkdir(join(stage, 'assets'));
   try {
     const originalFilm = await fs.readFile(join(snapshot.root, 'film.html'), 'utf8'), film = readFilmFile(originalFilm).value;
     if (!film) throw error('固定方案无法读取');
     for (const file of snapshot.files.filter(f => f.path.startsWith('.film/'))) { await fs.mkdir(dirname(join(stage, file.path)), { recursive: true }); await fs.copyFile(join(snapshot.root, file.path), join(stage, file.path)); }
-    const totalClips = film.tracks.reduce((sum, track) => sum + track.clips.length, 0);
-    let serial = 0, doneClips = 0;
-    const factsCache = new Map();
-    for (const track of film.tracks) for (const clip of track.clips) {
-      checkAborted(signal);
+    const allClips = film.tracks.flatMap(track => track.clips);
+    const totalClips = allClips.length;
+    const uniqueSources = new Map();
+    for (const clip of allClips) {
       const source = snapshot.media.find(s => s.assetPath === clip.src);
       if (!source) throw error('固定方案缺少片段原片');
-      const moving = ['video', 'sound'].includes(kindOf(clip));
-      if (!factsCache.has(source.sourcePath)) {
-        const probed = await probeSource(source.sourcePath, true, { signal });
-        checkAborted(signal);
-        factsCache.set(source.sourcePath, probed);
-      }
-      const facts = factsCache.get(source.sourcePath), span = clipSpan(clip, facts.duration), range = moving ? { from: span.from, to: span.to } : null;
-      const key = JSON.stringify([root, source.sourcePath, source.identity, source.captureHash, range]);
-      let work = mediaCache.get(key);
-      if (!work) { work = segment(source, range, facts, root, { signal, encodeTimeoutMs }); mediaCache.set(key, work); void work.catch(e => { if (e.code !== 'ENOSPC' && mediaCache.get(key) === work) mediaCache.delete(key); }); }
-      const saved = await work, info = await fs.stat(saved.path), asset = `assets/selected-${++serial}${extname(saved.path)}`;
-      if (['size', 'mtimeMs', 'ino', 'dev'].some(k => info[k] !== saved.info[k])) throw error('已保存选段发生变化');
-      try { await fs.link(saved.path, join(stage, asset)); }
-      catch (e) { if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(e.code)) throw e; await fs.copyFile(saved.path, join(stage, asset), constants.COPYFILE_EXCL); }
-      if (moving) { await transcriptForClip(snapshot, source, asset, span, stage); clip.time = [0, span.to - span.from]; }
-      clip.src = asset;
-      doneClips++;
-      onProgress?.(totalClips ? doneClips / totalClips : 1);
+      uniqueSources.set(source.sourcePath, source);
     }
+    const probeCached = sourcePath => {
+      let pending = factsCache.get(sourcePath);
+      if (!pending) {
+        pending = probeSource(sourcePath, true, { signal: workSignal });
+        factsCache.set(sourcePath, pending);
+        void pending.catch(() => { if (factsCache.get(sourcePath) === pending) factsCache.delete(sourcePath); });
+      }
+      return pending;
+    };
+    await Promise.all([...uniqueSources.keys()].map(probeCached));
+    checkAborted(workSignal);
+
+    const runLimited = limiter ?? createLimiter(concurrency);
+    const knownHashes = new Map();
+    let serial = 0, doneClips = 0;
+    const tasks = [];
+    for (const clip of allClips) {
+      checkAborted(workSignal);
+      const source = uniqueSources.get(snapshot.media.find(s => s.assetPath === clip.src).sourcePath);
+      const moving = ['video', 'sound'].includes(kindOf(clip));
+      const facts = await probeCached(source.sourcePath);
+      const span = clipSpan(clip, facts.duration), range = moving ? { from: span.from, to: span.to } : null;
+      const ext = range ? (facts.hasVideo ? '.mp4' : '.m4a') : extname(source.assetPath);
+      const asset = `assets/selected-${++serial}${ext}`;
+      if (moving) clip.time = [0, span.to - span.from];
+      clip.src = asset;
+      tasks.push({ clip, source, moving, span, range, facts, asset });
+    }
+
+    await Promise.all(tasks.map(async ({ source, moving, span, range, facts, asset }) => {
+      try {
+        checkAborted(workSignal);
+        const key = JSON.stringify([root, source.sourcePath, source.identity, source.captureHash, range]);
+        let work = mediaCache.get(key);
+        if (!work) {
+          work = runLimited(() => segment(source, range, facts, root, { signal: workSignal, encodeTimeoutMs, verifiedSources }));
+          mediaCache.set(key, work);
+          void work.catch(e => { if (e.code !== 'ENOSPC' && mediaCache.get(key) === work) mediaCache.delete(key); });
+        }
+        const saved = await work;
+        checkAborted(workSignal);
+        const info = await fs.stat(saved.path);
+        if (['size', 'mtimeMs', 'ino', 'dev'].some(k => info[k] !== saved.info[k])) throw error('已保存选段发生变化');
+        try { await fs.link(saved.path, join(stage, asset)); }
+        catch (e) { if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(e.code)) throw e; await fs.copyFile(saved.path, join(stage, asset), constants.COPYFILE_EXCL); }
+        if (saved.sha256) knownHashes.set(asset, saved.sha256);
+        if (moving) await transcriptForClip(snapshot, source, asset, span, stage);
+        doneClips++;
+        onProgress?.(totalClips ? doneClips / totalClips : 1);
+      } catch (err) {
+        localController.abort();
+        throw err;
+      }
+    }));
+
     await fs.writeFile(join(stage, 'film.html'), filmHtml(film, originalFilm));
-    await validateSnapshot(snapshot);
-    for (const source of snapshot.media) await checkSource(source);
+    await validateSnapshot(snapshot, workSignal);
+    for (const source of snapshot.media) await checkSource(source, verifiedSources);
     const files = [];
-    async function visit(dir, prefix = '') { for (const entry of await fs.readdir(dir, { withFileTypes: true })) { const rel = prefix + entry.name; if (entry.isDirectory()) await visit(join(dir, entry.name), rel + '/'); else files.push({ path: rel, sha256: await hashFile(join(dir, entry.name)) }); } }
+    async function visit(dir, prefix = '') {
+      for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+        const rel = prefix + entry.name;
+        if (entry.isDirectory()) await visit(join(dir, entry.name), rel + '/');
+        else {
+          const sha256 = knownHashes.get(rel) ?? await hashFile(join(dir, entry.name));
+          files.push({ path: rel, sha256 });
+        }
+      }
+    }
     await visit(stage);
     await fs.writeFile(join(stage, '.film/selected-export.json'), JSON.stringify({ revision: snapshot.revision, verifiedTrackTimes: true, files }));
     await fs.rename(stage, exportRoot);
     return { ...snapshot, exportRoot };
-  } finally { await fs.rm(stage, { recursive: true, force: true }); }
+  } finally {
+    signal?.removeEventListener('abort', onExternalAbort);
+    await fs.rm(stage, { recursive: true, force: true });
+  }
 }

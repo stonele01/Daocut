@@ -1,12 +1,36 @@
 /** Whole-live resumable orchestrator: transcribe -> discover -> parallel per-product analyze & immediate compose. */
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeAtomic } from './atomic.mjs';
 import { HttpError, json, readJson } from './http.mjs';
-import { readProductAnalysis } from './product-analysis.mjs';
+import { readProductAnalysis, updateProductAnalysis } from './product-analysis.mjs';
 
 const PROGRESS_FILE = '.film/whole-live-progress.json';
+const RESET_FILM_ENTRIES = [
+  'product-transcripts',
+  'product-discovery',
+  'live-analysis',
+  'ai-structure-plans',
+  'structure-plans',
+  'shared-analysis',
+  'whole-live-progress.json',
+];
+const sha256 = value => createHash('sha256').update(String(value)).digest('hex');
+
+async function readJsonSafe(filePath) {
+  try { return JSON.parse(await readFile(filePath, 'utf8')); }
+  catch { return null; }
+}
+
+async function listJsonFiles(dirPath) {
+  try {
+    const entries = await readdir(dirPath, { withFileTypes: true });
+    return entries.filter(e => e.isFile() && e.name.endsWith('.json')).map(e => join(dirPath, e.name));
+  } catch {
+    return [];
+  }
+}
 
 async function readProgress(root) {
   try {
@@ -42,15 +66,107 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     return next.finally(() => { if (stateLocks.get(root) === next) stateLocks.delete(root); });
   };
 
-  async function status(root) {
+  async function inspectExisting(root) {
+    let analysis = { sources: [], products: [], intervals: [], candidates: [] };
+    try { ({ analysis } = await readProductAnalysis(root)); } catch { /* keep empty fallback if unreadable */ }
+    const sourceIdByHash = new Map((analysis.sources ?? []).map(s => [sha256(s.id), s.id]));
+    const transcriptKeys = new Set();
+    const analyzedKeys = new Set();
+
+    for (const s of analysis.sources ?? []) {
+      const wf = await productWorkflow?.status?.(root, s.id).catch(() => null);
+      if (wf?.transcription?.status === 'complete') transcriptKeys.add(`source:${s.id}`);
+    }
+    for (const filePath of await listJsonFiles(join(root, '.film', 'product-transcripts'))) {
+      if (filePath.endsWith('.segments.json')) continue;
+      const doc = await readJsonSafe(filePath);
+      if (doc?.status === 'complete') {
+        const key = doc.sourceId ?? sourceIdByHash.get(filePath.split(/[\\/]/).pop().replace(/\.json$/, '')) ?? filePath;
+        transcriptKeys.add(`source:${key}`);
+      }
+    }
+    for (const filePath of await listJsonFiles(join(root, '.film', 'live-analysis'))) {
+      const doc = await readJsonSafe(filePath);
+      const baseHex = filePath.split(/[\\/]/).pop().replace(/\.json$/, '');
+      if (doc?.transcription?.status === 'complete') {
+        const key = doc.sourceId ?? sourceIdByHash.get(baseHex) ?? baseHex;
+        transcriptKeys.add(`source:${key}`);
+      }
+      for (const [intervalId, entry] of Object.entries(doc?.analyses ?? {})) {
+        if (entry?.status === 'complete') analyzedKeys.add(intervalId);
+      }
+    }
+
+    const visibleProducts = (analysis.products ?? []).filter(p => !p.sharedLayoutHidden && !p.joinedInto);
+    const visibleIntervals = (analysis.intervals ?? []).filter(i => !i.sharedLayoutHidden && !i.joinedScopeIds?.length);
+    for (const c of analysis.candidates ?? []) {
+      if (c?.intervalId) analyzedKeys.add(c.intervalId);
+    }
+    if (liveAnalysis?.view) {
+      for (const interval of visibleIntervals) {
+        if (analyzedKeys.has(interval.id)) continue;
+        const view = await liveAnalysis.view(root, interval.sourceId, interval.id, interval.productId).catch(() => null);
+        if (view?.analysis?.status === 'complete') analyzedKeys.add(interval.id);
+      }
+    }
+
+    const planIds = new Set();
+    let fallbackDiskPlans = 0;
+    for (const filePath of await listJsonFiles(join(root, '.film', 'ai-structure-plans'))) {
+      const doc = await readJsonSafe(filePath);
+      for (const round of doc?.rounds ?? []) {
+        for (const plan of round?.result?.plans ?? []) {
+          if (plan?.id) planIds.add(`ai:${plan.id}`);
+          else fallbackDiskPlans += 1;
+        }
+      }
+    }
+    for (const filePath of await listJsonFiles(join(root, '.film', 'structure-plans'))) {
+      const doc = await readJsonSafe(filePath);
+      for (const plan of doc?.plans ?? []) {
+        if (plan?.id) planIds.add(`sp:${plan.id}`);
+        else fallbackDiskPlans += 1;
+      }
+    }
     const saved = await readProgress(root);
+    const progressPlans = Object.values(saved?.products ?? {}).reduce((sum, p) => sum + (Number(p?.compose?.planCount) || 0), 0);
+
+    const transcriptCount = transcriptKeys.size;
+    const productCount = visibleProducts.length;
+    const intervalCount = visibleIntervals.length;
+    const candidateCount = (analysis.candidates ?? []).length;
+    const analyzedIntervalCount = analyzedKeys.size;
+    const planCount = Math.max(planIds.size + fallbackDiskPlans, progressPlans);
+    const hasExisting = transcriptCount > 0 || productCount > 0 || intervalCount > 0 || analyzedIntervalCount > 0 || candidateCount > 0 || planCount > 0;
+
+    return { hasExisting, transcriptCount, productCount, intervalCount, analyzedIntervalCount, candidateCount, planCount };
+  }
+
+  async function resetWholeLiveArtifacts(root, { allowSelfStarting = false } = {}) {
+    if (activeRuns.has(root) || (!allowSelfStarting && startingRuns.has(root)) || productWorkflow?.busy?.(root) || liveAnalysis?.busy?.(root) || discovery?.busy?.(root) || structurePlans?.busy?.(root)) {
+      throw new HttpError(409, '当前工程有分析任务正在运行，请先暂停或等待完成后再清空');
+    }
+    await updateProductAnalysis(root, analysis => ({
+      version: 1,
+      sources: analysis.sources ?? [],
+      products: [],
+      intervals: [],
+      candidates: [],
+    }));
+    for (const entry of RESET_FILM_ENTRIES) {
+      await rm(join(root, '.film', entry), { recursive: true, force: true });
+    }
+  }
+
+  async function status(root) {
+    const [saved, existing] = await Promise.all([readProgress(root), inspectExisting(root)]);
     const active = activeRuns.has(root);
     const pauseRequested = Boolean(saved?.pauseRequested || pauseRequests.has(root));
-    if (!saved) return { status: 'idle', active: false, pauseRequested, sources: {}, products: {} };
+    if (!saved) return { status: 'idle', active: false, pauseRequested, existing, sources: {}, products: {} };
     if (saved.status === 'running' && !active) {
-      return { ...saved, status: 'interrupted', active: false, pauseRequested: false, resumable: true };
+      return { ...saved, status: 'interrupted', active: false, pauseRequested: false, resumable: true, existing };
     }
-    return { ...saved, active, ...(active ? { pauseRequested } : {}) };
+    return { ...saved, active, existing, ...(active ? { pauseRequested } : {}) };
   }
 
   async function pause(root) {
@@ -184,11 +300,12 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
       s.products[product.id].analyze = { status: analyzeStatus, completedIntervals, failedIntervals };
     });
     if (pausedEarly || pauseRequests.has(root)) {
-      if (!completedIntervals.length) {
-        await updateProgress(root, s => {
-          s.products[product.id].compose = { status: 'paused', planCount: s.products[product.id].compose?.planCount ?? 0 };
-        });
-      }
+      await updateProgress(root, s => {
+        const prevCompose = s.products[product.id]?.compose;
+        if (prevCompose?.status !== 'complete') {
+          s.products[product.id].compose = { status: 'paused', planCount: prevCompose?.planCount ?? 0 };
+        }
+      });
       return;
     }
     if (!completedIntervals.length) {
@@ -262,8 +379,9 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     }
   }
 
-  function start(root, { confirmed = false, retryAcknowledged = false, maxConcurrency = 3, sourceIds } = {}) {
+  function start(root, { confirmed = false, mode, confirmReset = false, retryAcknowledged = false, maxConcurrency = 3, sourceIds } = {}) {
     if (confirmed !== true) return Promise.reject(new HttpError(400, '请先确认整场分析请求'));
+    if (mode !== undefined && !['fresh', 'resume', 'reset'].includes(mode)) return Promise.reject(new HttpError(400, '无效的整场分析模式'));
     if (activeRuns.has(root)) return status(root);
     const existingStart = startingRuns.get(root);
     if (existingStart) return existingStart;
@@ -271,7 +389,21 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
 
     const boot = (async () => {
       if (activeRuns.has(root)) return status(root);
+      const existing = await inspectExisting(root);
+      if (mode === 'reset') {
+        if (confirmReset !== true) {
+          throw new HttpError(409, '清空全部历史分析并重新开始需要二次确认', { code: 'WHOLE_LIVE_RESET_CONFIRM_REQUIRED', existing });
+        }
+      } else if (existing.hasExisting && mode !== 'resume') {
+        throw new HttpError(409, '当前工程已存在历史分析成果，请先选择「从断点续跑 / 补全缺失项」或「全部清空重新分析」', { code: 'WHOLE_LIVE_EXISTING_DATA', existing });
+      }
+      const { analysis: preAnalysis } = await readProductAnalysis(root);
+      const preTargets = preAnalysis.sources.filter(s => !sourceIds?.length || sourceIds.includes(s.id));
+      if (!preTargets.length) throw new HttpError(400, '工程中没有可分析的视频来源');
       await authorizeTask();
+      if (mode === 'reset') {
+        await resetWholeLiveArtifacts(root, { allowSelfStarting: true });
+      }
       const { analysis } = await readProductAnalysis(root);
       const targetSources = analysis.sources.filter(s => !sourceIds?.length || sourceIds.includes(s.id));
       if (!targetSources.length) throw new HttpError(400, '工程中没有可分析的视频来源');
@@ -367,6 +499,10 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
   }
 
   const route = async (req, res, root, rest) => {
+    if (rest === 'whole-live/inspect' && req.method === 'GET') {
+      json(res, 200, await inspectExisting(root));
+      return true;
+    }
     if (rest === 'whole-live/status' && req.method === 'GET') {
       json(res, 200, await status(root));
       return true;
@@ -387,6 +523,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     start,
     pause,
     status,
+    inspectExisting,
     busy: root => activeRuns.has(root),
     wait: async root => { await activeRuns.get(root); },
   });

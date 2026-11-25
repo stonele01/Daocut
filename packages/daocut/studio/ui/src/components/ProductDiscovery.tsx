@@ -1,15 +1,16 @@
 import React from 'react';
-import { api, type ProductDiscoveryState, type ProductWorkflowStatus } from '@/api';
+import { api, type ProductDiscoveryState } from '@/api';
 import { productEvidenceText, sourceTime, type ProductAnalysis, type ProductInterval } from '@/lib/product-analysis';
 import { ProductPreparation } from './ProductPreparation';
 import { ProductWorkflowConfirmation } from './ProductWorkflowConfirmation';
+import { SharedAnalysisSettings } from './SharedAnalysisSettings';
 import type { WorkspaceResource } from '@/lib/workspace-resources';
 
 const button = 'rounded border border-[var(--border)] px-2 py-1 text-[11px] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40';
-type Props = { wholeVideoAction?: (sourceId: string) => React.ReactNode; primaryAction?: boolean; refreshKey?: number; files: readonly WorkspaceResource[]; currentSourcePath?: string; projectId: string; analysis: ProductAnalysis; dailyEntry?: boolean; transcriptReviewRequest?: { sourceId: string; id: number; kind?: 'transcript' | 'discovery' }; onApplied: () => Promise<void>; onLocate: (sourceId: string, ms: number, candidateId?: string, play?: boolean) => void; embedded?: boolean; externalStatus?: ProductWorkflowStatus | null };
+type Props = { wholeVideoAction?: (sourceId: string) => React.ReactNode; primaryAction?: boolean; refreshKey?: number; files: readonly WorkspaceResource[]; currentSourcePath?: string; projectId: string; analysis: ProductAnalysis; dailyEntry?: boolean; transcriptReviewRequest?: { sourceId: string; id: number; kind?: 'transcript' | 'discovery' }; onApplied: () => Promise<void>; onLocate: (sourceId: string, ms: number, candidateId?: string, play?: boolean) => void };
 
-export function ProductDiscovery({ wholeVideoAction, projectId, analysis, onApplied, onLocate, files, currentSourcePath, dailyEntry = false, transcriptReviewRequest, refreshKey = 0, primaryAction = true, embedded = false, externalStatus }: Props) {
-  const [open, setOpen] = React.useState(embedded || (primaryAction && !analysis.intervals.length));
+export function ProductDiscovery({ wholeVideoAction, projectId, analysis, onApplied, onLocate, files, currentSourcePath, dailyEntry = false, transcriptReviewRequest, refreshKey = 0, primaryAction = true }: Props) {
+  const [open, setOpen] = React.useState(primaryAction && !analysis.intervals.length);
   const videos = files.filter(file => file.kind === 'video' && !file.link?.missing && (!file.link?.source || file.link.source.status === 'available'));
   const [pickedPath, setPickedPath] = React.useState('');
   const videoPath = videos.some(file => file.path === pickedPath) ? pickedPath : videos.some(file => file.path === currentSourcePath) ? currentSourcePath! : videos[0]?.path ?? '';
@@ -21,7 +22,7 @@ export function ProductDiscovery({ wholeVideoAction, projectId, analysis, onAppl
     finally { setBusy(false); }
   };
 
-  const [observing, setObserving] = React.useState(embedded);
+  const [observing, setObserving] = React.useState(false);
   const [sourceId, setSourceId] = React.useState(analysis.sources[0]?.id ?? '');
   const [state, setState] = React.useState<ProductDiscoveryState | null>(null);
   const [error, setError] = React.useState('');
@@ -68,18 +69,20 @@ export function ProductDiscovery({ wholeVideoAction, projectId, analysis, onAppl
   };
   const rangeList = (ranges: ProductInterval[], products: ProductAnalysis['products'], label: string) => <div className="mt-2 max-h-40 overflow-y-auto" aria-label={label}>{ranges.length ? ranges.map(range => <div key={range.id} className="border-t border-[var(--border)] py-1"><button className="block w-full text-left transition hover:text-[var(--accent)]" onClick={() => onLocate(range.sourceId, range.startMs)}>{products.find(p => p.id === range.productId)?.name ?? '待确认'} · {sourceTime(range.startMs)} – {sourceTime(range.endMs)}</button>{!!range.evidence?.length && <details className="mt-1 text-[10px] text-[var(--text-muted)]"><summary className="cursor-pointer">原话依据</summary>{range.evidence.map((e, n) => <p key={n}>{productEvidenceText(e)}</p>)}</details>}</div>) : <p className="text-[var(--text-muted)]">暂无范围</p>}</div>;
   const setup = <>
+    <SharedAnalysisSettings onChanged={() => setTick(value => value + 1)} />
     {videos.length > 0 && <div className="mt-2 flex flex-col gap-1">
       <select aria-label="准备来源视频" value={videoPath} disabled={busy || !!confirm} onChange={event => setPickedPath(event.target.value)} className="rounded bg-[var(--dock-pane)] p-1">{videos.map(file => <option key={file.path} value={file.path}>{file.name}</option>)}</select>
       <button type="button" className={button} disabled={!videoPath || busy || !!confirm} onClick={() => void register()}>准备当前视频</button>
     </div>}
-    {analysis.sources.length > 1 && <select aria-label="拆品来源视频" className="mt-2 w-full rounded bg-[var(--dock-pane)] p-1" value={sourceId} disabled={busy || !!confirm} onChange={e => setSourceId(e.target.value)}>{analysis.sources.map(s => <option key={s.id} value={s.id}>{s.assetPath}</option>)}</select>}
+    <select aria-label="拆品来源视频" className="mt-2 w-full rounded bg-[var(--dock-pane)] p-1" value={sourceId} disabled={busy || !!confirm} onChange={e => setSourceId(e.target.value)}>{analysis.sources.map(s => <option key={s.id} value={s.id}>{s.assetPath}</option>)}</select>
   </>;
-  const content = <>
+  return <details open={open} onToggle={event => { setOpen(event.currentTarget.open); if (event.currentTarget.open) setObserving(true); }} className="mb-3 rounded border border-[var(--border)] p-2.5 transition-all" aria-label="直播拆品设置">
+    <summary className="cursor-pointer text-[var(--text-muted)] transition-colors hover:text-[var(--accent)]">{!primaryAction || analysis.intervals.length ? '素材与拆品记录' : '准备素材'}</summary>
     {!dailyEntry && setup}
-    {!source && <p className="mt-2 text-[var(--text-muted)]">请先点击顶部「+ 添加视频」接入来源视频</p>}
-    {source && <ProductPreparation hideVersions={embedded} externalStatus={externalStatus} wholeVideoAction={wholeVideoAction} primaryAction={primaryAction} key={`${projectId}:${sourceId}`} projectId={projectId} source={source} refreshKey={`${tick}:${refreshKey}`} reviewRequest={transcriptReviewRequest?.sourceId === sourceId && transcriptReviewRequest.kind !== 'discovery' ? transcriptReviewRequest.id : 0} onLocate={onLocate} onReady={async () => { await onApplied(); setTick(n => n + 1); }} />}
-    {dailyEntry && videos.length > 0 && <details className="mt-2 text-[11px] text-[var(--text-muted)]" aria-label="素材设置"><summary className="cursor-pointer transition hover:text-[var(--accent)]">切换或准备原视频</summary>{setup}</details>}
-    <details open={embedded || (transcriptReviewRequest?.sourceId === sourceId && transcriptReviewRequest.kind === 'discovery') ? true : undefined} className="mt-2" aria-label="拆品高级操作"><summary className="cursor-pointer text-[10.5px] text-[var(--text-muted)]">重新拆品与原始记录</summary>
+    {!source && <p className="mt-2 text-[var(--text-muted)]">请先接入来源视频</p>}
+    {source && <ProductPreparation wholeVideoAction={wholeVideoAction} primaryAction={primaryAction} key={`${projectId}:${sourceId}`} projectId={projectId} source={source} refreshKey={`${tick}:${refreshKey}`} reviewRequest={transcriptReviewRequest?.sourceId === sourceId && transcriptReviewRequest.kind !== 'discovery' ? transcriptReviewRequest.id : 0} onLocate={onLocate} onReady={async () => { await onApplied(); setTick(n => n + 1); }} />}
+    {dailyEntry && <details className="mt-2 text-[11px] text-[var(--text-muted)]" aria-label="素材与共享设置"><summary className="cursor-pointer transition hover:text-[var(--accent)]">素材与共享设置</summary>{setup}</details>}
+    <details open={transcriptReviewRequest?.sourceId === sourceId && transcriptReviewRequest.kind === 'discovery' ? true : undefined} className="mt-2" aria-label="拆品高级操作"><summary className="cursor-pointer text-[10.5px] text-[var(--text-muted)]">重新拆品与原始记录</summary>
     <p className="mt-2 text-[10.5px] text-[var(--text-muted)]">已有范围和人工修正不会自动替换，重新拆品后可核对差异。</p>
     {source && !state && !error && <p className="mt-2">正在读取任务状态…</p>}
     {state && <>
@@ -112,10 +115,5 @@ export function ProductDiscovery({ wholeVideoAction, projectId, analysis, onAppl
 
     {error && <p role="alert" className="mt-2 text-red-400">{error} <button className={button} disabled={busy} onClick={() => setTick(n => n + 1)}>重试读取</button></p>}
     </details>
-  </>;
-  if (embedded) return <section aria-label="直播拆品设置" className="space-y-2 text-[11.5px]">{content}</section>;
-  return <details open={open} onToggle={event => { setOpen(event.currentTarget.open); if (event.currentTarget.open) setObserving(true); }} className="mb-3 rounded border border-[var(--border)] p-2.5 transition-all" aria-label="直播拆品设置">
-    <summary className="cursor-pointer text-[var(--text-muted)] transition-colors hover:text-[var(--accent)]">{!primaryAction || analysis.intervals.length ? '素材与拆品记录' : '准备素材'}</summary>
-    {content}
   </details>;
 }

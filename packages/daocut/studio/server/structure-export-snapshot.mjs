@@ -53,13 +53,26 @@ function publicFilm(plan, analysis, parentFilm) {
   const sourceIds = new Set(plan.clips.map(clip => clip.sourceId));
   const source = sourceIds.size === 1 && analysis.sources?.find(item => sourceIds.has(item.id));
   if (!source || !safeAsset(source.assetPath) || !(source.durationMs > 0)) fail('公共方案原片或时长无效');
-  const scopes = [...(analysis.intervals ?? []), ...(analysis.scopes ?? []).filter(item => item.kind === 'historical-analysis' && item.confirmed === true)]
+  const isAllIntervals = plan.scope?.intervalId === '__all__' && Boolean(plan.scope?.productId);
+  const allProductIntervals = isAllIntervals
+    ? (analysis.intervals ?? [])
+      .filter(item => item.sourceId === source.id && item.productId === plan.scope.productId && !item.sharedLayoutHidden && !item.joinedScopeIds?.length)
+      .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)
+    : [];
+  const scopes = isAllIntervals ? [] : [...(analysis.intervals ?? []), ...(analysis.scopes ?? []).filter(item => item.kind === 'historical-analysis' && item.confirmed === true)]
     .filter(item => item.id === plan.scope?.intervalId && item.sourceId === source.id && item.productId === plan.scope?.productId);
-  const scope = scopes[0];
-  if (scopes.length !== 1 || ['sourceId', 'productId', 'startMs', 'endMs'].some(key => plan.scope?.[key] !== scope[key])) fail('商品讲解范围已变化，未导出旧范围方案');
+  const scope = isAllIntervals
+    ? (allProductIntervals.length
+      ? { sourceId: source.id, productId: plan.scope.productId, startMs: allProductIntervals[0].startMs, endMs: allProductIntervals.at(-1).endMs }
+      : null)
+    : scopes[0];
+  if (!scope || (!isAllIntervals && scopes.length !== 1) || ['sourceId', 'productId', 'startMs', 'endMs'].some(key => plan.scope?.[key] !== scope[key])) fail('商品讲解范围已变化，未导出旧范围方案');
   let at = 0;
   const clips = plan.clips.map((clip, index) => {
-    if (!Number.isSafeInteger(clip.startMs) || !Number.isSafeInteger(clip.endMs) || clip.startMs < scope.startMs || clip.endMs > scope.endMs || clip.endMs > source.durationMs || clip.endMs <= clip.startMs || typeof clip.text !== 'string' || !clip.text.trim() || !Array.isArray(clip.roles) || !Array.isArray(clip.coreIds) || (clip.assetPath !== undefined && clip.assetPath !== source.assetPath)) fail('公共方案片段边界、原话或原片身份无效');
+    const insideScope = isAllIntervals
+      ? allProductIntervals.some(iv => clip.startMs >= iv.startMs && clip.endMs <= iv.endMs)
+      : (clip.startMs >= scope.startMs && clip.endMs <= scope.endMs);
+    if (!Number.isSafeInteger(clip.startMs) || !Number.isSafeInteger(clip.endMs) || !insideScope || clip.endMs > source.durationMs || clip.endMs <= clip.startMs || typeof clip.text !== 'string' || !clip.text.trim() || !Array.isArray(clip.roles) || !Array.isArray(clip.coreIds) || (clip.assetPath !== undefined && clip.assetPath !== source.assetPath)) fail('公共方案片段边界、原话或原片身份无效');
     const value = { id: `structure-${index + 1}`, src: source.assetPath, at: at / (1000 * plan.speed), time: [clip.startMs / 1000, clip.endMs / 1000], speed: plan.speed, attrs: { 'data-structure-source-id': clip.sourceId, 'data-structure-original-text': clip.text, 'data-structure-roles': clip.roles.join('|'), 'data-structure-core-ids': clip.coreIds.join('|') } };
     at += clip.endMs - clip.startMs; return value;
   });
@@ -68,7 +81,7 @@ function publicFilm(plan, analysis, parentFilm) {
 }
 
 /** Captures small documents only. All returned fields can be persisted as JSON. */
-export async function captureStructureExport(project, { plan, itemRoot }) {
+export async function captureStructureExport(project, { plan, itemRoot, captureCache }) {
   const parent = await fs.realpath(project.path), output = resolve(itemRoot);
   if (await optional(output)) fail('导出快照目录已经存在，未覆盖已有内容');
   const guards = new Map(), files = new Map();
@@ -83,7 +96,8 @@ export async function captureStructureExport(project, { plan, itemRoot }) {
   }
   const parentId = (await small(parent, '.film/id', true)).toString('utf8').trim();
   if (project.id !== parentId) fail('工程身份已变化，未创建导出快照');
-  const matches = (await listStructureDrafts(parent)).filter(item => item.meta.planId === plan?.id && item.meta.planVersion === (plan?.version ?? 1));
+  const draftsList = captureCache?.drafts ? await captureCache.drafts : await (captureCache ? (captureCache.drafts = listStructureDrafts(parent)) : listStructureDrafts(parent));
+  const matches = draftsList.filter(item => item.meta.planId === plan?.id && item.meta.planVersion === (plan?.version ?? 1));
   if (matches.length > 1) fail('同一方案存在多份私人草稿，请先核对要导出的草稿');
   const draft = matches[0], sourceRoot = draft?.root ?? parent;
   const sourceProjectId = (await small(sourceRoot, '.film/id', true)).toString('utf8').trim();
@@ -116,7 +130,15 @@ export async function captureStructureExport(project, { plan, itemRoot }) {
     if (!info.isFile()) fail(`原片不可用：${assetPath}`);
     const record = reference?.reference ?? manifest?.items?.[assetPath];
     if (record && (info.size !== record.size || (record.sha256 !== undefined && !/^[a-f0-9]{64}$/.test(record.sha256)) || (record.identityKind !== undefined && record.identityKind !== SAMPLED_MEDIA_IDENTITY))) fail(`原片身份已变化：${assetPath}`);
-    const captureHash = await mediaContentHash(sourcePath, { identityKind: SAMPLED_MEDIA_IDENTITY });
+    const sampleKey = JSON.stringify([sourcePath, identity(info)]);
+    const captureHash = captureCache?.sampledHashes
+      ? await (captureCache.sampledHashes.get(sampleKey) ?? (() => {
+        const p = mediaContentHash(sourcePath, { identityKind: SAMPLED_MEDIA_IDENTITY });
+        captureCache.sampledHashes.set(sampleKey, p);
+        void p.catch(() => { if (captureCache.sampledHashes.get(sampleKey) === p) captureCache.sampledHashes.delete(sampleKey); });
+        return p;
+      })())
+      : await mediaContentHash(sourcePath, { identityKind: SAMPLED_MEDIA_IDENTITY });
     if (record?.identityKind === SAMPLED_MEDIA_IDENTITY && record.sha256 !== captureHash) fail(`原片身份已变化：${assetPath}`);
     media.push({ assetPath, sourcePath, identity: identity(info), captureHash, ...(record?.sha256 ? { sha256: record.sha256, ...(record.identityKind ? { identityKind: record.identityKind } : {}) } : {}) });
     const translations = (await translationsOf(sourceRoot, assetPath)).sort(); transcriptLists.set(assetPath, translations);
@@ -126,7 +148,15 @@ export async function captureStructureExport(project, { plan, itemRoot }) {
     if (!draft && !files.has(transcriptPath(assetPath))) {
       const source = analysis.sources.find(source => source.assetPath === assetPath);
       if (source) {
-        const body = await savedStructureTranscriptVtt(parent, source);
+        const tKey = `${source.id}:${source.assetPath}`;
+        const body = captureCache?.derivedTranscripts
+          ? await (captureCache.derivedTranscripts.get(tKey) ?? (() => {
+            const p = savedStructureTranscriptVtt(parent, source);
+            captureCache.derivedTranscripts.set(tKey, p);
+            void p.catch(() => { if (captureCache.derivedTranscripts.get(tKey) === p) captureCache.derivedTranscripts.delete(tKey); });
+            return p;
+          })())
+          : await savedStructureTranscriptVtt(parent, source);
         derivedTranscripts.set(source, body);
         if (body) files.set(transcriptPath(assetPath), Buffer.from(body));
       }
@@ -213,10 +243,10 @@ async function frozenMedia(source, mediaRoot, signal) {
 }
 
 /** Materialize persistent media once per batch; hard links always point at our copy, never an original. */
-export async function materializeStructureExport(snapshot, { mediaRoot, mediaCache = new Map(), signal, onProgress, encodeTimeoutMs }) {
+export async function materializeStructureExport(snapshot, { mediaRoot, mediaCache = new Map(), factsCache = new Map(), verifiedSources = new Map(), limiter, concurrency, signal, onProgress, encodeTimeoutMs }) {
   checkAborted(signal);
   await validateSnapshot(snapshot, signal);
-  if (snapshot.version === 2) return materializeSelectedMedia(snapshot, { mediaRoot, mediaCache, validateSnapshot, signal, onProgress, encodeTimeoutMs });
+  if (snapshot.version === 2) return materializeSelectedMedia(snapshot, { mediaRoot, mediaCache, factsCache, verifiedSources, limiter, concurrency, validateSnapshot, signal, onProgress, encodeTimeoutMs });
   const root = resolve(mediaRoot); await fs.mkdir(root, { recursive: true });
   const frozen = [];
   for (const source of snapshot.media) {

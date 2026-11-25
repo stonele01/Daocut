@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { clipSpan, filmHtml, kindOf, readFilmFile } from '../../src/film-doc.mjs';
 import { subtitlesForExport } from './captions.mjs';
 import { filmSubtitleShown } from './film-subtitle.mjs';
+import { createLimiter } from './structure-export-media.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const planGapSeconds = 1;
@@ -40,11 +41,11 @@ async function copyFileAbortable(src, dest, signal) {
   });
 }
 
-export async function captureCombinedExport(project, { selected, itemRoot, capture }) {
+export async function captureCombinedExport(project, { selected, itemRoot, capture, captureCache }) {
   const parts = [];
   for (const { plan, ordinal } of selected) {
     const root = join(itemRoot, String(ordinal).padStart(3, '0'));
-    const snapshot = await capture(project, { plan, itemRoot: root });
+    const snapshot = await capture(project, { plan, itemRoot: root, captureCache });
     if (resolve(snapshot.root) !== resolve(root) || !snapshot.revision) throw Error('导出快照身份无效');
     parts.push(snapshot);
   }
@@ -57,20 +58,49 @@ export async function materializeCombinedExport(snapshot, { materialize, signal,
   checkAborted(signal);
   if (!snapshot.parts?.length || snapshot.revision !== revisionOf(snapshot.parts, snapshot.gapSeconds)
     || snapshot.parts.some(part => resolve(dirname(part.root)) !== resolve(snapshot.root) || !/^\d+$/.test(part.root.split(/[\\/]/).at(-1)))) throw Error('合并导出版本不匹配');
-  // Reuse range extraction, verification and the same media cache for every plan.
-  const prepared = [];
-  for (const [partIndex, part] of snapshot.parts.entries()) {
-    checkAborted(signal);
-    try {
-      prepared.push(await materialize(part, {
-        ...options,
-        signal,
-        onProgress: p => onProgress?.((partIndex + Math.max(0, Math.min(1, Number(p) || 0))) / snapshot.parts.length),
-      }) ?? part);
-    } catch (error) {
-      if (isAbort(error)) throw error?.name === 'AbortError' && error?.code === 'ABORT_ERR' ? error : abortError();
-      throw Object.assign(new Error(`方案 ${part.root.split(/[\\/]/).at(-1)}：${error.message}`, { cause: error }), { code: error.code, status: error.status });
-    }
+  // Reuse range extraction, verification and the same media cache across parts with bounded concurrency.
+  const factsCache = options.factsCache ?? new Map();
+  const verifiedSources = options.verifiedSources ?? new Map();
+  const limiter = options.limiter ?? createLimiter();
+  const localController = new AbortController();
+  const onExternalAbort = () => localController.abort();
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+  if (signal?.aborted) localController.abort();
+
+  const prepared = new Array(snapshot.parts.length);
+  const partProgress = new Array(snapshot.parts.length).fill(0);
+  try {
+    let cursor = 0;
+    const partConcurrency = Math.min(2, snapshot.parts.length);
+    const worker = async () => {
+      while (cursor < snapshot.parts.length) {
+        const partIndex = cursor++;
+        const part = snapshot.parts[partIndex];
+        checkAborted(localController.signal);
+        try {
+          prepared[partIndex] = await materialize(part, {
+            ...options,
+            factsCache,
+            verifiedSources,
+            limiter,
+            signal: localController.signal,
+            onProgress: p => {
+              partProgress[partIndex] = Math.max(partProgress[partIndex], Math.max(0, Math.min(1, Number(p) || 0)));
+              onProgress?.(partProgress.reduce((sum, v) => sum + v, 0) / snapshot.parts.length);
+            },
+          }) ?? part;
+          partProgress[partIndex] = 1;
+          onProgress?.(partProgress.reduce((sum, v) => sum + v, 0) / snapshot.parts.length);
+        } catch (error) {
+          localController.abort();
+          if (isAbort(error)) throw error?.name === 'AbortError' && error?.code === 'ABORT_ERR' ? error : abortError();
+          throw Object.assign(new Error(`方案 ${part.root.split(/[\\/]/).at(-1)}：${error.message}`, { cause: error }), { code: error.code, status: error.status });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: partConcurrency }, () => worker()));
+  } finally {
+    signal?.removeEventListener('abort', onExternalAbort);
   }
   checkAborted(signal);
   const recut = prepared.some(part => part.exportRoot === join(part.root, 'selected-export-recut'));

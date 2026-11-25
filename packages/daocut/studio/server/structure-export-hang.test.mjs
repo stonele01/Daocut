@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { filmHtml, readFilmFile } from '../../src/film-doc.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
 import { probeSource } from './nle.mjs';
-import { materializeStructureExport } from './structure-export-snapshot.mjs';
+import { captureStructureExport, materializeStructureExport } from './structure-export-snapshot.mjs';
 import { materializeCombinedExport } from './structure-export-combined.mjs';
+import { ensureStructureDraft } from './structure-drafts.mjs';
 
 const testRoot = resolve(import.meta.dirname, '../../../../.tmp/export-hang-tests');
 
@@ -201,4 +204,79 @@ test('materializeCombinedExport aborts cleanly after materialize cancellation wi
   );
   const entries = await readdir(combinedRoot);
   assert.deepEqual(entries, ['001']);
+});
+
+test('v11 multi-interval (__all__) draft and export snapshot support cross-interval clips, parallel cutting, and shared caches', { timeout: 60000 }, async (t) => {
+  await mkdir(testRoot, { recursive: true });
+  const scratch = await mkdtemp(join(testRoot, 'multi-interval-'));
+  t.after(() => rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const projectRoot = join(scratch, 'project');
+  await mkdir(join(projectRoot, '.film'), { recursive: true });
+  await mkdir(join(projectRoot, 'assets'), { recursive: true });
+  const mediaPath = join(projectRoot, 'assets/live.mp4');
+  execFileSync('ffmpeg', [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=128x96:r=25:d=8',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=8',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', '-y', mediaPath,
+  ], { windowsHide: true });
+
+  await writeFile(join(projectRoot, '.film/id'), 'proj-v11-multi\n');
+  await writeFile(join(projectRoot, 'film.html'), filmHtml({ stage: { w: 128, h: 96 }, tracks: [] }));
+  await writeFile(join(projectRoot, '.film/product-analysis.json'), JSON.stringify({
+    version: 1,
+    sources: [{ id: 's1', assetPath: 'assets/live.mp4', durationMs: 8000 }],
+    products: [{ id: 'p1', name: '豆浆', sourceIds: ['s1'] }],
+    intervals: [
+      { id: 'i1', sourceId: 's1', productId: 'p1', startMs: 0, endMs: 2500 },
+      { id: 'i2', sourceId: 's1', productId: 'p1', startMs: 5000, endMs: 7500 },
+    ],
+    candidates: [],
+  }));
+
+  const multiPlan = {
+    id: 'plan-v11-all',
+    version: 'ai-structure-plans-v11',
+    speed: 1,
+    durationMs: 3000,
+    scope: { sourceId: 's1', productId: 'p1', intervalId: '__all__', startMs: 0, endMs: 7500 },
+    clips: [
+      { sourceId: 's1', intervalId: 'i1', startMs: 500, endMs: 2000, text: '豆浆第一段开场', roles: ['hook'], coreIds: [] },
+      { sourceId: 's1', intervalId: 'i2', startMs: 5500, endMs: 7000, text: '豆浆返场补价格', roles: ['price'], coreIds: ['c1'] },
+    ],
+  };
+
+  // Out-of-interval clip (in gap 2500..5000) must be rejected by both draft and snapshot capture.
+  const badPlan = {
+    ...multiPlan,
+    id: 'plan-v11-bad',
+    clips: [
+      { sourceId: 's1', intervalId: 'i1', startMs: 500, endMs: 2000, text: 'ok', roles: ['hook'], coreIds: [] },
+      { sourceId: 's1', intervalId: 'i2', startMs: 3000, endMs: 4500, text: 'gap', roles: ['price'], coreIds: [] },
+    ],
+  };
+  await assert.rejects(() => ensureStructureDraft(projectRoot, { parentProjectId: 'proj-v11-multi', plan: badPlan }), /商品讲解段/);
+  await assert.rejects(() => captureStructureExport({ id: 'proj-v11-multi', path: projectRoot }, { plan: badPlan, itemRoot: join(scratch, 'bad-snap') }), /片段边界/);
+
+  // Public capture + parallel materialization with shared factsCache & verifiedSources
+  const mediaRoot = join(scratch, 'media');
+  const captureCache = { sampledHashes: new Map(), derivedTranscripts: new Map() };
+  const snap1 = await captureStructureExport({ id: 'proj-v11-multi', path: projectRoot }, { plan: multiPlan, itemRoot: join(scratch, 'snap-1'), captureCache });
+  const factsCache = new Map();
+  const verifiedSources = new Map();
+  const mat1 = await materializeStructureExport(snap1, { mediaRoot, mediaCache: new Map(), factsCache, verifiedSources });
+  assert.equal(factsCache.size, 1, 'shared factsCache deduplicates probeSource per unique source');
+  assert.equal(verifiedSources.size, 1, 'shared verifiedSources deduplicates mediaContentHash per source');
+  const outFilm = readFilmFile(await readFile(join(mat1.exportRoot, 'film.html'), 'utf8')).value;
+  assert.deepEqual(outFilm.tracks[0].clips.map(c => c.src), ['assets/selected-1.mp4', 'assets/selected-2.mp4']);
+  assert.deepEqual(outFilm.tracks[0].clips.map(c => c.time), [[0, 1.5], [0, 1.5]]);
+
+  // Private draft creation for __all__ plan also succeeds
+  const draft = await ensureStructureDraft(projectRoot, { parentProjectId: 'proj-v11-multi', plan: multiPlan });
+  assert.equal(draft.meta.scope.intervalId, '__all__');
+
+  // Even with populated verifiedSources cache, file stat tampering is caught immediately
+  const snap2 = await captureStructureExport({ id: 'proj-v11-multi', path: projectRoot }, { plan: multiPlan, itemRoot: join(scratch, 'snap-2') });
+  await appendFile(mediaPath, 'tampered');
+  await assert.rejects(() => materializeStructureExport(snap2, { mediaRoot, mediaCache: new Map(), factsCache, verifiedSources }), /发生变化/);
 });

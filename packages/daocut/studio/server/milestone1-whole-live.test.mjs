@@ -268,9 +268,16 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
 
   let authCount = 0;
   const pipeline = createWholeLivePipeline({ productWorkflow: wf, liveAnalysis: live, discovery, structurePlans, authorizeTask: async () => { authCount += 1; } });
+  // Intercept 1: calling start() without mode:'resume' on a project with existing products/intervals must be blocked with 409.
+  await assert.rejects(
+    pipeline.start(root, { confirmed: true, maxConcurrency: 2 }),
+    err => err.status === 409 && err.extra?.code === 'WHOLE_LIVE_EXISTING_DATA' && err.extra?.existing?.productCount === 2,
+  );
+  assert.equal(authCount, 0, 'blocked start must not authorize or incur cost');
+
   const [r1, r2] = await Promise.all([
-    pipeline.start(root, { confirmed: true, maxConcurrency: 2 }),
-    pipeline.start(root, { confirmed: true, maxConcurrency: 2 }),
+    pipeline.start(root, { confirmed: true, mode: 'resume', maxConcurrency: 2 }),
+    pipeline.start(root, { confirmed: true, mode: 'resume', maxConcurrency: 2 }),
   ]);
   assert.equal(r1.id, r2.id, 'concurrent start calls deduplicate to one run');
   assert.equal(authCount, 1, 'concurrent start calls authorize only once');
@@ -295,7 +302,7 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
     discovery: { view: async () => ({ status: 'complete', stale: false }) },
     structurePlans,
   });
-  await retryGuard.start(root, { confirmed: true });
+  await retryGuard.start(root, { confirmed: true, mode: 'resume' });
   await retryGuard.wait(root);
   const guardProgress = await retryGuard.status(root);
   assert.equal(executedRetry, false, 'uncertain retry never auto-executes without explicit retryAcknowledged');
@@ -318,11 +325,11 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
       },
       wait: async () => {},
     },
-    liveAnalysis: { view: async () => ({ transcription: { status: 'complete' }, analysis: { status: 'idle', stale: false } }) },
+    liveAnalysis: { view: async (_r, _s, iid) => ({ transcription: { status: 'complete' }, analysis: { status: pauseCalls.includes(iid === 'i_fail' ? 'p_fail' : 'p_ok') ? 'complete' : 'idle', stale: false } }) },
     discovery: { view: async () => ({ status: 'complete', stale: false }) },
     structurePlans,
   });
-  await pausePipe.start(root, { confirmed: true, maxConcurrency: 1 });
+  await pausePipe.start(root, { confirmed: true, mode: 'resume', maxConcurrency: 1 });
   await firstEntered;
   const duringPause = await pausePipe.pause(root);
   assert.equal(duringPause.pauseRequested, true);
@@ -332,6 +339,60 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
   assert.equal(pausedState.status, 'paused');
   assert.equal(pausedState.resumable, true);
   assert.deepEqual(pauseCalls, ['p_fail'], 'second product must not dispatch after pause requested');
+
+  // Resuming from paused state completes remaining product without re-running p_fail.
+  await pausePipe.start(root, { confirmed: true, mode: 'resume', maxConcurrency: 1 });
+  await pausePipe.wait(root);
+  assert.deepEqual(pauseCalls, ['p_fail', 'p_ok'], 'resume dispatches only remaining product');
+
+  // Reset guard requires confirmReset: true and safely preserves sources while clearing derived artifacts.
+  await assert.rejects(
+    pausePipe.start(root, { confirmed: true, mode: 'reset' }),
+    err => err.status === 409 && err.extra?.code === 'WHOLE_LIVE_RESET_CONFIRM_REQUIRED',
+  );
+  const inspectBeforeReset = await pausePipe.inspectExisting(root);
+  assert.equal(inspectBeforeReset.hasExisting, true);
+
+  // If authorizeTask fails during confirmed reset, existing artifacts must remain intact.
+  const authFailResetPipe = createWholeLivePipeline({
+    productWorkflow: { status: async () => ({ transcription: { status: 'idle' }, discoveryReady: false }) },
+    liveAnalysis: { view: async () => ({ transcription: { status: 'idle' }, analysis: { status: 'idle', stale: false } }) },
+    discovery: { view: async () => ({ status: 'idle', stale: false }) },
+    structurePlans,
+    authorizeTask: async () => { throw new Error('auth denied'); },
+  });
+  await assert.rejects(
+    authFailResetPipe.start(root, { confirmed: true, mode: 'reset', confirmReset: true }),
+    /auth denied/,
+  );
+  assert.equal((await authFailResetPipe.inspectExisting(root)).productCount, 2, 'failed authorization must not delete existing products');
+
+  let resetTranscriptCalls = 0;
+  const resetPipe = createWholeLivePipeline({
+    productWorkflow: {
+      status: async () => ({ transcription: { status: 'idle' }, discoveryReady: false }),
+      plan: async (_r, req) => ({ enabled: true, req }),
+      execute: async (_r, { plan }) => {
+        if (plan.req.action === 'transcription') resetTranscriptCalls += 1;
+      },
+      wait: async () => {},
+    },
+    liveAnalysis: { view: async () => ({ transcription: { status: 'idle' }, analysis: { status: 'idle', stale: false } }) },
+    discovery: { view: async () => ({ status: 'idle', stale: false }) },
+    structurePlans,
+  });
+  await resetPipe.start(root, { confirmed: true, mode: 'reset', confirmReset: true });
+  await resetPipe.wait(root);
+  const resetStatus = await resetPipe.status(root);
+  assert.equal(resetStatus.status, 'failed');
+  const afterResetData = JSON.parse(await readFile(join(root, '.film/product-analysis.json'), 'utf8'));
+  assert.equal(afterResetData.sources.length, 1, 'reset preserves video sources');
+  assert.equal(afterResetData.products.length, 0, 'reset clears derived products');
+  assert.equal(afterResetData.intervals.length, 0, 'reset clears derived intervals');
+  assert.equal(afterResetData.candidates.length, 0, 'reset clears derived candidates');
+  assert.ok(resetTranscriptCalls >= 1, 'reset triggers fresh pipeline from transcription');
+  const { existsSync } = await import('node:fs');
+  assert.equal(existsSync(join(root, '.film/ai-structure-plans')), false, 'reset clears derived structure plans directory');
 });
 
 test('1.4 reopening same live folder prefers existing analyzed project instead of opening empty duplicate', async () => {

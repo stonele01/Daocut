@@ -1297,6 +1297,15 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
       if (plain) {
         // Cuts and constant speed have all their timing in film.html. No player,
         // video decoding or frame renderer is needed to write a native draft.
+        const uniquePaths = [...new Set(clips.map(row => clipPath(root, row.src)))];
+        let probeCursor = 0;
+        const probeWorkers = Array.from({ length: Math.min(8, uniquePaths.length) }, async () => {
+          while (probeCursor < uniquePaths.length) {
+            if (signal.aborted) throw new Error('cancelled');
+            await factsOf(uniquePaths[probeCursor++]);
+          }
+        });
+        await Promise.all(probeWorkers);
         loaded = [];
         for (const row of clips) {
           const f = await factsOf(clipPath(root, row.src));

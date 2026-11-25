@@ -119,11 +119,24 @@ function checkedPlan(plan, analysis) {
   if (sourceIds.length !== 1) fail('结构草稿只能使用当前讲解段的原片');
   const source = analysis.sources?.find(item => item.id === sourceIds[0]);
   if (!source || !assetPath(source.assetPath) || !(source.durationMs > 0)) fail('结构方案原片不存在或时长无效');
-  const scopes = [...(analysis.intervals ?? []), ...(analysis.scopes ?? []).filter(item => item.kind === 'historical-analysis' && item.confirmed === true)].filter(item => item.sourceId === source.id && (!plan.scope?.intervalId || item.id === plan.scope.intervalId)
-    && plan.clips.every(clip => Number.isFinite(clip.startMs) && Number.isFinite(clip.endMs) && clip.startMs >= item.startMs && clip.endMs <= item.endMs && clip.endMs > clip.startMs)) ?? [];
-  if (scopes.length !== 1) fail('结构方案不属于唯一的当前讲解段，未创建草稿');
-  const scope = scopes[0];
-  if (plan.scope && ['sourceId', 'productId', 'startMs', 'endMs'].some(key => plan.scope[key] !== undefined && plan.scope[key] !== scope[key])) fail('商品讲解范围已变化，请按当前方案重新选择');
+  let scope;
+  if (plan.scope?.intervalId === '__all__' && plan.scope?.productId) {
+    const productIntervals = (analysis.intervals ?? [])
+      .filter(item => item.sourceId === source.id && item.productId === plan.scope.productId && !item.sharedLayoutHidden && !item.joinedScopeIds?.length)
+      .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    if (!productIntervals.length || !plan.clips.every(clip => Number.isFinite(clip.startMs) && Number.isFinite(clip.endMs) && clip.endMs > clip.startMs
+      && productIntervals.some(iv => clip.startMs >= iv.startMs && clip.endMs <= iv.endMs))) {
+      fail('结构方案不属于当前商品讲解段，未创建草稿');
+    }
+    scope = { sourceId: source.id, productId: plan.scope.productId, id: '__all__', startMs: productIntervals[0].startMs, endMs: productIntervals.at(-1).endMs };
+    if (['sourceId', 'productId', 'startMs', 'endMs'].some(key => plan.scope[key] !== undefined && plan.scope[key] !== scope[key])) fail('商品讲解范围已变化，请按当前方案重新选择');
+  } else {
+    const scopes = [...(analysis.intervals ?? []), ...(analysis.scopes ?? []).filter(item => item.kind === 'historical-analysis' && item.confirmed === true)].filter(item => item.sourceId === source.id && (!plan.scope?.intervalId || item.id === plan.scope.intervalId)
+      && plan.clips.every(clip => Number.isFinite(clip.startMs) && Number.isFinite(clip.endMs) && clip.startMs >= item.startMs && clip.endMs <= item.endMs && clip.endMs > clip.startMs)) ?? [];
+    if (scopes.length !== 1) fail('结构方案不属于唯一的当前讲解段，未创建草稿');
+    scope = scopes[0];
+    if (plan.scope && ['sourceId', 'productId', 'startMs', 'endMs'].some(key => plan.scope[key] !== undefined && plan.scope[key] !== scope[key])) fail('商品讲解范围已变化，请按当前方案重新选择');
+  }
   const clips = plan.clips.map(clip => {
     if ((clip.assetPath !== undefined && clip.assetPath !== source.assetPath) || clip.endMs > source.durationMs || typeof clip.text !== 'string' || !clip.text.trim()
       || !Array.isArray(clip.roles) || !Array.isArray(clip.coreIds)) fail('结构方案片段身份或原话无效');

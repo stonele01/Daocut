@@ -25,7 +25,6 @@ import { ShortcutsSection } from './ShortcutsSection';
 import { SettingsButton, SettingsGroup, SettingsItem, SettingsPage, SettingsSegmented, SettingsSwitch } from './ui';
 import { useThemeMode, type ThemeMode } from './theme';
 import { StorageGroup } from './StorageGroup';
-import { SharedAnalysisSettings } from '../SharedAnalysisSettings';
 import { FEEDBACK_REQUEST } from '@/lib/feedback-request';
 
 export type SettingsSection = 'feedback' | 'company' | 'general' | 'agents' | 'providers' | 'models' | 'developer' | 'shortcuts' | 'advanced';
@@ -92,12 +91,7 @@ export function SettingsModal({ open, onClose, section: opening }: SettingsModal
 
   /* the sections a search finds: by their names and by every phrase on them */
   const words = React.useMemo(() => Object.fromEntries((Object.keys(SECTION_WORDS) as SettingsSection[]).map((id) => [
-    id, [
-      t(`settings.sections.${id}`),
-      ...[SECTION_WORDS[id]].flat().flatMap((under) => phrasesUnder(under, language)),
-      id === 'general' ? '共享分析 共享目录 素材库 ID' : '',
-      id === 'providers' ? '豆包服务模式 标准版 2.0 极速版 volc.seedasr.auc' : '',
-    ].join('\n').toLowerCase(),
+    id, [t(`settings.sections.${id}`), ...[SECTION_WORDS[id]].flat().flatMap((under) => phrasesUnder(under, language))].join('\n').toLowerCase(),
   ])) as Record<SettingsSection, string>, [t, language]);
   const needle = query.trim().toLowerCase();
   const nav = NAV.map((group) => ({ ...group, sections: group.sections.filter((id) => !needle || words[id].includes(needle)) }))
@@ -251,9 +245,6 @@ function GeneralSection() {
         />
       </SettingsGroup>
       <StorageGroup />
-      <SettingsGroup title="共享分析与素材映射">
-        <SharedAnalysisSettings embedded onChanged={() => { window.dispatchEvent(new CustomEvent('refresh-product-analysis')); }} />
-      </SettingsGroup>
       {studioHost?.update?.onState ? <AppAboutGroup /> : <AboutGroup />}
     </SettingsPage>
   );

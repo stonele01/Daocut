@@ -574,7 +574,7 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
     });
     assert.equal((await pipeline.status(projPath)).status, 'interrupted');
     const coatBeforeResume = coatComposeCalls;
-    await pipeline.start(projPath, { confirmed: true });
+    await pipeline.start(projPath, { confirmed: true, mode: 'resume' });
     await pipeline.wait(projPath);
     assert.equal((await pipeline.status(projPath)).status, 'complete');
     assert.equal(coatComposeCalls, coatBeforeResume, 'completed plans reused on resume without re-calling model');

@@ -73,31 +73,25 @@ test('existing result sharing previews a zero-request publication and keeps hist
       if (path.endsWith('/product-workflow/execute') || /\/(transcribe|analyze|discover)$/.test(path)) { executeCalls++; return reply({ error: 'Unexpected model workflow invocation' }, 500); }
       return route.continue();
     });
-    const openProjectPage = async () => {
+    const openSharing = async () => {
       await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
       await page.getByRole('button', { name: '商品与结构', exact: true }).click();
-    };
-    const openPublishModal = async () => {
-      await page.getByRole('button', { name: '更多操作：本机个人商品名', exact: true }).click();
-      await page.getByRole('menuitem', { name: '发布到共享盘…', exact: true }).click();
+      await page.locator('summary').filter({ hasText: '素材与拆品记录' }).click();
+      await page.getByRole('button', { name: '发布已有分析结果', exact: true }).click();
     };
     await t.test('completed results are reachable and preview never publishes or analyzes', async () => {
-      await openProjectPage();
-      await openPublishModal();
+      await openSharing();
       const section = page.getByLabel('已有分析结果共享', { exact: true });
       await section.getByRole('button', { name: '查看发布清单', exact: true }).click();
       const dialog = page.getByRole('dialog', { name: '确认发布已有结果' });
       await dialog.getByText('新增转写和模型请求：0 次', { exact: true }).waitFor();
-      await dialog.getByText('详情（共享目录与原片摘要）', { exact: true }).click();
-      await dialog.getByText('共享目录：D:/isolated-shared-results', { exact: true }).waitFor();
+      await dialog.getByText('D:/isolated-shared-results', { exact: true }).waitFor();
       assert.equal(publishes.length, 0); assert.equal(executeCalls, 0); assert.equal(providerCalls, 0);
       await dialog.getByRole('button', { name: '暂不发布', exact: true }).click();
-      await page.getByRole('button', { name: '关闭发布到共享盘 · 本机个人商品名', exact: true }).click();
     });
     await t.test('binding a saved local source requires explicit library and file confirmation', async () => {
-      await page.getByRole('button', { name: '拆品菜单', exact: true }).click();
-      await page.getByRole('menuitem', { name: '关联共享原片…', exact: true }).click();
       const section = page.getByLabel('已有分析结果共享', { exact: true });
+      await section.getByText('关联已有本机视频与共享原片', { exact: true }).click();
       const commit = section.getByRole('button', { name: '核对内容并关联', exact: true });
       assert.equal(await commit.isDisabled(), true); assert.equal(bindings.length, 0);
       await section.getByLabel('原片所在素材库').selectOption('mock-library');
@@ -107,11 +101,9 @@ test('existing result sharing previews a zero-request publication and keeps hist
       assert.deepEqual(bindings[0], { assetPath: source.assetPath, libraryId: 'mock-library', videoPath: '直播/mock.mp4', confirmed: true });
       assert.deepEqual(await readFile(join(project.path, 'film.html')), filmBefore);
       assert.equal(executeCalls, 0); assert.equal(providerCalls, 0);
-      await page.getByRole('button', { name: '关闭关联共享原片', exact: true }).click();
     });
     await t.test('failed publication has an explicit file-only retry and no automatic request', async () => {
       publishFailed = true;
-      await openPublishModal();
       const section = page.getByLabel('已有分析结果共享', { exact: true });
       await section.getByRole('button', { name: '查看发布清单', exact: true }).click();
       await page.getByRole('dialog', { name: '确认发布已有结果' }).getByRole('button', { name: '确认发布', exact: true }).click();
@@ -121,13 +113,11 @@ test('existing result sharing previews a zero-request publication and keeps hist
       await section.getByRole('button', { name: '仅重试保存此结果', exact: true }).click();
       await section.getByText('已有结果已共享，未发送模型请求', { exact: true }).waitFor();
       assert.deepEqual(publishes[1], publishes[0]); assert.equal(providerCalls, 0);
-      await page.getByRole('button', { name: '关闭发布到共享盘 · 本机个人商品名', exact: true }).click();
     });
     await t.test('historical preview keeps all forty and imports only after explicit product selection', async () => {
-      await page.getByRole('button', { name: '版本管理：本机个人商品名', exact: true }).click();
       const section = page.getByLabel('已有分析结果共享', { exact: true });
-      await section.getByRole('button', { name: '刷新同事历史版本', exact: true }).click();
-      await section.getByRole('button', { name: '对比 / 预览', exact: true }).click();
+      await section.getByRole('button', { name: '查看同事已有结果', exact: true }).click();
+      await section.getByRole('button', { name: '查看历史结果', exact: true }).click();
       const preview = section.getByLabel('历史结果预览', { exact: true });
       await preview.getByText('模拟历史话术 1', { exact: true }).waitFor();
       await preview.getByText('模拟历史话术 40', { exact: true }).waitFor();

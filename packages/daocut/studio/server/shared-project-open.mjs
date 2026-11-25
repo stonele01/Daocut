@@ -11,26 +11,11 @@ import { structureDraftPrivateState } from './structure-drafts.mjs';
 
 const fileFor = root => join(root, '.film/shared-open.json');
 const openings = new Map();
-function formatRange(scope) {
-  if (!scope || !Number.isFinite(scope.startMs) || !Number.isFinite(scope.endMs)) return '';
-  const fmt = ms => {
-    const total = Math.max(0, Math.round(ms / 1000));
-    const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
-    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  };
-  return `${fmt(scope.startMs)}–${fmt(scope.endMs)}`;
-}
-function scopeLabel(analysis, sourceId, scope) {
-  const range = formatRange(scope);
-  const interval = scope && (analysis?.intervals ?? []).find(item => item.sourceId === sourceId && item.startMs === scope.startMs && item.endMs === scope.endMs);
-  const product = interval ? (analysis?.products ?? []).find(p => p.id === interval.productId) : null;
-  return [product?.name, range].filter(Boolean).join(' ') || '当前话术范围';
-}
 export async function readSharedProjectOpen(root) {
   try {
     const saved = JSON.parse(await readFile(fileFor(root), 'utf8'));
     if (saved.version !== 1 || !saved.sharedRead) throw Error('打开记录格式不兼容');
-    if (saved.sharedRead.status === 'opening') return { ...saved.sharedRead, status: 'review-required', warnings: [...new Set([...saved.sharedRead.warnings, '上次读取共享结果时中断，已保存的内容保留；请点击对应商品卡右上角「版本」徽标或顶部「拆品」菜单核对，未重新分析'])] };
+    if (saved.sharedRead.status === 'opening') return { ...saved.sharedRead, status: 'review-required', warnings: [...saved.sharedRead.warnings, '上次读取已有分析时中断，已保存的内容保留，请核对记录；没有重新分析'] };
     return saved.sharedRead;
   } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
@@ -38,7 +23,7 @@ async function privateFiles(root) {
   const read = async file => { try { return sharedHash(await readFile(join(root, file), 'utf8')); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
   return Promise.all([...['film.html', '.film/source-takes.json'].map(read), structureDraftPrivateState(root)]);
 }
-const changeError = () => new HttpError(409, '工程已有个人修改，保留当前内容；请点击对应商品卡右上角「版本」徽标切换历史版本，或撤销冲突修改后再补齐');
+const changeError = () => new HttpError(409, '工程已有个人修改，保留当前内容，请在已有分析记录中核对采用');
 
 export function openNewSharedProject(root, input, dependencies) {
   const pending = openings.get(root); if (pending) return pending;
@@ -71,9 +56,7 @@ export function resumeSharedAnalyses(root, sourceId, publication) {
       if (present.has(row.resultSha)) { report.skippedRecords++; continue; }
       const versions = rows.filter(other => sharedHash(other.scope) === sharedHash(row.scope));
       if (versions.length > 1 && !preferred.has(row.resultSha)) {
-        if (!versions.some(other => preferred.has(other.resultSha))) {
-          report.warnings.push(`${scopeLabel(expected, sourceId, row.scope)} 存在 ${versions.length} 个历史版本，未自动覆盖；请点击该商品卡右上角「版本」徽标切换采用`);
-        }
+        if (!versions.some(other => preferred.has(other.resultSha))) report.warnings.push('同一范围有多个历史版本，请在已有分析记录中选择采用');
         report.skippedRecords++; continue;
       }
       try {
@@ -96,7 +79,6 @@ export function resumeSharedAnalyses(root, sourceId, publication) {
       expected = restored.analysis;
       if (expected.sharedLayouts?.[sourceId]) report.warnings = report.warnings.filter(w => !/商品关联|独立分析范围|商品待核对/.test(w));
     }
-    report.warnings = [...new Set(report.warnings)];
     report.status = report.warnings.length ? 'review-required' : 'ready';
     await writeAtomic(fileFor(root), `${JSON.stringify({ version: 1, sourceId, sharedRead: report })}\n`);
     return report;
@@ -152,7 +134,7 @@ async function open(root, { assetPath, sourceId, expectedAnalysis, expectedPriva
     const request = row => ({ sourceId, taskKey: row.taskKey, resultSha: row.resultSha, action: row.action, scope: row.scope, confirmed: true });
     const singleton = (action, label) => {
       const matching = results.filter(row => row.action === action);
-      if (matching.length > 1) report.warnings.push(`${label}存在 ${matching.length} 个历史版本，未自动替换；请点击对应商品卡右上角「版本」徽标或「拆品」菜单查看切换`);
+      if (matching.length > 1) report.warnings.push(`${label}有多个历史版本，请在已有分析记录中选择，未自动替换`);
       return matching.length === 1 ? matching[0] : null;
     };
     const transcript = singleton('transcription', '转写');
@@ -179,7 +161,7 @@ async function open(root, { assetPath, sourceId, expectedAnalysis, expectedPriva
     for (const row of analyses) {
       const versions = analyses.filter(other => sharedHash(other.scope) === sharedHash(row.scope));
       if (versions.length > 1 && !preferred.has(row.resultSha)) {
-        const warning = `${scopeLabel(expected, sourceId, row.scope)} 存在 ${versions.length} 个历史版本，未自动替换；请点击该商品卡右上角「版本」徽标选择采用`;
+        const warning = '同一话术范围有多个历史版本，请在已有分析记录中选择，未自动替换';
         if (!versions.some(other => preferred.has(other.resultSha)) && !report.warnings.includes(warning)) report.warnings.push(warning);
         continue;
       }
@@ -209,8 +191,7 @@ async function open(root, { assetPath, sourceId, expectedAnalysis, expectedPriva
       expected = (await publication.restoreLayout(root, sourceId)).analysis;
       if (expected.sharedLayouts?.[sourceId]) { historicalAnalyses = 0; report.warnings = report.warnings.filter(w => !/商品关联|独立分析范围|商品待核对/.test(w)); }
     }
-    if (historicalAnalyses) report.warnings.push('部分历史话术未记录原商品关联，已完整显示为“已有话术（商品待核对）”；请在该商品卡点「⋯ → 改名 / 归属」或「版本」徽标确认');
-    report.warnings = [...new Set(report.warnings)];
+    if (historicalAnalyses) report.warnings.push('历史话术未记录原商品关联，已完整显示为“已有话术（商品待核对）”；商品讲解边界保持原样');
     report.status = report.warnings.length ? 'review-required' : 'ready';
     return persist();
   } catch (error) {

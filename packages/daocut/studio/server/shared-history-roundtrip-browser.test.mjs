@@ -97,10 +97,11 @@ test('embedded Studio shows all 40 historical candidates on the left after impor
       assert.equal(await page.evaluate(() => 'setAssetsOpen' in window.daocutHost.panel || 'assets' in window.daocutHost.panel), false);
     };
     await open(); step = 'real history import';
-    await page.getByRole('button', { name: '版本管理：B个人商品', exact: true }).click();
+    await page.locator('summary').filter({ hasText: '素材与拆品记录' }).click();
+    await page.getByRole('button', { name: '发布已有分析结果', exact: true }).click();
     const sharing = page.getByLabel('已有分析结果共享', { exact: true });
-    await sharing.getByRole('button', { name: '刷新同事历史版本', exact: true }).click();
-    await sharing.getByRole('button', { name: '对比 / 预览', exact: true }).click();
+    await sharing.getByRole('button', { name: '查看同事已有结果', exact: true }).click();
+    await sharing.getByRole('button', { name: '查看历史结果', exact: true }).click();
     await sharing.getByText('隔离历史原话 40', { exact: true }).waitFor();
     assert.deepEqual(await readFile(bFilm), originalFilm);
     await sharing.getByLabel('关联本机商品').selectOption('b-product');
@@ -109,7 +110,7 @@ test('embedded Studio shows all 40 historical candidates on the left after impor
     const imported = (await api(`projects/${b.id}/product-analysis`)).analysis;
     assert.equal(imported.candidates.length, 40); assert.equal(imported.candidates.filter(c => c.startMs < 3200).length, 8);
     assert.deepEqual(imported.intervals, bInitial.intervals); assert.deepEqual(imported.products, bInitial.products); assert.deepEqual(await readFile(bFilm), originalFilm);
-    await page.getByRole('button', { name: '关闭版本对比与切换 · B个人商品', exact: true }).click();
+    await page.locator('summary').filter({ hasText: '素材与拆品记录' }).click();
     const scope = imported.scopes[0], candidate = imported.candidates[0];
     step = 'historical candidates show without selecting a hidden range';
     await page.getByRole('button', { name: /^全部\s+40$/ }).waitFor();
@@ -125,7 +126,7 @@ test('embedded Studio shows all 40 historical candidates on the left after impor
     const add = card().getByRole('button', { name: '加入成片', exact: true });
     for (let i = 0; i < 100 && !await add.isEnabled(); i++) await page.waitForTimeout(50);
     assert.equal(await add.isEnabled(), true); assert.equal(await card().getAttribute('draggable'), 'true');
-    await card().locator('button').first().click();
+    await card().getByRole('button', { name: '预览', exact: true }).click();
     assert.deepEqual(await readFile(bFilm), originalFilm, 'preview does not edit the film');
     assert.deepEqual((await api(`projects/${b.id}/product-analysis`)).analysis.intervals, bInitial.intervals);
     const state = await api(`projects/${b.id}/live-analysis?sourceId=b-source&intervalId=${scope.id}&productId=b-product`);
@@ -165,7 +166,7 @@ test('embedded Studio shows all 40 historical candidates on the left after impor
     for (let i = 0; i < 100 && !await readyAdd.isEnabled(); i++) await page.waitForTimeout(50);
     assert.equal(await readyAdd.isEnabled(), true);
     assert.equal(await card().getAttribute('draggable'), 'true');
-    await card().locator('button').first().click();
+    await card().getByRole('button', { name: '预览', exact: true }).click();
     await page.locator('[data-source-timeline-dock]').waitFor();
     const afterSelection = (await api(`projects/${b.id}/product-analysis`)).analysis;
     assert.deepEqual(afterSelection.intervals, beforeSelection.intervals);

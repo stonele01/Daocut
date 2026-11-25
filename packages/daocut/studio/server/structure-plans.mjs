@@ -163,56 +163,44 @@ async function loadSharedReceipts(root, cache) {
   return work;
 }
 
-const fmtClock = ms => {
-  const total = Math.max(0, Math.round((ms ?? 0) / 1000));
-  const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-};
-const lectureTarget = (product, interval) => {
-  const name = typeof product?.name === 'string' ? product.name.trim() : '';
-  const range = interval && Number.isFinite(interval.startMs) && Number.isFinite(interval.endMs) ? `${fmtClock(interval.startMs)}–${fmtClock(interval.endMs)}` : '';
-  return [name, range].filter(Boolean).join(' ') || '当前讲解';
-};
-
 // Older shared layouts omitted the result link when the import had a separate,
 // generated owner. The underlying workflow keys a lecture by source and exact range.
 function inspectDetachedHistory(analysis, card, index = buildAnalysisIndex(analysis)) {
   const key = lectureKey(card.sourceId, card.startMs, card.endMs);
-  const target = lectureTarget(index.productsById.get(card.productId), card);
   const histories = index.historiesByLecture.get(key) ?? [];
   const sameIntervals = index.visibleIntervalsByLecture.get(key) ?? [];
   const baseState = manualEditBaseline(analysis, card.id, index);
   const manualChanged = baseState.edited && (!baseState.baseline || !sameLectureOf(baseState.baseline, card) || baseState.baseline.productId !== card.productId);
   if (card.kind || card.joinedScopeIds?.length || card.savedResultScopeId || card.sharedLayoutHidden) return null;
   if (card.scopeStatus !== 'confirmed') {
-    return histories.length > 0 ? { status: 'reason', code: 'UNCONFIRMED_SCOPE', message: `${target} 的商品归属尚未确认，已有历史话术已保留；确认归属后点击商品卡「版本」徽标即可查看。` } : null;
+    return histories.length > 0 ? { status: 'reason', code: 'UNCONFIRMED_SCOPE', message: '该讲解段商品归属尚未确认，已有历史话术已保留；确认归属后可关联查看。' } : null;
   }
   const layout = analysis.sharedLayouts?.[card.sourceId];
   if (!card.sharedOriginalId || !layout?.rangeIds?.includes(card.id) || !layout.productIds?.includes(card.productId)) {
     if (histories.length > 0 && manualChanged) {
-      return { status: 'reason', code: 'MANUAL_EDIT_CHANGED', message: `${target} 已修改商品归属或时间范围，未自动套用原商品话术；请点击商品卡「分析」重新生成，或恢复原归属后点「版本」徽标。` };
+      return { status: 'reason', code: 'MANUAL_EDIT_CHANGED', message: '该讲解段已修改商品归属或时间范围，未自动套用其他商品的已有话术；恢复原归属与范围后可重新关联。' };
     }
     return null;
   }
   if (manualChanged) {
-    return histories.length > 0 ? { status: 'reason', code: 'MANUAL_EDIT_CHANGED', message: `${target} 已修改商品归属或时间范围，未自动套用原商品话术；请点击商品卡「分析」重新生成，或恢复原归属后点「版本」徽标。` } : null;
+    return histories.length > 0 ? { status: 'reason', code: 'MANUAL_EDIT_CHANGED', message: '该讲解段已修改商品归属或时间范围，未自动套用其他商品的已有话术；恢复原归属与范围后可重新关联。' } : null;
   }
   if (sameIntervals.length !== 1) {
-    return histories.length > 0 ? { status: 'reason', code: 'DUPLICATE_LECTURE_CARD', message: `当前视频同一时段存在多张商品讲解卡，为防串卡未自动为 ${target} 关联历史话术；请点击该商品卡右上角「版本」徽标手动切换。` } : null;
+    return histories.length > 0 ? { status: 'reason', code: 'DUPLICATE_LECTURE_CARD', message: '当前视频同一时段存在多张商品讲解卡，为防串卡未自动关联历史话术；请在「待确认的已有分析」中核对。' } : null;
   }
   if (histories.length > 1) {
-    return { status: 'reason', code: 'MULTIPLE_HISTORIES', message: `${target} 同时间段存在 ${histories.length} 份历史分析版本，未自动覆盖；请点击该商品卡右上角「版本」徽标选择采用。` };
+    return { status: 'reason', code: 'MULTIPLE_HISTORIES', message: '同一时间段存在多份历史分析版本，无法唯一确定默认结果；请在「待确认的已有分析」中核对。' };
   }
   if (!histories.length) return null;
   const history = histories[0], owner = index.productsById.get(history.productId);
   if (history.originalScopeId && history.originalScopeId !== card.id) {
-    return { status: 'reason', code: 'ALREADY_CLAIMED', message: `${target} 时段历史话术已对应另一张商品卡，未自动关联；请点击「版本」徽标切换或点「分析」。` };
+    return { status: 'reason', code: 'ALREADY_CLAIMED', message: '该时段历史话术已对应另一张原始讲解卡，未自动关联到当前卡。' };
   }
   if (history.kind !== 'historical-analysis' || !history.confirmed || !history.sharedLayoutHidden || history.savedResultScopeId
     || !owner?.sharedLayoutHidden || owner.joinedInto || !recoveredOwnerPattern.test(owner.name)) return null;
   const claimers = index.claimedHistoryIds.get(history.id);
   if (claimers && [...claimers].some(id => id !== card.id)) {
-    return { status: 'reason', code: 'ALREADY_CLAIMED', message: `${target} 时段历史话术已被其他商品卡使用，未自动关联；请点击「版本」徽标切换或点「分析」。` };
+    return { status: 'reason', code: 'ALREADY_CLAIMED', message: '该时段历史话术已被其他商品卡使用，未自动关联到当前卡。' };
   }
   return { status: 'matched', history };
 }
@@ -222,17 +210,17 @@ function detachedHistory(analysis, card, index = buildAnalysisIndex(analysis)) {
   return result?.status === 'matched' ? result.history : undefined;
 }
 
-function noticeFromInput(input, target = '当前讲解') {
+function noticeFromInput(input) {
   const first = input?.issues?.[0];
   if (!first) return null;
   if (first.code === 'PUBLIC_BASELINE_CORRUPT' || first.code === 'LOCAL_ANALYSIS_CORRUPT') {
-    return { code: 'RECEIPT_CORRUPT', message: `${target} 的历史分析或回执文件损坏，暂未自动关联；请点击该商品卡「版本」徽标切换有效版本或点击「重试」。` };
+    return { code: 'RECEIPT_CORRUPT', message: '对应的历史分析或回执文件损坏，暂未自动关联；请检查「待确认的已有分析」或刷新共享分析。' };
   }
   if (first.code === 'PUBLIC_BASELINE_REQUIRED' || first.code === 'PUBLIC_BASELINE_INVALID') {
-    return { code: 'RECEIPT_MISSING_OR_AMBIGUOUS', message: `找到 ${target} 对应时段的已有分析，但共享回执缺失或存在多个版本；请点击该商品卡右上角「版本」徽标切换采用。` };
+    return { code: 'RECEIPT_MISSING_OR_AMBIGUOUS', message: '找到对应时段的已有分析，但共享回执缺失或存在多个版本，需核对后启用。' };
   }
   if (['PRIVATE_TRANSCRIPT', 'PRIVATE_CANDIDATES', 'TRANSCRIPT_REQUIRED', 'CUE_PROVENANCE_REQUIRED', 'LOCAL_ANALYSIS_REQUIRED'].includes(first.code)) {
-    return { code: 'PRIVATE_OR_MODIFIED', message: `${target} 的本机字幕、话术范围或分析状态与原记录不一致，为防覆盖个人修改未自动关联；请核对后点商品卡「分析」或「版本」徽标。` };
+    return { code: 'PRIVATE_OR_MODIFIED', message: '本机字幕、话术范围或分析状态与原记录不一致，为防覆盖个人修改未自动关联。' };
   }
   return null;
 }
@@ -256,7 +244,6 @@ export async function readProductRecoveryState(root, analysis, readTranscript = 
     if (card.sharedLayoutHidden) continue;
     const ownCandidates = index.candidatesByScope.get(`${card.sourceId}\0${card.productId}\0${card.id}`);
     if (ownCandidates?.length) continue;
-    const target = lectureTarget(index.productsById.get(card.productId), card);
     const key = lectureKey(card.sourceId, card.startMs, card.endMs);
     const sameIntervals = index.visibleIntervalsByLecture.get(key) ?? [];
     const histories = index.historiesByLecture.get(key) ?? [];
@@ -271,17 +258,17 @@ export async function readProductRecoveryState(root, analysis, readTranscript = 
         try {
           const input = await reader(root, { sourceId: card.sourceId, productId: card.productId, intervalId: card.id }, false, cache);
           if (!['shared', 'local'].includes(input.visibility)) {
-            recoveryNotices[card.id] = { code: 'JOINED_LECTURE', message: input.issues?.[0]?.message ?? `${target} 连接后的讲解需先在各原范围商品卡点「分析」或「版本」徽标核对，未自动合并套用旧结构。` };
+            recoveryNotices[card.id] = { code: 'JOINED_LECTURE', message: input.issues?.[0]?.message ?? '连接后的讲解需先读取并核对各原范围的已保存分析，未自动合并套用旧结构。' };
           }
         } catch {
-          recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: `${target} 连接讲解的部分历史分析回执损坏或无法读取，未自动关联；请点击商品卡「版本」徽标或点「分析」。` };
+          recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: '连接讲解的部分历史分析记录损坏或无法读取，未自动关联。' };
         }
       }
       continue;
     }
     if (card.savedResultScopeId) {
       if (baseState.edited && (!baseState.baseline || !sameLectureOf(baseState.baseline, card) || baseState.baseline.productId !== card.productId)) {
-        recoveryNotices[card.id] = { code: 'MANUAL_EDIT_CHANGED', message: `${target} 已修改商品归属或时间范围，未继续沿用原商品的已有话术；请点击该商品卡「分析」重新生成，或恢复原归属后点「版本」徽标。` };
+        recoveryNotices[card.id] = { code: 'MANUAL_EDIT_CHANGED', message: '该讲解段已修改商品归属或时间范围，未继续沿用原商品的已有话术；恢复原归属与范围后可重新关联。' };
       }
       continue;
     }
@@ -295,10 +282,10 @@ export async function readProductRecoveryState(root, analysis, readTranscript = 
           recoveredResults[card.id] = restoredLinkId;
           continue;
         }
-        const mapped = noticeFromInput(input, target);
+        const mapped = noticeFromInput(input);
         if (mapped) { recoveryNotices[card.id] = mapped; continue; }
       } catch {
-        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: `${target} 关联的历史分析回执无法读取或已损坏，暂未自动关联；请点击商品卡「版本」徽标切换或点「分析」。` };
+        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: '关联的原始分析记录无法读取或已损坏，暂未自动关联。' };
         continue;
       }
     }
@@ -313,25 +300,25 @@ export async function readProductRecoveryState(root, analysis, readTranscript = 
         if (input.visibility === 'shared' && input.context.intervalId === detached.history.id) {
           recoveredResults[card.id] = detached.history.id;
         } else {
-          const mapped = noticeFromInput(input, target);
+          const mapped = noticeFromInput(input);
           if (mapped) recoveryNotices[card.id] = mapped;
         }
       } catch {
-        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: `${target} 关联的历史分析回执无法读取或已损坏，暂未自动关联；请点击商品卡「版本」徽标切换或点「分析」。` };
+        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: '关联的原始分析记录无法读取或已损坏，暂未自动关联。' };
       }
       continue;
     }
     if (sameProductHistories.length > 1) {
-      recoveryNotices[card.id] = { code: 'MULTIPLE_HISTORIES', message: `${target} 同时间段存在 ${sameProductHistories.length} 份历史分析，未自动覆盖；请点击该商品卡右上角「版本」徽标选择采用。` };
+      recoveryNotices[card.id] = { code: 'MULTIPLE_HISTORIES', message: '当前商品同时间段存在多份历史分析，未自动覆盖，请核对使用哪一版。' };
     } else if (sameProductHistories.length === 1) {
       try {
         const input = await reader(root, { sourceId: card.sourceId, productId: card.productId, intervalId: card.id }, false, cache);
         if (input.visibility !== 'shared' && input.visibility !== 'local') {
-          const mapped = noticeFromInput(input, target);
+          const mapped = noticeFromInput(input);
           if (mapped) recoveryNotices[card.id] = mapped;
         }
       } catch {
-        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: `${target} 的历史分析或回执文件无法读取，未自动关联；请点击商品卡「版本」徽标或点「重试」。` };
+        recoveryNotices[card.id] = { code: 'RECEIPT_CORRUPT', message: '该时段历史分析或回执文件无法读取，未自动关联。' };
       }
     }
   }
@@ -434,21 +421,20 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     const liveResult = await loadLiveAnalysis(root, source.id, cache);
     const product = index.productsById.get(request.productId)?.sourceIds.includes(source.id) ? index.productsById.get(request.productId) : undefined;
     const context = { sourceId: source.id, productId: request.productId, intervalId: request.intervalId, ...(interval ? bounds(interval) : {}) };
-    const target = lectureTarget(product, interval);
     const unavailable = (code, message, visibility = 'unavailable') => ({ source, context, visibility, issues: [issue(code, message)] });
-    if (liveResult.error) return unavailable('LOCAL_ANALYSIS_CORRUPT', `${target} 的分析状态文件损坏或无法读取，请点左侧商品卡「重试」或顶部「拆品」菜单刷新；原文件已保留`);
+    if (liveResult.error) return unavailable('LOCAL_ANALYSIS_CORRUPT', '当前视频的分析状态文件损坏或无法读取，请核对或刷新；原文件已保留');
     const live = liveResult.data;
     if (interval?.savedResultScopeId && !live?.analyses?.[interval.id]) {
       const baseState = manualEditBaseline(analysis, interval.id, index);
       if (baseState.edited && (!baseState.baseline || !sameLectureOf(baseState.baseline, interval) || baseState.baseline.productId !== interval.productId)) {
-        return unavailable('PUBLIC_BASELINE_REQUIRED', `${target} 曾修改商品归属或时间范围，不能沿用原商品旧结果；请点击该商品卡「分析」重新生成，或恢复原归属后点「版本」徽标`);
+        return unavailable('PUBLIC_BASELINE_REQUIRED', '此讲解曾修改商品归属或范围，不能沿用原商品的旧关联，请核对后重新选择');
       }
       const saved = index.allRanges.find(r => r.id === interval.savedResultScopeId && r.sourceId === source.id && r.startMs === interval.startMs && r.endMs === interval.endMs);
-      if (!saved || saved.savedResultScopeId) throw new HttpError(409, `${target} 原分析关联已失效，已有结果保留；请点击该商品卡右上角「版本」徽标切换有效版本`);
+      if (!saved || saved.savedResultScopeId) throw new HttpError(409, '原分析关联无效，已有结果保留');
       return readInput(root, { ...request, intervalId: saved.id, productId: saved.productId }, detached, cache);
     }
-    if (!interval || !product) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', '请先在左侧选择一个已保存的商品讲解段');
-    if (needsProductScopeConfirmation(product, interval)) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', `${target} 的商品归属尚未确认，请在商品卡调整归属/时间范围或从「拆品」菜单应用结果；现有话术已保留。` + ((product.review ?? []).filter(note => !note.includes('仅依据转写')).join('；')));
+    if (!interval || !product) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', '请先选择一个已保存的商品讲解段');
+    if (needsProductScopeConfirmation(product, interval)) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', '这段讲解的商品归属尚未确认，请核对商品范围；现有话术已保留。' + ((product.review ?? []).filter(note => !note.includes('仅依据转写')).join('；')));
     const scope = { ...context, ...bounds(interval) };
     const ownIntervalCandidates = index.candidatesByInterval.get(`${source.id}\0${interval.id}`) ?? [];
     const hasWholeAnalysis = !!live?.analyses?.[interval.id] || ownIntervalCandidates.length > 0;
@@ -525,37 +511,37 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       const saved = item.saved;
       const ownScope = saved.descriptor?.localScope;
       if (detached && (item.sha !== liveRef || ownScope || !item.validDetachedSnapshot)) {
-        return unavailable('PUBLIC_BASELINE_REQUIRED', `${target} 的原始结果归属或版本需要核对，请点击该商品卡右上角「版本」徽标选择切换`);
+        return unavailable('PUBLIC_BASELINE_REQUIRED', '此讲解的原始结果归属或版本需要核对，请查看已有分析记录');
       }
       if (!(liveRef === item.sha || ownScope?.intervalId === interval.id && ownScope?.productId === product.id)) continue;
-      if (!item.validIntegrity) return unavailable('PUBLIC_BASELINE_INVALID', `${target} 对应的公共话术底稿校验失败，不能生成或覆盖已有结果；请点击「版本」徽标切换有效版本`);
+      if (!item.validIntegrity) return unavailable('PUBLIC_BASELINE_INVALID', '公共话术底稿校验失败，不能生成或覆盖已有结果');
       if (!matches.some(existing => existing.result.sha256 === item.sha)) matches.push(saved);
     }
     const pinned = liveRef ? matches.filter(item => item.result.sha256 === liveRef) : matches;
     if (pinned.length > 1 || liveRef && !pinned.length) {
       const corrupt = liveRef && !pinned.length && corruptFiles.some(c => c.sha256 === liveRef || c.sourceId === source.id || !c.sourceId);
-      if (corrupt) return unavailable('PUBLIC_BASELINE_CORRUPT', `${target} 绑定的公共话术底稿文件损坏或无法读取，请点击该商品卡右上角「版本」徽标切换其他版本`);
-      return unavailable('PUBLIC_BASELINE_REQUIRED', pinned.length ? `${target} 存在多个公共分析版本，请点击该商品卡右上角「版本」徽标固定要使用的版本` : `${target} 绑定的公共话术底稿暂不可读取，请点击商品卡「版本」徽标切换或从「拆品」菜单补齐`);
+      if (corrupt) return unavailable('PUBLIC_BASELINE_CORRUPT', '此讲解段绑定的公共话术底稿文件损坏或无法读取，请检查回执文件');
+      return unavailable('PUBLIC_BASELINE_REQUIRED', pinned.length ? '此讲解段有多个公共版本，需先固定要使用的版本' : '此讲解段绑定的公共话术底稿暂不可读取，请恢复已有结果');
     }
     let transcript, selected;
     try {
       if (!cache.transcriptBySource.has(source.id)) cache.transcriptBySource.set(source.id, readTranscript(root, source));
       transcript = await cache.transcriptBySource.get(source.id);
       selected = productTranscriptRange(transcript, scope, source.durationMs);
-    } catch { return unavailable('TRANSCRIPT_REQUIRED', `${target} 的原始字幕或来源待核对，请先从「⋯ → 查看转写文本」核对后再试`); }
+    } catch { return unavailable('TRANSCRIPT_REQUIRED', '本段原始字幕或来源待核对，不能确认完整原话'); }
     let baseline = pinned[0];
     const visibility = baseline ? 'shared' : 'local';
     if (!baseline) {
-      if (!liveAnalysis) return unavailable('PUBLIC_BASELINE_REQUIRED', `${target} 尚未绑定可核验的公共话术底稿，请先在该商品卡点「版本」徽标关联或重新分析`);
+      if (!liveAnalysis) return unavailable('PUBLIC_BASELINE_REQUIRED', '此讲解段尚未绑定可核验的公共话术底稿');
       const verified = (await liveAnalysis.view(root, source.id, interval.id, product.id, { ...scope, lectureOnly: !parent && !interval.kind })).analysis;
       const saved = live?.analyses?.[interval.id];
       if (verified.status !== 'complete' || verified.stale || !saved?.currentRunId || verified.currentRunId !== saved.currentRunId
         || saved.status !== 'complete' || saved.transcriptHash !== structureTranscriptHash(transcript)) {
-        return unavailable('LOCAL_ANALYSIS_REQUIRED', verified.error ?? `${target} 还没有完整保存且与当前素材一致的分析结果，请点击该商品卡「分析」或「重试」按钮；不会自动重新分析`);
+        return unavailable('LOCAL_ANALYSIS_REQUIRED', verified.error ?? '本次讲解还没有完整保存且与当前素材一致的分析结果，请先核对分析状态；不会自动重新分析');
       }
       let payload;
       try { payload = await liveAnalysis.exportShared(root, source.id, interval.id); }
-      catch (error) { return unavailable('LOCAL_ANALYSIS_REQUIRED', `${target} 本机原始分析记录暂不可用于拼结构：${error.message}；请点击商品卡「版本」徽标切换或点「分析」`); }
+      catch (error) { return unavailable('LOCAL_ANALYSIS_REQUIRED', `本机原始分析记录暂不可用于拼结构：${error.message}；请恢复已有结果`); }
       baseline = { result: { sha256: sharedHash({ visibility: 'local', cacheIdentity: saved.cacheIdentity, runId: saved.currentRunId, payload }) },
         snapshot: { payload, dataHash: sharedHash({ cues: selected.segments, cueIndices: selected.cueIndices }),
           sourceIdentity: sharedHash({ visibility: 'local', sourceId: source.id, sourceFingerprint: saved.planSourceFingerprint ?? saved.sourceFingerprint }) } };

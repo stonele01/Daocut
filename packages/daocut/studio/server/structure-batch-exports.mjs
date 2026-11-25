@@ -7,6 +7,7 @@ import { HttpError } from './http.mjs';
 import { writeAtomic } from './atomic.mjs';
 import { exportDirectory, exportBaseName } from './exports.mjs';
 import { captureCombinedExport, materializeCombinedExport } from './structure-export-combined.mjs';
+import { createLimiter } from './structure-export-media.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const validId = id => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id);
@@ -197,6 +198,9 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
 
   async function run(project, batch, signal) {
     const mediaCache = new Map();
+    const factsCache = new Map();
+    const verifiedSources = new Map();
+    const limiter = createLimiter();
     for (const item of batch.items) {
       if (closed || batch.cancelRequested || signal?.aborted) { await interrupt(project, batch); return; }
       if (item.status !== 'waiting' || !item.snapshot) continue;
@@ -207,6 +211,9 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
         const options = {
           mediaRoot: join(batch.folder, '_media'),
           mediaCache,
+          factsCache,
+          verifiedSources,
+          limiter,
           signal,
           onProgress: ratio => {
             if (item.status !== 'running' || batch.cancelRequested || signal?.aborted) return;
@@ -331,13 +338,14 @@ export function createStructureBatchExports({ plans, exports, outputRoot, captur
             status: 'preparing', progress: 0, outputs: [], retryable: false };
         }) };
       cached.set(key, batch); await persist(project, batch);
+      const captureCache = { sampledHashes: new Map(), derivedTranscripts: new Map() };
       for (let index = 0; index < batch.items.length; index++) {
         const item = batch.items[index];
         if (closed || batch.cancelRequested) break;
         try {
           const itemRoot = join(folder, '_snapshots', item.id);
-          const snapshot = mode === 'combined' ? await captureCombinedExport(project, { selected, itemRoot, capture })
-            : await capture(project, { plan: selected[index].plan, itemRoot });
+          const snapshot = mode === 'combined' ? await captureCombinedExport(project, { selected, itemRoot, capture, captureCache })
+            : await capture(project, { plan: selected[index].plan, itemRoot, captureCache });
           if (resolve(snapshot.root) !== resolve(folder, '_snapshots', item.id) || !snapshot.revision) throw new Error('导出快照身份无效');
           Object.assign(item, { snapshot, revision: snapshot.revision, origin: snapshot.origin, sourceProjectId: snapshot.sourceProjectId, status: 'waiting', retryable: true });
         } catch (error) { item.status = 'failed'; item.error = error instanceof Error ? error.message : String(error); item.retryable = false; }

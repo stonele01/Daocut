@@ -1,5 +1,62 @@
 # Daocut 当前交接
 
+## 2026-11-25 `0.2.91` 拼结构导出提速优化与 `v11` 跨段导出修复（`feat/whole-live-pipeline-0.2.91`）
+
+- **解决的问题与优化点**：
+  1. **修复 `v11` 跨讲解段（`intervalId: '__all__'`）草稿与导出校验**（`packages/daocut/studio/server/structure-export-snapshot.mjs`、`structure-drafts.mjs`）：`publicFilm()` 与 `checkedPlan()` 支持 `__all__` 范围校验（要求全部片段落在同一商品可见非拼接讲解段内，仍严格拦截落在间隔空白段的越界片段），并在 `structure-export-hang.test.mjs` 新增端到端回归测试。
+  2. **并行选段编码与 `superfast` 预设**（`packages/daocut/studio/server/structure-export-media.mjs`）：将单线程串行剪切改造为基于 CPU 核数（`2–4` 并发）的 `createLimiter()` 并行剪切编码，编码预设调整为 `-preset superfast`（保持 `-crf 18`、`yuv420p`、`-fps_mode passthrough` 与 TS preroll 校验），并通过联动 `AbortController` 确保任一错误或取消立即中止兄弟 `ffmpeg` 进程。
+  3. **批级缓存复用与去重，消除重复探测与重复哈希**（`structure-export-media.mjs`、`structure-export-combined.mjs`、`structure-export-snapshot.mjs`、`structure-batch-exports.mjs`）：
+     - 批内共享 `factsCache`（并发 `probeSource` 去重）、`verifiedSources`（保留每次 `fs.stat` 实时篡改检测，去重昂贵的 `mediaContentHash`）与 `captureCache`（批内缓存草稿扫描、采样哈希与公共字幕推导，不绕过捕获后 TOCTOU 复核）。
+     - `materializeSelectedMedia` 对已切完且校验过 SHA-256 的片段写入 `knownHashes`，`visit(stage)` 直接复用而不再二次读取全盘 `.mp4` 算哈希。
+     - `materializeCombinedExport` 在保持 `prepared[partIndex]` 顺序和全局 `limiter` 上限的前提下，以 `Math.min(2, parts.length)` 并行准备多方案部分并单调聚合进度。
+  4. **NLE 导出并行探测与前端空闲停轮询**（`exports.mjs`、`StructureExportBatches.tsx`）：`exportNle()` `plain` 分支对去重后的原片路径做 `8` 并发 `ffprobe` 预热；`StructureExportBatches.tsx` 在无 `preparing`/`waiting`/`running` 批次时停止 `1200ms` 轮询。
+- **独立只读 Codex MCP 审查（`gpt-5.6-sol`, `reasoning_effort: low`, `cwd: D:\CodexWork\Daocut\.feat-0291`）**：返回 **PASS — no Blocking, High, or Medium findings**。
+- **隔离实测结果**：
+  - `npx pnpm@9.15.9 typecheck`：退出码 `0`
+  - 清理 `dist` 后 `npx pnpm@9.15.9 build`：退出码 `0`
+  - 末次代码与测试改动后串行运行 11 组导出与核心回归套件（`structure-export-media`、`structure-export-snapshot`、`structure-export-hang`、`structure-batch-exports`、`structure-speed-export-integration`、`structure-version-workspace-exports`、`production-0286-fixes`、`milestone1-whole-live`、`acceptance-1123`、`acceptance-1123-browser`、`structure-batch-ui-browser`）：**81/81 通过，0 失败**（`structure-export-hang.test.mjs` 修复自身测试缓存复用顺序后单独重跑 **5/5 通过**）。
+- **重建 Windows NSIS 安装包**：
+  - **安装包完整路径**：`D:\CodexWork\Daocut\.feat-0291\apps\desktop\.release\win-x64\out-1795538732099\Daocut-Setup-0.2.91-x64.exe`
+  - **大小 / SHA-256**：`279535488` 字节 / `1CB0FE018B89C4E38D903598EB8E5C0119CF6A5C816787B38FE4C7A25F05A3EF`
+  - **解包校验**：已通过 `7za.exe` 解包校验 `resources/company-profile.json`（`https://192.168.10.32:4715`）、`product.json`（`company.required: true`、`desktop.updates: "https://192.168.10.32:4715/updates"`）、`app-update.yml`，并对解包后的 `studio/ui/dist` 通过 `acceptance-1123-browser.test.mjs` 验证通过。
+
+---
+
+## 2026-11-25 `0.2.91` 界面还原、整场拦截/暂停加固与公司版安装包重建（`feat/whole-live-pipeline-0.2.91`）
+
+- **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于历史提交 `cf49200`（还原全部 UI 与设置页）叠加 `4955090` / `dae2317` 纯后端增强与本次整场防误触/暂停控制重构。未改动 `.fix286`、`.fix278`、`.p29`、`.feat-0290`、`.feat-packaging`、`D:\Daocut\CompanyData\company.sqlite`、`D:\Daocut\App\resources\company-profile.json` 及 `D:\OpenFilm\`。
+- **核心改动**：
+  1. **界面彻底还原 + 纯后端增强完整保留**：
+     - 还原 `packages/daocut/studio/ui/` 全部界面与设置组件（含 `SettingsModal.tsx`、`ProvidersSection.tsx`、`CompanySection.tsx`、`ProductPanel.tsx`、`ProjectsView.tsx`）及 `shared-project-open.mjs`、8 份浏览器测试、桌面错误文案至 `cf49200` 原始稳定版（保留「通用」设置页与公司托管模式「公司账号」入口原样）。
+     - 完整保留纯后端与流水线增强：豆包 ASR 标准版 2.0（`volc.seedasr.auc`）异步转写、`apps/company-service` 设置下发、导出取消防卡死、同品名跨讲解段归并 & 闲聊静默归入 `chitchat`、区间级并发执行 & 截断 JSON 断尾抢救、拼接规则引擎 `v11`（`ai-structure-plans-v11`、`03-compose-structure-v11.txt`）、6 种候选开头状态记录与 `openingStatuses` 优先补齐。
+     - `packages/daocut/studio/ui/src/components/StructureWorkspace.tsx` 仅做 1 行兼容补丁，将 `'ai-structure-plans-v11'` 加入覆盖进度版本号列表。
+  2. **拦截 1 — 已有分析防误触保护 & 二次确认清空**（`packages/daocut/studio/server/whole-live-pipeline.mjs`、`ProjectView.tsx`）：
+     - 新增 `inspectExisting(root)` 与 `GET /api/projects/:id/whole-live/inspect`（并随 `whole-live/status` 返回 `existing`），汇总转写字幕、可见商品、讲解段、已分析区间、候选与结构方案数量。
+     - `start()` 在存在历史成果且未显式传入 `mode: 'resume'` 时严格拒绝并返回 `409 WHOLE_LIVE_EXISTING_DATA`（0 模型调用）；`mode: 'reset'` 未传 `confirmReset: true` 时返回 `409 WHOLE_LIVE_RESET_CONFIRM_REQUIRED`；确认清空时先核验来源并完成 `authorizeTask()` 授权，再执行 `resetWholeLiveArtifacts()`（仅删除本地 `.film` 派生目录并保留 `analysis.sources`、`film.html` 与原片文件）。
+     - `ProjectView.tsx` 顶栏新增紧凑按钮「整场分析」，检测到已有成果时弹出 3 选 1 拦截窗（「从断点续跑 / 补全缺失项」「全部清空重新分析」「取消」），选择清空须经二次确认弹窗后才提交 `mode: 'reset', confirmReset: true`。
+  3. **拦截 2 — 运行中合作式暂停与断点续跑**（`whole-live-pipeline.mjs`、`ProjectView.tsx`）：
+     - 运行期间按钮实时切换为「暂停分析」，点击调用 `POST /api/projects/:id/whole-live/pause`，停止派发新的来源准备、区间分析或结构生成请求，等待当前单条请求安全落盘后进入 `paused`（`resumable: true`）；随后按钮切换为「继续分析」，点击直接从断点续跑。
+- **独立只读 Codex MCP 审查与修复（`gpt-5.6-sol`, `reasoning_effort: low`, `cwd: D:\CodexWork\Daocut\.feat-0291`）**：
+  - 初审指出 1 项阻塞发现：`whole-live-pipeline.mjs` 中 `resetWholeLiveArtifacts()` 原本先于 `authorizeTask()` 执行，若授权失败会导致已有成果被清空。已修复为先校验来源并完成 `authorizeTask()`，再执行 `resetWholeLiveArtifacts()`，并在 `milestone1-whole-live.test.mjs` 新增授权失败保护回归用例。
+  - 二次只读复核确认通过，无新阻塞/高/中危缺陷。
+- **隔离实测结果（`.tmp/test-run` 与 `.tmp/verify-0291`，清除 `OPENFILM_*`、`DAOCUT_COMPANY_*`）**：
+  - `git diff --check HEAD`：退出码 `0`
+  - `npx pnpm@9.15.9 --version`：`9.15.9`；`npx pnpm@9.15.9 typecheck`：退出码 `0`（`shared`、`daocut`、`desktop`）
+  - 清理 `dist` 后 `npx pnpm@9.15.9 build`：退出码 `0`（`daocut build:ui` + `@daocut/desktop build:shell`）
+  - 末次服务端修复后串行运行：`milestone1-whole-live.test.mjs`、`acceptance-1123.test.mjs` -> **6/6 通过，0 失败**
+  - `acceptance-1123-browser.test.mjs`（分别指向源码 `studio/ui/dist` 与安装器解包后 `studio/ui/dist`）-> **均通过（0 失败）**，验证「通用」设置保持原样、「公司账号」入口正常、已有分析 3 选 1 拦截、二次确认清空及暂停/续跑链路。
+  - `npm --prefix apps/company-service test`（`DAOCUT_COMPANY_TEST_ROOT=.tmp/test-run/company-tests`）-> **47/47 通过，0 失败**
+  - 前序同批回归（代码在 UI 恢复后运行）：`structure-rules-entry-browser`、`structure-batch-ui-browser`、`existing-publication-ui-browser`、`structure-workspace`（服务端与 TS 单测）均全部通过；`providers/doubao-standard`、`structure-export-hang`、`ai-structure-plans`、`ai-structure-priced`、`product-discovery`、`live-analysis-concurrent-scope`、`production-0286-fixes`、`structure-plans`、`milestone2-rules-engine` 在修复 `HttpError` 测试断言前已全部通过（服务端相关文件未再变更，仅 `whole-live-pipeline.mjs` 调整了 `reset` 与 `authorizeTask` 顺序）。
+  - 基线已知漂移：`product-preparation-browser.test.mjs` 在 `cf49200` 基线即存在按钮文案选择器漂移（`'拆商品'`/`'继续拆商品'` vs `ProductPreparation.tsx` 的 `'转写'`/`'继续拆品'`），保持 `cf49200` 原样未改。
+- **Windows NSIS 安装包构建与公司托管模式核验**：
+  - 依据 `apps/desktop/scripts/build-daocut.mjs` 只读读取工作树内已核验的 `apps/desktop/.release/company-profile.json`（拷贝自 `.release/win-x64/company-profile.json`，未触碰 `D:\Daocut\App\`）并配置 `--updates=https://192.168.10.32:4715/updates`：
+  - **安装包完整路径**：`D:\CodexWork\Daocut\.feat-0291\apps\desktop\.release\win-x64\out-1795536326168\Daocut-Setup-0.2.91-x64.exe`
+  - **安装包大小 / SHA-256**：`278202073` 字节 / `532507FFBBDD1AE0DB25D7C078247D49688549D1A32A2CAFAC4E672D1B8358E8`
+  - **解包与隔离启动验证**：通过 `7za.exe` 将安装包完整解包至 `.tmp/verify-0291/installed-app`（1096 文件），核验 `resources/company-profile.json`（`稻田公司` / `https://192.168.10.32:4715`）、`resources/app.asar.unpacked/node_modules/daocut/product.json`（`company.required: true`、`desktop.updates: "https://192.168.10.32:4715/updates"`）与 `resources/app-update.yml` 均完整就位；在隔离 `DAOCUT_HOME=.tmp/verify-0291/home` 下冷启动 `Daocut.exe` 保持运行 6 秒以上后正常退出，并对解包产物中的 `studio/ui/dist` 通过 `acceptance-1123-browser.test.mjs` 验证通过。
+- **未验证边界**：真实员工电脑经图形安装向导覆写安装及登录 `https://192.168.10.32:4715` 真实公司服务器、豆包 2.0 云端长音频转写与 DeepSeek 线上实盘响应仍待真机环境验收。
+
+---
+
 ## 2026-11-24 整场分析与拼接全链路升级（`feat/whole-live-pipeline-0.2.91`）
 
 - **工作树与基线**：`D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，基于 `4955090`（`feat/p0-ui-perf-0.2.90`，完整保留极简界面框架与豆包标准版 2.0 后台配置，未改动 `.feat-0290` / `.fix286` / `.fix278` / `.p29` / `.feat-packaging` 及生产目录）。

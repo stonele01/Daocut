@@ -49,7 +49,7 @@ test('saved-history panel waits for duration, refreshes on identity changes and 
   `);
   await build({ configFile: false, root: scratch, cacheDir: join(scratch, 'vite-cache'), logLevel: 'silent',
     plugins: [react(), { name: 'fixture-dependencies', resolveId(source) { if (/^(react|react-dom)(\/|$)/.test(source)) return require.resolve(source); } }],
-    resolve: { alias: [ { find: '@/api', replacement: api }, { find: '@/lib/product-analysis', replacement: analysis }, { find: '@/lib/product-structure-tags', replacement: join(repo, 'packages/daocut/studio/ui/src/lib/product-structure-tags.ts') } ] },
+    resolve: { alias: [ { find: '@/api', replacement: api }, { find: '@/lib/product-analysis', replacement: analysis } ] },
     build: { outDir: join(scratch, 'dist'), emptyOutDir: true },
   });
   const server = createServer(async (request, response) => {
