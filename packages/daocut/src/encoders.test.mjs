@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { colorTagsOf, decoderCandidates, encoders, h264ColorTags, hardwareDecoding, hardwareEncoder, hardwareOptions, onTheChip, proresOptions } from './encoders.mjs';
+import { colorTagsOf, decoderCandidates, encoders, h264ColorTags, hardwareDecoding, hardwareEncoder, hardwareOptions, hardwarePixelFormat, onTheChip, proresOptions } from './encoders.mjs';
 
 const hasFfmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 const ffmpeg = { skip: !hasFfmpeg && 'no ffmpeg', timeout: 120_000 };
@@ -20,6 +20,9 @@ test('each graphics chip\'s encoder gets a bitrate it keeps to, a key frame inte
     assert.equal(keyed[keyed.indexOf('-g') + 1], '60', encoder);
   }
   assert.ok(hardwareOptions('h264_mf', 8e6).join(' ').includes('-hw_encoding 1'), 'never Windows\' software encoder');
+  assert.equal(hardwarePixelFormat('h264_mf'), 'nv12');
+  assert.equal(hardwarePixelFormat('hevc_mf'), 'nv12');
+  assert.equal(hardwarePixelFormat('h264_nvenc'), 'yuv420p');
 });
 
 test('ProRes: 4444 keeps its alpha and 422 HQ its ten bits, on the Mac\'s ProRes engine or with ffmpeg\'s own encoder', () => {

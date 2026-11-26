@@ -42,8 +42,8 @@ test('selection preserves the full catalog, supports 35 and 50 targets, and neve
     assert.equal(inspected.reviewItems.length, 51);
     if (selected) { const body = JSON.parse(createAiStructureRequest(f).input); assert.equal(body.units.length, 51); assert.equal(body.openingIds.length, selected); }
   }
-  assert.match(TEXT_STRUCTURE_PROMPT, /至少35个/); assert.match(TEXT_STRUCTURE_PROMPT, /35不是上限/);
-  assert.match(TEXT_STRUCTURE_PROMPT, /35不是每个窗口的配额/);
+  assert.match(TEXT_STRUCTURE_PROMPT, /至少35个/); assert.match(TEXT_STRUCTURE_PROMPT, /素材不足按实际返回/);
+  assert.match(TEXT_STRUCTURE_PROMPT, /极度切碎与去废字/);
 });
 
 test('same-meaning duplicate openings do not delete body material and selection changes only the v6 identity', () => {

@@ -2,11 +2,20 @@
 /** Pure sentence-level granularity, filler trimming, emotion-hook preservation, visual-action protection, and core-tier classification. */
 
 const STRIP_PUNCT = /^[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+|[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+$/gu;
+const ALL_PUNCT_RE = /[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu;
+
+export const MIN_CUT_DURATION_MS = 650;
+export const MAX_CUT_DURATION_MS = 5000;
+export const TARGET_CUT_MAX_MS = 4500;
+export const HEAD_BREATH_PAD_MS = 50;
+export const TAIL_BREATH_PAD_MS = 60;
 
 const FILLER_EXACT_RE = /^(?:(?:老铁们?|家人们|姐妹们|兄弟们|朋友们|宝宝们|老粉们?|新粉们?|大家|你们|咱们)(?:啊|呀|哈|呢|哇|看|听我说|你看|注意看)?|(?:所以|就是说?|那个|那什么|然后|对吧|行吧|好吧|是不是|真的|其实)(?:呢|呀|啊|哈|哦)?|我(?:跟你|跟你们|给你|给你们|问|就问|先)说(?:一下|哈|啊)?|你看(?:呀|啊|哈)?|给我(?:拿个|拿一下|上一?下)?(?:样板|样品|链接)?|换好电池了|扣个[1一]|打个[1一]|上\d+单(?:然后上衣服)?|好的|是的|嗯+|啊+|哦+|哈+|对+|行+|来+|来了)$/u;
 
-const LEADING_FILLER_TOKEN_RE = /^(?:老铁们?|家人们|姐妹们|兄弟们|朋友们|老粉|大家|所以呢|就是说|那个|那什么|然后呢|哎呀|你看|我跟你说|我问你|啊|嗯|哦|对|好|来)$/u;
-const TRAILING_FILLER_TOKEN_RE = /^(?:啊|呀|哈|呢|吧|哦|哇|嗯|嘛)$/u;
+const LEADING_FILLER_TOKEN_RE = /^(?:(?:老铁们?|家人们|姐妹们|兄弟们|朋友们|老粉|大家|所以|就是|那个|那什么|然后|哎呀|你看|我说|我都|我跟你说|我问你|是的|对的|好的|对吧|行吧|可以|来|来了|对|好|啊|嗯|哦|呃|呀|哈)+(?:啊|呢|呀|哦|的|说)?)$/u;
+const TRAILING_FILLER_TOKEN_RE = /^(?:老铁们?|姐妹们?|家人们?|可以吗|好不好|行不行|是不是|对不对|啊|呀|哈|呢|吧|哦|哇|嗯|嘛)+$/u;
+const INTRA_CONTROL_FILLER_RE = /^(?:(?:你们|大家|姐妹们?|老铁们?|家人们?)(?:得|要)?答应我一?个事情?|如果?(?:你|你们?|大家)?能答应|要是(?:你|你们?|大家)?答应|(?:你|你们?|大家|家人们?|老铁们?|姐妹们?)?(?:不要|别)在公屏上?(?:带节奏|刷|吵)|公屏上?(?:扣|打)(?:个?[1一689]|好|收到了?)|扣个?[1一689]|打个?[1一689]|换好?电池了?|拿个?样板|拿一?下(?:样品|链接)|点点?(?:关注|赞|小红心)|分享一?下|可以吗|行不行|好不好|是不是|对不对|懂不懂|明白吗|我看?一看?|我都|我说|我就给老铁说|我跟?你们?说|我跟你讲|然后呢?|所以呢?|就是说?|那个|那什么|而且的话|对吧|老铁们?|姐妹们?|家人们?|兄弟们?|宝宝们?|啊+|嗯+|哦+|呃+|哈+)$/u;
+const STANDALONE_BACKCHANNEL_RE = /^(?:是的|对|对的|对是的|嗯|嗯嗯|好的|好|行|没有|方便|可以|多少米|是|对啊|是啊|没错|真的|哦|啊|来了|来|上了|没问题|然后呢)$/u;
 
 const EMOTION_PHRASE_RE = /(?:疯了|都?颤抖|真没见过这么玩|不服就干|别气我(?:了)?|太吓人(?:了)?|可遇不可求|绝了|炸了|牛的打牛|有多牛|赚死了|白捡一样?|一毛(?:钱)?不赚|大?破价|闭眼冲|必买(?:呀)?|抢疯了?|太夸张了?|吓你一跳|服了|太牛了?)/gu;
 
@@ -162,7 +171,8 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
 
 const VISUAL_ACTION_RE = /(?:(?:你看|看看|看这|看下|摸摸?|拉一?拉|扯一?扯|涂了?|试一?试|测一?测|展示|特写).{0,10}(?:弹性|弹力|区别|纹路|饱满|包边|走线|厚度|毛|绒|面料|水分|油分|上身|版型|细节|好评|截图|报告|对比|色沉)|给你(?:试|看)一下|你摸摸|看区别|看这里|立马饱满|这是涂了的手|这是没涂|上身的感觉|多顺多亮)/u;
 
-const PRICE_COMPARISON_RE = /(?:原价|平时|专柜|实体店|全网比|价格对比|对比价格|市场价|平时卖|四五百|五六百|人家卖|别人卖|他们卖|外面卖|同行(?:拿货|卖)?|比.{0,8}(?:便宜|划算|值))|(?:269|251|219|150|129|79|77|69).{0,24}(?:70|69|59|39|29|25|只收|包装钱|改价|清货)/u;
+const MEASUREMENT_UNIT_RE = /\d+(?:\.\d+)?\s*(?:公分|厘米|毫米|cm|mm|斤|公斤|kg|克|g|毫升|ml|码|号|°|度)/giu;
+const PRICE_COMPARISON_RE = /(?:全网比|价格对比|对比价格|市场价|平时卖|四五百|五六百|人家卖|别人卖|他们卖|外面卖|同行(?:拿货|卖)?|比.{0,8}(?:便宜|划算|值)|(?:\d+(?:\.\d+)?|[零一二三四五六七八九十百千]+).{0,24}(?:只收|包装钱|改价|破价|清货(?:价)?|恢复到|到手))|(?:原价|专柜价?|平时|清货|多少钱|多少米|269|251|219|150|129|79|77|69|59|39|29)(?=.*?(?:\d+(?:\.\d+)?\s*(?:元|块|钱|米|折)|[一二三四五六七八九]?十[一二三四五六七八九]?|百|70|69|59|39|29|25|只收|包装钱|改价|破价|清货))/u;
 
 const PRIMARY_CORE_RE = /(?:专利|重组|胶原|成分|防脱|特证|全羊毛|美丽诺|自发热|加绒|加厚|不起球|抗皱|淡纹|修护|舒缓|保湿|爆水|防水|防风|显瘦|遮副乳|不用发膜|顺滑|四五百|五六百|PK|实测|效果)/u;
 const SECONDARY_CORE_RE = /(?:颜色|主推色?|白色|黑色|米色|尺码|卡码|男生|小男孩|小个子|高个子|梨形|洗|弄不脏|耐脏|包边|走线|肩线|长度|公分|干活|看小孩|溜娃|百搭|靴子|香味|调香|回购|评价|99%|销量第?一|保时捷|宾利)/u;
@@ -297,55 +307,654 @@ export function trimFillerBoundaryCues(item, cues, { protectEmotion = true, prot
 }
 
 /**
- * Compute optional word-level millisecond trim bounds inside a candidate when word timestamps are present.
- * Never mutates the candidate's authoritative cue boundaries; stores suggestion in granularity metadata.
+ * Detect standalone backchannel / crew interjection phrases even when speaker diarization is disabled.
+ * @param {string} text
+ * @param {number} [durationMs]
+ */
+export function isStandaloneBackchannelClause(text, durationMs = 0) {
+  const clean = cleanSpan(text).replace(ALL_PUNCT_RE, '');
+  if (!clean) return true;
+  if (durationMs > 1800) return false;
+  if (EMOTION_PHRASE_RE.test(clean)) { EMOTION_PHRASE_RE.lastIndex = 0; return false; }
+  EMOTION_PHRASE_RE.lastIndex = 0;
+  return STANDALONE_BACKCHANNEL_RE.test(clean);
+}
+
+/**
+ * Detect intra-sentence live-room crowd-control chatter or filler clauses that can be physically excised.
+ * Preserves any clause containing price digits/terms, product attributes, emotion phrases, or visual demos.
+ * @param {string} text
+ */
+export function isIntraControlOrFillerClause(text) {
+  const clean = cleanSpan(text);
+  if (!clean) return true;
+  const compact = clean.replace(ALL_PUNCT_RE, '');
+  if (!compact) return true;
+  if (EMOTION_PHRASE_RE.test(compact)) { EMOTION_PHRASE_RE.lastIndex = 0; return false; }
+  EMOTION_PHRASE_RE.lastIndex = 0;
+  if (VISUAL_ACTION_RE.test(compact)) return false;
+  if (INTRA_CONTROL_FILLER_RE.test(compact)) return true;
+  if (STANDALONE_BACKCHANNEL_RE.test(compact)) return true;
+  if (FILLER_EXACT_RE.test(clean)) return true;
+  return false;
+}
+
+/**
+ * Identify context-less short numeric quotes (e.g. "70。70。", "129块钱。") that must stay paired with a question/price anchor.
+ * @param {string} text
+ */
+export function isHeadlessNumericQuote(text) {
+  const compact = cleanSpan(text).replace(ALL_PUNCT_RE, '');
+  if (!compact || compact.length > 12) return false;
+  if (!/(?:\d|[零一二三四五六七八九十百千万])/u.test(compact)) return false;
+  return /^(?:(?:只要|仅|就)?(?:[\d.]+|[零一二三四五六七八九十百千万两]+)(?:块钱?\d*|元|米|折)?)+$/u.test(compact);
+}
+
+/**
+ * Identify rhetorical price questions or reference price anchors that pair with a following price drop.
+ * @param {string} text
+ */
+export function isPriceQuestionOrAnchorText(text) {
+  const source = String(text ?? '');
+  if (/(?:多少钱|多少米|清了多少|卖多少|几折|猜一?猜.*多少)/u.test(source)) return true;
+  const withoutMeasures = source.replace(MEASUREMENT_UNIT_RE, ' ');
+  return /(?:原价|专柜价|专柜(?:里)?卖|平时卖?|市场价|今天.*清货|明天.*卖|四五百|五六百|\d+(?:\.\d+)?\s*(?:块钱?|元)的一?个)/u.test(withoutMeasures);
+}
+
+/**
+ * Identify routine specification/color/length chatter that should rank below price-drop & high-emotion hooks for cut #1.
+ * @param {string} text
+ */
+export function isRoutineParameterText(text) {
+  const source = String(text ?? '');
+  if (isPriceComparisonText(source) || isPriceQuestionOrAnchorText(source)) return false;
+  if (detectEmotionHook(source).isEmotionHook) return false;
+  return /(?:长度是|公分|厘米|尺码|主推颜色|颜色是?[黑白米红蓝绿]|均码|码数)/u.test(source);
+}
+
+/** @typedef {{ text: string, startMs: number, endMs: number }} WordToken */
+/** @typedef {{ cueOffset: number, text: string, startMs: number, endMs: number, words: WordToken[], hasTerminalPunct: boolean, excised?: boolean, trimmedLead?: boolean, trimmedTrail?: boolean }} ClauseSpan */
+
+/**
+ * @param {Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }>} [words]
+ * @param {number} [startMs]
+ * @param {number} [endMs]
+ * @returns {WordToken[]}
+ */
+function normalizeWordsInRange(words = [], startMs = 0, endMs = Number.MAX_SAFE_INTEGER) {
+  /** @type {WordToken[]} */
+  const out = [];
+  for (const w of words) {
+    const text = String(w?.text ?? w?.token ?? '');
+    const s = Number.isFinite(w?.startMs) ? Number(w.startMs) : Math.round(Number(w?.start) * 1000);
+    const e = Number.isFinite(w?.endMs) ? Number(w.endMs) : Math.round(Number(w?.end) * 1000);
+    if (!text.trim() || !Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+    if (s < startMs - 40 || e > endMs + 40) continue;
+    out.push({ text, startMs: Math.max(startMs, s), endMs: Math.min(endMs, e) });
+  }
+  out.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  return out;
+}
+
+/** @param {WordToken[]} keptWords @param {boolean} [allowEdgeFillerOnShout] */
+function stripLeadingTrailingWordTokens(keptWords, allowEdgeFillerOnShout = true) {
+  if (keptWords.length < 2) return { words: keptWords, strippedLeading: /** @type {string[]} */ ([]), strippedTrailing: /** @type {string[]} */ ([]) };
+  let head = 0;
+  let tail = keptWords.length - 1;
+  /** @type {string[]} */
+  const strippedLeading = [];
+  /** @type {string[]} */
+  const strippedTrailing = [];
+  if (allowEdgeFillerOnShout) {
+    let advanced = true;
+    while (head < tail && advanced) {
+      advanced = false;
+      const maxSpan = Math.min(8, tail - head);
+      for (let len = maxSpan; len >= 1; len--) {
+        const joined = keptWords.slice(head, head + len).map((w) => w.text).join('').replace(ALL_PUNCT_RE, '');
+        if (joined && LEADING_FILLER_TOKEN_RE.test(joined)) {
+          strippedLeading.push(joined);
+          head += len;
+          advanced = true;
+          break;
+        }
+      }
+    }
+    let retreated = true;
+    while (tail > head && retreated) {
+      retreated = false;
+      const maxSpan = Math.min(8, tail - head);
+      for (let len = maxSpan; len >= 1; len--) {
+        const joined = keptWords.slice(tail - len + 1, tail + 1).map((w) => w.text).join('').replace(ALL_PUNCT_RE, '');
+        if (joined && TRAILING_FILLER_TOKEN_RE.test(joined)) {
+          strippedTrailing.unshift(joined);
+          tail -= len;
+          retreated = true;
+          break;
+        }
+      }
+    }
+  }
+  return { words: keptWords.slice(head, tail + 1), strippedLeading, strippedTrailing };
+}
+
+/**
+ * Compute word-level millisecond trim bounds inside a candidate when word timestamps are present,
+ * including multi-token filler matching (for single-char word tokenization) and natural 50/60ms breath padding.
  * @param {Array<{ startMs: number, endMs: number, text: string, emotion?: string, events?: string[], additions?: { emotion?: string, events?: string[] } }>} lines
  * @param {Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }>} [words]
- * @param {{ protectEmotion?: boolean, protectAction?: boolean }} [options]
+ * @param {{ protectEmotion?: boolean, protectAction?: boolean, headPadMs?: number, tailPadMs?: number }} [options]
  */
-export function computeWordLevelTrim(lines, words = [], { protectEmotion = true, protectAction = true } = {}) {
+export function computeWordLevelTrim(lines, words = [], {
+  protectEmotion = true,
+  protectAction = true,
+  headPadMs = HEAD_BREATH_PAD_MS,
+  tailPadMs = TAIL_BREATH_PAD_MS,
+} = {}) {
   if (!Array.isArray(lines) || !lines.length || !Array.isArray(words) || !words.length) return null;
   const spanStart = Math.min(...lines.map((c) => c.startMs));
   const spanEnd = Math.max(...lines.map((c) => c.endMs));
   const spanText = lines.map((c) => c.text).join('');
-  if (protectEmotion && detectEmotionHook(spanText, lines).isEmotionHook) return null;
+  const emo = detectEmotionHook(spanText, lines);
+  const hasPhraseOrAsrEmotion = emo.triggers.some((t) => t.startsWith('phrase:') || t.startsWith('asr:'));
+  if (protectEmotion && hasPhraseOrAsrEmotion) return null;
   if (protectAction && detectVisualActionCue(spanText).actionProtected) return null;
 
-  const normalized = words
-    .map((w) => ({
-      text: String(w.text ?? w.token ?? ''),
-      startMs: Number.isFinite(w.startMs) ? Number(w.startMs) : Math.round(Number(w.start) * 1000),
-      endMs: Number.isFinite(w.endMs) ? Number(w.endMs) : Math.round(Number(w.end) * 1000),
-    }))
-    .filter((w) => w.text.trim() && Number.isFinite(w.startMs) && Number.isFinite(w.endMs) && w.startMs >= spanStart && w.endMs <= spanEnd);
+  const normalized = normalizeWordsInRange(words, spanStart, spanEnd);
   if (normalized.length < 2) return null;
 
-  let head = 0;
-  let tail = normalized.length - 1;
-  const strippedLeading = [];
-  const strippedTrailing = [];
-  while (head < tail && LEADING_FILLER_TOKEN_RE.test(cleanSpan(normalized[head].text))) {
-    strippedLeading.push(normalized[head].text);
-    head += 1;
-  }
-  while (tail > head && TRAILING_FILLER_TOKEN_RE.test(cleanSpan(normalized[tail].text))) {
-    strippedTrailing.push(normalized[tail].text);
-    tail -= 1;
-  }
+  const { words: kept, strippedLeading, strippedTrailing } = stripLeadingTrailingWordTokens(normalized, true);
   if (!strippedLeading.length && !strippedTrailing.length) return null;
-  const kept = normalized.slice(head, tail + 1);
   const trimmedText = kept.map((w) => w.text).join('').trim();
-  if (cleanSpan(trimmedText).length < 2) return null;
+  if (cleanSpan(trimmedText).replace(ALL_PUNCT_RE, '').length < 2) return null;
   const firstKept = kept[0];
   const lastKept = kept[kept.length - 1];
   if (!firstKept || !lastKept) return null;
+  const startMs = Math.max(spanStart, strippedLeading.length ? firstKept.startMs - headPadMs : firstKept.startMs);
+  const endMs = Math.min(spanEnd, strippedTrailing.length ? lastKept.endMs + tailPadMs : lastKept.endMs);
+  if (endMs <= startMs) return null;
   return {
-    startMs: firstKept.startMs,
-    endMs: lastKept.endMs,
+    startMs,
+    endMs,
     text: trimmedText,
     strippedLeading,
     strippedTrailing,
   };
+}
+
+/** @param {ClauseSpan} clause @param {number} maxMs @returns {ClauseSpan[]} */
+function splitClauseWithPause(clause, maxMs) {
+  const words = clause.words ?? [];
+  if (words.length < 2 || (clause.endMs - clause.startMs) <= maxMs) return [clause];
+  const totalStart = clause.startMs;
+  const totalEnd = clause.endMs;
+  const targetMid = totalStart + (totalEnd - totalStart) / 2;
+  let bestIdx = -1;
+  let bestScore = -Infinity;
+  for (let i = 1; i < words.length; i++) {
+    const leftDur = words[i - 1].endMs - totalStart;
+    const rightDur = totalEnd - words[i].startMs;
+    if (leftDur < MIN_CUT_DURATION_MS || rightDur < MIN_CUT_DURATION_MS) continue;
+    const gap = Math.max(0, words[i].startMs - words[i - 1].endMs);
+    const centerDist = Math.abs(((words[i - 1].endMs + words[i].startMs) / 2) - targetMid);
+    const score = gap * 2 - centerDist * 0.25;
+    if (score > bestScore) { bestScore = score; bestIdx = i; }
+  }
+  if (bestIdx <= 0) return [clause];
+  const leftWords = words.slice(0, bestIdx);
+  const rightWords = words.slice(bestIdx);
+  const left = {
+    ...clause,
+    words: leftWords,
+    text: leftWords.map((w) => w.text).join(''),
+    startMs: leftWords[0].startMs,
+    endMs: leftWords[leftWords.length - 1].endMs,
+  };
+  const right = {
+    ...clause,
+    words: rightWords,
+    text: rightWords.map((w) => w.text).join(''),
+    startMs: rightWords[0].startMs,
+    endMs: rightWords[rightWords.length - 1].endMs,
+  };
+  return [...splitClauseWithPause(left, maxMs), ...splitClauseWithPause(right, maxMs)];
+}
+
+/**
+ * @param {Array<{ startMs: number, endMs: number, text: string }>} lines
+ * @param {Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }>} allWords
+ * @returns {ClauseSpan[]}
+ */
+function alignClausesToWords(lines, allWords) {
+  /** @type {ClauseSpan[]} */
+  const clauses = [];
+  for (let cueOffset = 0; cueOffset < lines.length; cueOffset++) {
+    const line = lines[cueOffset];
+    const rawText = String(line.text ?? '');
+    const lineWords = normalizeWordsInRange(allWords, line.startMs, line.endMs);
+    const rawClauses = rawText.split(/(?<=[。！？!?；;，,])/u).map((s) => s.trim()).filter(Boolean);
+    if (!rawClauses.length) continue;
+    if (lineWords.length < 2) {
+      clauses.push({
+        cueOffset,
+        text: rawText,
+        startMs: line.startMs,
+        endMs: line.endMs,
+        words: [],
+        hasTerminalPunct: /[。！？!?；;]$/.test(rawText.trim()),
+      });
+      continue;
+    }
+    // Map each clause sequentially onto lineWords using character-length alignment
+    // with exact first/last char synchronization where unambiguous.
+    const cleanedClauses = rawClauses.map((part) => part.replace(ALL_PUNCT_RE, ''));
+    const totalWordChars = lineWords.reduce((sum, w) => sum + w.text.replace(ALL_PUNCT_RE, '').length, 0);
+    const totalClauseChars = cleanedClauses.reduce((sum, c) => sum + c.length, 0) || 1;
+    let wordCursor = 0;
+    let consumedClauseChars = 0;
+    for (let idx = 0; idx < rawClauses.length; idx++) {
+      const part = rawClauses[idx];
+      const targetLen = cleanedClauses[idx].length;
+      if (idx === rawClauses.length - 1 || wordCursor >= lineWords.length) {
+        const slice = lineWords.slice(wordCursor);
+        if (slice.length) {
+          clauses.push({
+            cueOffset,
+            text: part,
+            startMs: slice[0].startMs,
+            endMs: slice[slice.length - 1].endMs,
+            words: slice,
+            hasTerminalPunct: /[。！？!?；;]$/.test(part),
+          });
+        }
+        wordCursor = lineWords.length;
+        continue;
+      }
+      consumedClauseChars += targetLen;
+      const expectedCharPos = Math.round((consumedClauseChars / totalClauseChars) * totalWordChars);
+      let acc = 0;
+      for (let k = 0; k < wordCursor; k++) acc += lineWords[k].text.replace(ALL_PUNCT_RE, '').length;
+      let endIdx = wordCursor;
+      while (endIdx < lineWords.length - (rawClauses.length - 1 - idx) && acc < expectedCharPos) {
+        acc += lineWords[endIdx].text.replace(ALL_PUNCT_RE, '').length;
+        endIdx += 1;
+      }
+      // Fine-tune within ±2 tokens if exact suffix character matches
+      const lastChar = cleanedClauses[idx].slice(-1);
+      if (lastChar && endIdx > wordCursor) {
+        for (const delta of [0, -1, 1, -2, 2]) {
+          const cand = endIdx + delta;
+          if (cand > wordCursor && cand <= lineWords.length - (rawClauses.length - 1 - idx)) {
+            const tok = lineWords[cand - 1].text.replace(ALL_PUNCT_RE, '');
+            if (tok.endsWith(lastChar)) { endIdx = cand; break; }
+          }
+        }
+      }
+      if (endIdx <= wordCursor) endIdx = Math.min(lineWords.length, wordCursor + 1);
+      const slice = lineWords.slice(wordCursor, endIdx);
+      wordCursor = endIdx;
+      clauses.push({
+        cueOffset,
+        text: part,
+        startMs: slice[0].startMs,
+        endMs: slice[slice.length - 1].endMs,
+        words: slice,
+        hasTerminalPunct: /[。！？!?；;]$/.test(part),
+      });
+    }
+  }
+  return clauses;
+}
+
+/**
+ * Physically split long segments (> maxCutMs) at natural clause/word boundaries,
+ * excise intra-sentence crowd-control chatter & speakerless short backchannels,
+ * strip boundary filler words with breath padding, and guarantee non-overlapping timestamps.
+ *
+ * @param {Array<{ startMs: number, endMs: number, text: string, emotion?: string, events?: string[], additions?: { emotion?: string, events?: string[] } }>} lines
+ * @param {Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }>} [words]
+ * @param {{ maxCutMs?: number, targetCutMs?: number, headPadMs?: number, tailPadMs?: number, isActionProtected?: boolean }} [options]
+ */
+export function refineCandidateWithWords(lines, words = [], {
+  maxCutMs = MAX_CUT_DURATION_MS,
+  targetCutMs = TARGET_CUT_MAX_MS,
+  headPadMs = HEAD_BREATH_PAD_MS,
+  tailPadMs = TAIL_BREATH_PAD_MS,
+  isActionProtected = false,
+} = {}) {
+  if (!Array.isArray(lines) || !lines.length) return [];
+  const rawStart = Math.min(...lines.map((c) => c.startMs));
+  const rawEnd = Math.max(...lines.map((c) => c.endMs));
+  const rawText = lines.reduce((t, c) => t + (/[A-Za-z]$/.test(t) && /^[A-Za-z]/.test(c.text) ? ' ' : '') + c.text, '');
+  const hasWords = Array.isArray(words) && words.length > 0;
+  const aligned = alignClausesToWords(lines, words);
+  if (!aligned.length) return [];
+
+  /** @type {string[]} */
+  const strippedLeading = [];
+  /** @type {string[]} */
+  const strippedTrailing = [];
+  /** @type {string[]} */
+  const strippedInternal = [];
+
+  // 1) Classify clauses & strip edge fillers per clause
+  /** @type {ClauseSpan[]} */
+  const atomic = [];
+  for (let idx = 0; idx < aligned.length; idx++) {
+    const clause = aligned[idx];
+    const dur = clause.endMs - clause.startMs;
+    const isFillerOrControl = !isActionProtected && (
+      isIntraControlOrFillerClause(clause.text)
+      || isStandaloneBackchannelClause(clause.text, dur)
+    );
+    if (isFillerOrControl) {
+      if (idx === 0) strippedLeading.push(clause.text);
+      else if (idx === aligned.length - 1) strippedTrailing.push(clause.text);
+      else strippedInternal.push(clause.text);
+      atomic.push({ ...clause, excised: true });
+      continue;
+    }
+    /** @type {ClauseSpan} */
+    let workClause = { ...clause, excised: false, trimmedLead: false, trimmedTrail: false };
+    if (workClause.words.length >= 2) {
+      const trimmed = stripLeadingTrailingWordTokens(workClause.words, true);
+      if (trimmed.strippedLeading.length || trimmed.strippedTrailing.length) {
+        const cleanLeftText = trimmed.words.map((w) => w.text).join('').trim();
+        if (cleanSpan(cleanLeftText).replace(ALL_PUNCT_RE, '').length >= 2) {
+          if (trimmed.strippedLeading.length) {
+            const leadTokens = trimmed.strippedLeading.filter((t) => t.replace(ALL_PUNCT_RE, '').length > 0);
+            (idx === 0 ? strippedLeading : strippedInternal).push(...leadTokens);
+          }
+          if (trimmed.strippedTrailing.length) {
+            const trailTokens = trimmed.strippedTrailing.filter((t) => t.replace(ALL_PUNCT_RE, '').length > 0);
+            (idx === aligned.length - 1 ? strippedTrailing : strippedInternal).push(...trailTokens);
+          }
+          // Preserve trailing punctuation from clause.text when only leading tokens were stripped
+          const punctSuffix = !trimmed.strippedTrailing.length ? (/([。！？!?；;，,]+)$/u.exec(clause.text)?.[1] ?? '') : '';
+          workClause = {
+            ...workClause,
+            words: trimmed.words,
+            text: cleanLeftText + punctSuffix,
+            startMs: trimmed.words[0].startMs,
+            endMs: trimmed.words[trimmed.words.length - 1].endMs,
+            trimmedLead: trimmed.strippedLeading.length > 0,
+            trimmedTrail: trimmed.strippedTrailing.length > 0,
+          };
+        }
+      }
+    }
+    if ((workClause.endMs - workClause.startMs) > maxCutMs) {
+      const subParts = splitClauseWithPause(workClause, maxCutMs);
+      for (const sp of subParts) atomic.push(sp);
+    } else {
+      atomic.push(workClause);
+    }
+  }
+
+  // Filter out dangling condition prefixes (e.g. "如果能答应") if paired promise chatter was excised
+  const finalAtomic = atomic.map((cl) => {
+    if (!cl.excised && /^(?:如果(?:你|你们)?能答应|要是答应)/u.test(cleanSpan(cl.text)) && strippedLeading.some((s) => /答应/.test(s))) {
+      strippedInternal.push(cl.text);
+      return { ...cl, excised: true };
+    }
+    return cl;
+  });
+
+  // 2) Pack contiguous kept clauses without bridging across excised control/filler clauses or exceeding maxCutMs
+  /** @type {Array<{ items: ClauseSpan[], startMs: number, endMs: number }>} */
+  const groups = [];
+  /** @type {{ items: ClauseSpan[], startMs: number, endMs: number } | null} */
+  let current = null;
+  const flush = () => { if (current) { groups.push(current); current = null; } };
+  for (let i = 0; i < finalAtomic.length; i++) {
+    const cl = finalAtomic[i];
+    if (cl.excised) { flush(); continue; }
+    if (!current) {
+      current = { items: [cl], startMs: cl.startMs, endMs: cl.endMs };
+      continue;
+    }
+    const prev = current.items[current.items.length - 1];
+    const gapBetween = cl.startMs - prev.endMs;
+    const combinedSpan = cl.endMs - current.startMs;
+    const wouldExceedMax = combinedSpan > maxCutMs;
+    const wouldExceedTargetAfterSentence = prev.hasTerminalPunct && combinedSpan > targetCutMs;
+    const largePause = gapBetween >= 1100;
+    if (wouldExceedMax || wouldExceedTargetAfterSentence || largePause) {
+      flush();
+      current = { items: [cl], startMs: cl.startMs, endMs: cl.endMs };
+    } else {
+      current.items.push(cl);
+      current.endMs = Math.max(current.endMs, cl.endMs);
+    }
+  }
+  flush();
+  if (!groups.length) return [];
+
+  // If no modifications occurred at all and original span <= maxCutMs, return unmodified verbatim single segment
+  const totalRemoved = strippedLeading.length + strippedTrailing.length + strippedInternal.length;
+  if (groups.length === 1 && totalRemoved === 0 && (rawEnd - rawStart) <= maxCutMs) {
+    return [{
+      startMs: rawStart,
+      endMs: rawEnd,
+      text: rawText,
+      firstCueOffset: 0,
+      lastCueOffset: lines.length - 1,
+      mode: 'exact',
+      strippedLeading,
+      strippedTrailing,
+      strippedInternal,
+    }];
+  }
+
+  // 3) Compute natural padded cut bounds per group, guaranteed strictly non-overlapping inside [rawStart, rawEnd]
+  const rawResults = groups.map((g, gIdx) => {
+    const first = g.items[0];
+    const last = g.items[g.items.length - 1];
+    const prevEnd = gIdx > 0 ? groups[gIdx - 1].endMs : rawStart;
+    const nextStart = gIdx < groups.length - 1 ? groups[gIdx + 1].startMs : rawEnd;
+    const needHeadPad = g.startMs > rawStart && (first.trimmedLead || gIdx > 0 || strippedLeading.length > 0);
+    const needTailPad = g.endMs < rawEnd && (last.trimmedTrail || gIdx < groups.length - 1 || strippedTrailing.length > 0);
+    const minAllowedStart = gIdx === 0 ? rawStart : Math.floor((prevEnd + g.startMs) / 2);
+    const maxAllowedEnd = gIdx === groups.length - 1 ? rawEnd : Math.ceil((g.endMs + nextStart) / 2);
+    let cutStart = needHeadPad ? Math.max(minAllowedStart, g.startMs - headPadMs) : g.startMs;
+    let cutEnd = needTailPad ? Math.min(maxAllowedEnd, g.endMs + tailPadMs) : g.endMs;
+    if ((cutEnd - cutStart) > maxCutMs) {
+      cutStart = Math.max(rawStart, g.startMs);
+      cutEnd = Math.min(rawEnd, g.endMs);
+    }
+    const text = g.items.map((item) => item.text).reduce((acc, s, idx) => {
+      if (!acc) return s;
+      const sep = /[A-Za-z0-9]$/.test(acc) && /^[A-Za-z0-9]/.test(s) ? ' '
+        : /[。！？!?；;，,]$/.test(acc) ? '' : '，';
+      return acc + sep + s;
+    }, '').trim();
+    return {
+      startMs: cutStart,
+      endMs: Math.max(cutStart + 1, cutEnd),
+      text,
+      firstCueOffset: Math.min(...g.items.map((x) => x.cueOffset)),
+      lastCueOffset: Math.max(...g.items.map((x) => x.cueOffset)),
+      mode: groups.length > 1 && strippedInternal.length ? 'split-and-excised'
+        : groups.length > 1 ? 'split-long-sentence'
+        : strippedInternal.length ? 'split-and-excised'
+        : totalRemoved > 0 ? 'word-trimmed'
+        : 'exact',
+      hasWordTimestamps: hasWords,
+      strippedLeading,
+      strippedTrailing,
+      strippedInternal,
+    };
+  });
+  for (let i = 1; i < rawResults.length; i++) {
+    if (rawResults[i].startMs < rawResults[i - 1].endMs) {
+      rawResults[i].startMs = rawResults[i - 1].endMs;
+      if (rawResults[i].endMs <= rawResults[i].startMs) rawResults[i].endMs = rawResults[i].startMs + 1;
+    }
+  }
+  return rawResults;
+}
+
+/**
+ * Detect genuine price signal in text after stripping physical measurement units (like "62公分").
+ * @param {string} text
+ */
+export function hasExplicitPriceSignal(text) {
+  const stripped = String(text ?? '').replace(MEASUREMENT_UNIT_RE, ' ');
+  return /(?:\d+(?:\.\d+)?\s*(?:块钱?|元|折|米)|只收|包装钱|原价|现价|特价|改价|降价|清货|破价|到手|一百|二百|三百|四百|五百|一二|多少钱|多少米)/u.test(stripped)
+    || /\d{2,}/u.test(stripped);
+}
+
+const PHYSICAL_CUT_MODES = new Set(['word-trimmed', 'split-long-sentence', 'split-and-excised']);
+const VALID_STRIPPED_EDGE = (/** @type {string} */ s, /** @type {boolean} */ leading) => {
+  const clean = cleanSpan(s).replace(ALL_PUNCT_RE, '');
+  if (!clean) return false;
+  return (leading ? LEADING_FILLER_TOKEN_RE.test(clean) : TRAILING_FILLER_TOKEN_RE.test(clean))
+    || INTRA_CONTROL_FILLER_RE.test(clean)
+    || STANDALONE_BACKCHANNEL_RE.test(clean)
+    || FILLER_EXACT_RE.test(clean);
+};
+
+/**
+ * Verify a candidate's timestamps & text against its underlying subtitle cues, accepting
+ * either exact cue boundaries/text or an audited `details.granularity.physicalCut` record
+ * whose mode, stripped filler tokens, contiguous text spans, and (for splits/when supplied)
+ * authoritative word timestamps match the underlying cues.
+ * @param {{ startMs?: number, endMs?: number, text?: string, details?: any }} candidate
+ * @param {Array<{ startMs: number, endMs: number, text: string }>} lines
+ * @param {Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }> | null} [words]
+ * @returns {{ valid: boolean, reason?: 'BOUNDARY_UNVERIFIED' | 'QUOTE_MISMATCH' }}
+ */
+export function isVerifiedPhysicalCut(candidate, lines, words = undefined) {
+  if (!candidate || !Array.isArray(lines) || !lines.length) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+  const rawStart = Math.min(...lines.map((c) => c.startMs));
+  const rawEnd = Math.max(...lines.map((c) => c.endMs));
+  const rawText = lines.reduce((text, line) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(line.text) ? ' ' : '') + line.text, '');
+  if (candidate.startMs === rawStart && candidate.endMs === rawEnd && candidate.text === rawText) {
+    return { valid: true };
+  }
+  const pc = candidate.details?.granularity?.physicalCut;
+  if (!pc || typeof pc !== 'object') {
+    if (candidate.startMs === rawStart && candidate.endMs === rawEnd && candidate.text !== rawText) {
+      return { valid: false, reason: 'QUOTE_MISMATCH' };
+    }
+    return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+  }
+  if (
+    !PHYSICAL_CUT_MODES.has(pc.mode)
+    || pc.sourceStartMs !== rawStart
+    || pc.sourceEndMs !== rawEnd
+    || pc.sourceText !== rawText
+    || candidate.startMs !== pc.cutStartMs
+    || candidate.endMs !== pc.cutEndMs
+    || candidate.text !== pc.cutText
+    || !Number.isSafeInteger(candidate.startMs)
+    || !Number.isSafeInteger(candidate.endMs)
+    || candidate.startMs === undefined
+    || candidate.endMs === undefined
+    || candidate.startMs < rawStart
+    || candidate.endMs > rawEnd
+    || (candidate.endMs - candidate.startMs) < 250
+  ) {
+    return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+  }
+  const normCut = String(candidate.text ?? '').replace(ALL_PUNCT_RE, '');
+  const normRaw = rawText.replace(ALL_PUNCT_RE, '');
+  if (normCut.length < 2) return { valid: false, reason: 'QUOTE_MISMATCH' };
+  if (pc.mode === 'word-trimmed') {
+    const leadList = Array.isArray(pc.strippedLeading) ? pc.strippedLeading : [];
+    const trailList = Array.isArray(pc.strippedTrailing) ? pc.strippedTrailing : [];
+    if (leadList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, true))
+      || trailList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, false))) {
+      return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+    }
+    const rebuilt = leadList.join('').replace(ALL_PUNCT_RE, '') + normCut + trailList.join('').replace(ALL_PUNCT_RE, '');
+    if (rebuilt !== normRaw) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+  } else {
+    const internalList = Array.isArray(pc.strippedInternal) ? pc.strippedInternal : [];
+    const leadList = Array.isArray(pc.strippedLeading) ? pc.strippedLeading : [];
+    const trailList = Array.isArray(pc.strippedTrailing) ? pc.strippedTrailing : [];
+    if (leadList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, true))
+      || trailList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, false))
+      || internalList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, true) && !VALID_STRIPPED_EDGE(s, false))) {
+      return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+    }
+    // Match normCut onto contiguous blocks inside normRaw and ensure every skipped internal slice
+    // is explicitly declared in strippedInternal (and validated as filler/backchannel/control).
+    const expectedGaps = internalList.map((/** @type {string} */ s) => s.replace(ALL_PUNCT_RE, '')).filter(Boolean);
+    let rawCursor = 0;
+    let cutCursor = 0;
+    let gapMatchIdx = 0;
+    while (cutCursor < normCut.length) {
+      // Find longest contiguous prefix anchor (4 down to 1 chars) inside normRaw starting at or after rawCursor
+      const maxAnchorLen = Math.min(4, normCut.length - cutCursor);
+      let anchor = '';
+      let foundAt = -1;
+      for (let len = maxAnchorLen; len >= 1; len--) {
+        const probe = normCut.slice(cutCursor, cutCursor + len);
+        const idx = normRaw.indexOf(probe, rawCursor);
+        if (idx >= 0) {
+          anchor = probe;
+          foundAt = idx;
+          break;
+        }
+      }
+      if (foundAt < 0) return { valid: false, reason: 'QUOTE_MISMATCH' };
+      if (cutCursor > 0 && foundAt > rawCursor) {
+        const gap = normRaw.slice(rawCursor, foundAt);
+        if (!expectedGaps.length) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+        let remainingGap = gap;
+        while (remainingGap.length > 0 && gapMatchIdx < expectedGaps.length) {
+          if (remainingGap.startsWith(expectedGaps[gapMatchIdx])) {
+            remainingGap = remainingGap.slice(expectedGaps[gapMatchIdx].length);
+          }
+          gapMatchIdx += 1;
+        }
+        if (remainingGap.length > 0) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+      }
+      let matchedLen = anchor.length;
+      while (
+        cutCursor + matchedLen < normCut.length
+        && foundAt + matchedLen < normRaw.length
+        && normCut[cutCursor + matchedLen] === normRaw[foundAt + matchedLen]
+      ) {
+        matchedLen += 1;
+      }
+      rawCursor = foundAt + matchedLen;
+      cutCursor += matchedLen;
+    }
+  }
+  const coveringWords = Array.isArray(words)
+    ? words.filter((w) => {
+      const ws = Number(w?.startMs ?? w?.start);
+      const we = Number(w?.endMs ?? w?.end);
+      return Number.isFinite(ws) && Number.isFinite(we) && typeof (w?.text ?? w?.token) === 'string' && we > rawStart && ws < rawEnd;
+    })
+    : [];
+  if (coveringWords.length > 0) {
+    const isShortAction = detectVisualActionCue(rawText).actionProtected && (rawEnd - rawStart) <= MAX_CUT_DURATION_MS;
+    const authoritative = refineCandidateWithWords(lines, coveringWords, { isActionProtected: isShortAction });
+    if (!authoritative.some((seg) => seg.startMs === candidate.startMs && seg.endMs === candidate.endMs && seg.text === candidate.text && seg.mode === pc.mode)) {
+      return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+    }
+    return { valid: true };
+  }
+  // Without authoritative word timestamps, no physicalCut mode can reconstruct sub-cue timings;
+  // only allow exact contiguous whole-cue slices of `lines`.
+  let matchesExactCueSlice = false;
+  for (let i = 0; i < lines.length && !matchesExactCueSlice; i++) {
+    for (let j = i; j < lines.length; j++) {
+      const sub = lines.slice(i, j + 1);
+      const subStart = Math.min(...sub.map((c) => c.startMs));
+      const subEnd = Math.max(...sub.map((c) => c.endMs));
+      const subText = sub.reduce((text, line) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(line.text) ? ' ' : '') + line.text, '');
+      if (candidate.startMs === subStart && candidate.endMs === subEnd && candidate.text === subText) {
+        matchesExactCueSlice = true;
+        break;
+      }
+    }
+  }
+  if (!matchesExactCueSlice) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+  return { valid: true };
 }
 
 /**
@@ -355,8 +964,9 @@ export function computeWordLevelTrim(lines, words = [], { protectEmotion = true,
  */
 export function isPriceComparisonText(text, roles = []) {
   const sourceText = String(text ?? '');
-  if (!roles.includes('price') && !roles.includes('offer') && !/\d/u.test(sourceText)) return false;
-  return PRICE_COMPARISON_RE.test(sourceText);
+  const stripped = sourceText.replace(MEASUREMENT_UNIT_RE, ' ');
+  if (!roles.includes('price') && !roles.includes('offer') && !/\d/u.test(stripped) && !/(?:多少钱|多少米|清了多少|四五百|五六百)/u.test(stripped)) return false;
+  return PRICE_COMPARISON_RE.test(stripped);
 }
 
 /**

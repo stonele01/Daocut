@@ -23,9 +23,17 @@ import {
   detectEmotionHook,
   detectVisualActionCue,
   isFillerText,
+  isHeadlessNumericQuote,
   isPriceComparisonText,
+  isPriceQuestionOrAnchorText,
+  isRoutineParameterText,
+  isVerifiedPhysicalCut,
+  MIN_CUT_DURATION_MS,
+  MAX_CUT_DURATION_MS,
+  refineCandidateWithWords,
   trimFillerBoundaryCues,
 } from './speech-granularity.mjs';
+import { inspectCompositionInput } from './structure-composition.mjs';
 import { analyzeTextStructure } from './text-structure.mjs';
 import {
   computeFrameFeatures,
@@ -42,7 +50,8 @@ import {
 } from './ai-structure.mjs';
 import { inspectAiOrderInput } from './ai-structure-order.mjs';
 import { inspectAiCuratedInput } from './ai-structure-curated.mjs';
-import { structureTranscriptHash } from './live-analysis.mjs';
+import { structureTranscriptHash, createLiveAnalysis } from './live-analysis.mjs';
+import { createStructurePlanInputReader } from './structure-plans.mjs';
 import { flexibleInput, inspectAiPricedInput } from './ai-structure-priced.mjs';
 
 const verifyTmpRoot = resolve(import.meta.dirname, '../../../../.tmp/verify-0294/test-runs');
@@ -306,8 +315,8 @@ test('speech-granularity trims filler boundaries while protecting emotion hooks,
     ],
   );
   assert.deepEqual(wordTrim, {
-    startMs: 1450,
-    endMs: 3600,
+    startMs: 1400,
+    endMs: 3660,
     text: '全羊毛自发热',
     strippedLeading: ['家人们'],
     strippedTrailing: ['啊'],
@@ -899,5 +908,676 @@ test('Doubao 2.0 ASR enhanced parameters: speech_rate, volume, speaker diarizati
   assert.equal(rankRes.sequences[0][0], 'c8');
   assert.equal(rankRes.plans[0].acousticHookBoost, 35);
   assert.equal(rankRes.plans[0].climaxPurchasePush, true);
+});
+
+test('physical word trimming, <=5.0s long-sentence splitting, intra-control excision, speakerless backchannel removal, price-anchor hook protection, and >=650ms floor', async (t) => {
+  // 1) Physical word trim directly overwrites startMs/endMs/text (with breath padding) and passes structure-composition verification
+  const trimCues = [
+    { startMs: 1000, endMs: 4200, text: '对，主推颜色是黑。' },
+  ];
+  const trimWords = [
+    { text: '对', startMs: 1000, endMs: 1250 },
+    { text: '主', startMs: 1400, endMs: 1650 },
+    { text: '推', startMs: 1650, endMs: 1900 },
+    { text: '颜', startMs: 1900, endMs: 2150 },
+    { text: '色', startMs: 2150, endMs: 2400 },
+    { text: '是', startMs: 2400, endMs: 2650 },
+    { text: '黑', startMs: 2650, endMs: 3000 },
+  ];
+  const trimmedRes = await analyzeTextStructure({
+    sourceId: 's-phys',
+    productId: 'p-phys',
+    intervalId: 'i-phys',
+    cues: trimCues,
+    rangeStartMs: 0,
+    rangeEndMs: 5000,
+    words: trimWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 0, lastCue: 0, tags: ['卖点'], subject: { kind: 'self', evidence: [0] } },
+      ],
+      issues: [],
+    }),
+  });
+  assert.equal(trimmedRes.candidates.length, 1);
+  const tCand = trimmedRes.candidates[0];
+  assert.equal(tCand.text, '主推颜色是黑。');
+  assert.equal(tCand.startMs, 1350, 'must physically advance startMs with 50ms breath pad before trimmed word');
+  assert.equal(tCand.endMs, 3000);
+  assert.ok(tCand.details.granularity?.physicalCut);
+  assert.equal(isVerifiedPhysicalCut(tCand, trimCues, trimWords).valid, true);
+
+  // Tamper rejection still works on physically trimmed candidates
+  assert.deepEqual(
+    isVerifiedPhysicalCut({ ...tCand, startMs: tCand.startMs + 1 }, trimCues, trimWords),
+    { valid: false, reason: 'BOUNDARY_UNVERIFIED' },
+  );
+  assert.deepEqual(
+    isVerifiedPhysicalCut({ ...tCand, text: '主推颜色是黑新增原片没有的话' }, trimCues, trimWords),
+    { valid: false, reason: 'BOUNDARY_UNVERIFIED' },
+  );
+
+  // Composition accepts physicalCut when purchase & hook exist (and receives authoritative words)
+  const compCheck = inspectCompositionInput({
+    scope: { sourceId: 's-phys', productId: 'p-phys', intervalId: 'i-phys', startMs: 0, endMs: 8000 },
+    cues: [
+      ...trimCues,
+      { startMs: 4500, endMs: 6500, text: '今天直接下单立减二十' },
+    ],
+    words: trimWords,
+    candidates: [
+      tCand,
+      {
+        id: 'buy-1',
+        sourceId: 's-phys',
+        productId: 'p-phys',
+        intervalId: 'i-phys',
+        startMs: 4500,
+        endMs: 6500,
+        text: '今天直接下单立减二十',
+        cueRange: [1, 1],
+        tags: ['行动指令'],
+        details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['purchase'], coreIds: [], requires: [], excludes: [], conditions: {} } },
+      },
+    ],
+  });
+  assert.equal(compCheck.ready, true, JSON.stringify(compCheck.issues));
+
+  // 2) Long-sentence (>5.0s) splitting + intra-sentence crowd-control chatter excision + speakerless backchannel removal
+  const longCues = [
+    { startMs: 0, endMs: 4200, text: '你们得答应我一个事情，等我明天卖的时候，我卖一百二十九，你不要在公屏上带节奏。' },
+    { startMs: 4400, endMs: 8600, text: '如果你能答应，我今天请你用，我只收包装钱。' },
+    { startMs: 8800, endMs: 11200, text: '嗯，只收包装钱，可以吗？' },
+    { startMs: 12000, endMs: 12450, text: '直接去拍。' },
+    { startMs: 13800, endMs: 18600, text: '是的，刷新去拍就可以了啊，现在是59块9到手是两瓶啊，老铁。' },
+  ];
+  const makeCharWords = (cues) => cues.flatMap((c) => {
+    const chars = [...c.text.replace(/[\s，,。！？!?]/gu, '')];
+    const step = (c.endMs - c.startMs) / Math.max(1, chars.length);
+    return chars.map((ch, idx) => ({
+      text: ch,
+      startMs: Math.round(c.startMs + idx * step),
+      endMs: Math.round(c.startMs + (idx + 1) * step),
+    }));
+  });
+  const longWords = makeCharWords(longCues);
+  const longRes = await analyzeTextStructure({
+    sourceId: 's-long',
+    productId: 'p-long',
+    intervalId: 'i-long',
+    cues: longCues,
+    rangeStartMs: 0,
+    rangeEndMs: 20000,
+    words: longWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 0, lastCue: 2, tags: ['价格机制', '钩子'], price: { kind: 'current', evidence: [2] }, subject: { kind: 'self', evidence: [0] }, opening: { group: '包装价钩子', followup: '接卖点' } },
+        { firstCue: 3, lastCue: 4, tags: ['价格机制', '逼单'], price: { kind: 'current', evidence: [4] }, subject: { kind: 'self', evidence: [4] } },
+      ],
+      issues: [],
+    }),
+  });
+  assert.ok(longRes.candidates.length >= 2);
+  for (const c of longRes.candidates) {
+    assert.ok((c.endMs - c.startMs) <= MAX_CUT_DURATION_MS, `cut <= 5s, got ${c.endMs - c.startMs}ms: ${c.text}`);
+    assert.ok((c.endMs - c.startMs) >= MIN_CUT_DURATION_MS, `cut >= 650ms, got ${c.endMs - c.startMs}ms: ${c.text}`);
+    assert.doesNotMatch(c.text, /答应我|带节奏|可以吗|老铁$/);
+  }
+  const pushCut = longRes.candidates.find((c) => /59块9/.test(c.text));
+  assert.ok(pushCut, 'retains 59.9 push clip');
+  assert.doesNotMatch(pushCut.text, /^是的/, 'strips speakerless backchannel "是的" at cut boundary');
+
+  // 3) Hook priority & headless numeric protection & flash-frame >=650ms drop: 长度是62公分 not priceComparison, "70。70。" requires question anchor
+  assert.equal(isPriceComparisonText('长度是62公分，而且下面能收边，因为在专柜里。', ['core', 'trust']), false);
+  assert.equal(isRoutineParameterText('长度是62公分，而且下面能收边，因为在专柜里。'), true);
+  assert.equal(isHeadlessNumericQuote('70。70。'), true);
+  assert.equal(isPriceQuestionOrAnchorText('你知道我今天我清货给你们清了多少钱吗？'), true);
+
+  const vestMicroCues = [
+    { startMs: 0, endMs: 1800, text: '主推颜色是黑。' },
+    { startMs: 2000, endMs: 2240, text: '黑色。' },
+    { startMs: 3000, endMs: 6160, text: '长度是62公分，而且下面能收边，因为在专柜里。' },
+    { startMs: 7000, endMs: 9560, text: '你知道我今天我清货给你们清了多少钱吗？' },
+    { startMs: 9560, endMs: 9880, text: '多少米？', speaker: 'spk_crew' },
+    { startMs: 9920, endMs: 11280, text: '70。70。', speaker: 'spk_host' },
+    { startMs: 12000, endMs: 15000, text: '里面全部都是美利奴全羊毛，赶紧一二号链接抢。', speaker: 'spk_host' },
+  ];
+  const spkVest = analyzeSpeakers(vestMicroCues.map((c) => ({ ...c, speaker: c.speaker ?? 'spk_host' })));
+  const vestRes = await analyzeTextStructure({
+    sourceId: 's-v',
+    productId: 'p-v',
+    intervalId: 'i-v',
+    cues: vestMicroCues.map((c) => ({ ...c, speaker: c.speaker ?? 'spk_host' })),
+    rangeStartMs: 0,
+    rangeEndMs: 16000,
+    speakerStats: spkVest,
+    words: makeCharWords(vestMicroCues),
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 1, lastCue: 1, tags: ['卖点'], subject: { kind: 'self', evidence: [1] } },
+        { firstCue: 2, lastCue: 2, tags: ['卖点'], subject: { kind: 'self', evidence: [2] }, opening: { group: '常规尺码', followup: '接卖点' } },
+        { firstCue: 5, lastCue: 5, tags: ['价格机制', '钩子'], price: { kind: 'current', evidence: [5] }, subject: { kind: 'self', evidence: [5] }, opening: { group: '无头数字', followup: '接卖点' } },
+        { firstCue: 6, lastCue: 6, tags: ['卖点', '行动指令'], subject: { kind: 'self', evidence: [6] } },
+      ],
+      issues: [],
+    }),
+  });
+  assert.equal(vestRes.candidates.some((c) => c.text === '黑色。'), false, '0.24s flash-frame cut must be dropped');
+  const barePriceCand = vestRes.candidates.find((c) => /70/.test(c.text));
+  assert.ok(barePriceCand, '70.70 candidate preserved');
+  assert.equal(barePriceCand.details.composition.opening, undefined, 'headless 70.70 cannot open on its own');
+  assert.equal(barePriceCand.details.composition.requires.length, 1, '70.70 requires preceding rhetorical question anchor');
+  const curatedVest = inspectAiCuratedInput({
+    scope: { sourceId: 's-v', productId: 'p-v', intervalId: 'i-v', startMs: 0, endMs: 16000 },
+    cues: vestMicroCues.map((c) => ({ ...c, speaker: c.speaker ?? 'spk_host' })),
+    cueIndices: [0, 1, 2, 3, 4, 5, 6],
+    candidates: vestRes.candidates,
+    editorGradeRules: true,
+    flexibleClosing: true,
+  });
+  const topOpeningText = vestRes.candidates.find((c) => c.id === curatedVest.openingIds[0])?.text ?? '';
+  assert.match(topOpeningText, /多少钱/, 'rhetorical price-drop question outranks routine length sentence for cut #1');
+
+  // 4) Codex audit regressions: dual metadata+candidate tamper rejected, split 62公分 doesn't fabricate price.evidence,
+  //    Post-pass A preserves conditions/review, Post-pass B drops <650ms price cues & prunes dangling requires, and 2-word >5s clause splits
+  const dualTampered = {
+    ...tCand,
+    startMs: 2000,
+    endMs: 2250,
+    text: '颜色',
+    details: {
+      ...tCand.details,
+      granularity: {
+        physicalCut: {
+          mode: 'word-trimmed',
+          sourceStartMs: 1000,
+          sourceEndMs: 4200,
+          sourceText: '对，主推颜色是黑。',
+          cutStartMs: 2000,
+          cutEndMs: 2250,
+          cutText: '颜色',
+          strippedLeading: ['对', '主推'],
+          strippedTrailing: ['是', '黑'],
+        },
+      },
+    },
+  };
+  assert.deepEqual(isVerifiedPhysicalCut(dualTampered, trimCues), { valid: false, reason: 'BOUNDARY_UNVERIFIED' });
+
+  // Split cue where cue 0 is price and cue 1 is garment length 62公分 -> cue 1 must not fabricate price.evidence
+  const splitPriceCues = [
+    { startMs: 0, endMs: 2500, text: '今天只要59元。' },
+    { startMs: 2600, endMs: 5200, text: '衣长62公分适合小个子。' },
+  ];
+  const splitPriceRes = await analyzeTextStructure({
+    sourceId: 's-sp',
+    productId: 'p-sp',
+    intervalId: 'i-sp',
+    cues: splitPriceCues,
+    rangeStartMs: 0,
+    rangeEndMs: 6000,
+    words: makeCharWords(splitPriceCues),
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{
+        firstCue: 0,
+        lastCue: 1,
+        tags: ['价格机制', '卖点'],
+        price: { kind: 'current', evidence: [0] },
+        subject: { kind: 'self', evidence: [0] },
+      }],
+      issues: [],
+    }),
+  });
+  const lengthCut = splitPriceRes.candidates.find((c) => /62公分/.test(c.text));
+  assert.ok(lengthCut);
+  assert.equal(lengthCut.details.composition.roles.includes('price'), false, 'garment length cue must not fabricate price role');
+  assert.equal(lengthCut.details.composition.price, undefined);
+
+  // Post-pass A contiguous merge keeps conditions & review disputes intact; Post-pass B drops <650ms price & prunes <650ms anchor
+  const anchorCondCues = [
+    { startMs: 0, endMs: 1800, text: '原价269的一个马甲。' },
+    { startMs: 1900, endMs: 3200, text: '70。70。' },
+    { startMs: 4000, endMs: 5800, text: '美利奴全羊毛保暖。' },
+    { startMs: 5900, endMs: 6300, text: '只要59元。' }, // < 650ms price cue -> must NOT wipe price into preceding core
+    { startMs: 7000, endMs: 7450, text: '卖多少钱？' }, // < 650ms anchor separated by filler from 70.70
+    { startMs: 7500, endMs: 7750, text: '多少米？' },
+    { startMs: 7800, endMs: 8800, text: '70。70。' },
+  ];
+  const anchorCondRes = await analyzeTextStructure({
+    sourceId: 's-ac',
+    productId: 'p-ac',
+    intervalId: 'i-ac',
+    cues: anchorCondCues,
+    rangeStartMs: 0,
+    rangeEndMs: 9000,
+    words: makeCharWords(anchorCondCues),
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 1, lastCue: 1, tags: ['价格机制'], price: { kind: 'current', evidence: [1] }, subject: { kind: 'self', evidence: [1] }, conditions: { 颜色: '黑色' }, review: ['待核对尺码'] },
+        { firstCue: 2, lastCue: 2, tags: ['卖点'], subject: { kind: 'self', evidence: [2] } },
+        { firstCue: 3, lastCue: 3, tags: ['价格机制'], price: { kind: 'current', evidence: [3] }, subject: { kind: 'self', evidence: [3] } },
+        { firstCue: 6, lastCue: 6, tags: ['价格机制'], price: { kind: 'current', evidence: [6] }, subject: { kind: 'self', evidence: [6] } },
+      ],
+      issues: [],
+    }),
+  });
+  const mergedHook = anchorCondRes.candidates.find((c) => /269/.test(c.text) && /70/.test(c.text));
+  assert.ok(mergedHook, 'contiguous anchor merged with headless quote');
+  assert.deepEqual(mergedHook.details.composition.conditions, { 颜色: '黑色' });
+  assert.equal(mergedHook.details.composition.status, 'pending');
+  assert.ok(mergedHook.details.review.includes('待核对尺码'));
+  const coreAfterShortPrice = anchorCondRes.candidates.find((c) => /美利奴全羊毛保暖/.test(c.text));
+  assert.equal(coreAfterShortPrice?.details?.composition?.roles.includes('price'), false, '<650ms price fragment must not corrupt core contract');
+  assert.equal(anchorCondRes.candidates.some((c) => c.cueRange[0] === 6), false, 'headless numeric quote whose <650ms anchor was dropped must not retain dangling requires');
+
+  // Two-word >5s clause still splits <= 5000ms
+  const twoWordSplit = refineCandidateWithWords(
+    [{ startMs: 0, endMs: 6200, text: '前面卖点很长，后面材质很厚。' }],
+    [
+      { text: '前面卖点很长', startMs: 0, endMs: 3100 },
+      { text: '后面材质很厚', startMs: 3100, endMs: 6200 },
+    ],
+  );
+  assert.equal(twoWordSplit.length, 2);
+  assert.ok(twoWordSplit.every((s) => (s.endMs - s.startMs) <= MAX_CUT_DURATION_MS));
+
+  // Cross-machine exportShared / importShared preserves physicalCut and fallback disambiguation
+  await mkdir(verifyTmpRoot, { recursive: true });
+  const projA = await mkdtemp(join(verifyTmpRoot, 'phys-a-'));
+  const projB = await mkdtemp(join(verifyTmpRoot, 'phys-b-'));
+  t.after(() => Promise.all([rm(projA, { recursive: true, force: true }), rm(projB, { recursive: true, force: true })]));
+  const sharedCues = [
+    { startMs: 0, endMs: 3000, text: '对，美利奴全羊毛保暖。' },
+    { startMs: 3200, endMs: 5200, text: '今天只要29块9点击购买。' },
+  ];
+  const sharedWords = makeCharWords(sharedCues);
+  for (const r of [projA, projB]) {
+    await mkdir(join(r, 'assets'), { recursive: true });
+    await mkdir(join(r, '.film'), { recursive: true });
+    await writeFile(join(r, 'assets/src.mp4'), 'mock');
+    await writeFile(join(r, '.film/product-analysis.json'), JSON.stringify({
+      version: 1,
+      sources: [{ id: 's1', assetPath: 'assets/src.mp4', durationMs: 6000 }],
+      products: [{ id: 'p1', name: '测试品', sourceIds: ['s1'] }],
+      intervals: [{ id: 'i1', sourceId: 's1', productId: 'p1', startMs: 0, endMs: 6000 }],
+      candidates: [],
+    }));
+  }
+  const liveOpts = {
+    modelIdentity: 'mock-phys',
+    probeSource: async () => ({ duration: 6 }),
+    readTranscript: async () => ({ cues: sharedCues, words: sharedWords }),
+    modelClient: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 0, lastCue: 0, tags: ['卖点', '钩子'], subject: { kind: 'self', evidence: [0] } },
+        { firstCue: 1, lastCue: 1, tags: ['价格机制', '行动指令'], price: { kind: 'current', evidence: [1] }, subject: { kind: 'self', evidence: [1] } },
+      ],
+      issues: [],
+    }),
+  };
+  const liveA = createLiveAnalysis(liveOpts);
+  await liveA.startAnalysis(projA, { sourceId: 's1', productId: 'p1', intervalId: 'i1', startMs: 0, endMs: 6000, lectureOnly: true });
+  await liveA.wait(projA, 's1');
+  const exported = await liveA.exportShared(projA, 's1', 'i1');
+  const trimmedExport = exported.candidates.find((c) => c.cueRange[0] === 0);
+  assert.ok(trimmedExport?.details?.granularity?.physicalCut, 'exported candidate retains physicalCut');
+  const readerA = createStructurePlanInputReader({ readTranscript: liveOpts.readTranscript, liveAnalysis: liveA });
+  const inputA = await readerA(projA, { sourceId: 's1', productId: 'p1', intervalId: 'i1' });
+  assert.equal(inputA.visibility, 'local');
+  assert.equal(inputA.issues.length, 0);
+  assert.equal(inputA.engineInput.candidates[0].text, '美利奴全羊毛保暖。');
+  assert.ok(inputA.engineInput.semanticReview.entries.every((e) => typeof e.candidateId === 'string' && e.candidateId.startsWith('cue-')));
+
+  const liveB = createLiveAnalysis(liveOpts);
+  const importedB = await liveB.importShared(projB, 's1', { sourceId: 's1', productId: 'p1', intervalId: 'i1', startMs: 0, endMs: 6000 }, exported, { sha256: 'b'.repeat(64) }, { adopt: true });
+  const importedCand = importedB.committedAnalysis.candidates.find((c) => c.cueRange[0] === 0);
+  assert.equal(importedCand?.text, '美利奴全羊毛保暖。', 'importShared must restore trimmed physicalCut text');
+  const importedCheck = inspectCompositionInput({
+    scope: { sourceId: 's1', productId: 'p1', intervalId: 'i1', startMs: 0, endMs: 6000 },
+    cues: sharedCues,
+    words: sharedWords,
+    candidates: importedB.committedAnalysis.candidates,
+  });
+  assert.equal(importedCheck.ready, true, JSON.stringify(importedCheck.issues));
+
+  // Regression 1: Post-pass A evidence offset when anchor cue != 0 (candidate at cue index 2 merged with anchor cue 1)
+  const postPassACues = [
+    { startMs: 0, endMs: 1200, text: '欢迎进来' },
+    { startMs: 1300, endMs: 3200, text: '原价一百多的今天多少钱' },
+    { startMs: 3300, endMs: 4200, text: '70。70。' },
+  ];
+  const postPassARes = await analyzeTextStructure({
+    sourceId: 's1',
+    productId: 'p1',
+    intervalId: 'i1',
+    cues: postPassACues,
+    rangeStartMs: 0,
+    rangeEndMs: 4200,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 2, lastCue: 2, tags: ['价格机制'], subject: { kind: 'self', evidence: [2] }, price: { kind: 'current', evidence: [2] } },
+      ],
+      issues: [],
+    }),
+  });
+  assert.equal(postPassARes.candidates.length, 1);
+  assert.deepEqual(postPassARes.candidates[0].cueRange, [1, 2]);
+  assert.deepEqual(postPassARes.candidates[0].details.composition.subject.evidence, [1]);
+  assert.deepEqual(postPassARes.candidates[0].details.composition.price.evidence, [1]);
+  assert.equal(postPassARes.candidates[0].details.composition.opening?.group, '设问破价钩子');
+
+  // Regression 2: Post-pass B preserves coreTier when merging <650ms core cue into preceding intro cue
+  const postPassBCues = [
+    { startMs: 0, endMs: 2200, text: '美利奴羊毛马甲' },
+    { startMs: 2300, endMs: 2750, text: '不起球' },
+  ];
+  const postPassBRes = await analyzeTextStructure({
+    sourceId: 's1',
+    productId: 'p1',
+    intervalId: 'i1',
+    cues: postPassBCues,
+    rangeStartMs: 0,
+    rangeEndMs: 3000,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 0, lastCue: 0, tags: ['产品介绍'], subject: { kind: 'self', evidence: [0] } },
+        { firstCue: 1, lastCue: 1, tags: ['卖点'], coreTier: 'primary', subject: { kind: 'self', evidence: [1] } },
+      ],
+      issues: [],
+    }),
+  });
+  assert.equal(postPassBRes.candidates.length, 1);
+  assert.equal(postPassBRes.candidates[0].details.composition.coreTier, 'primary');
+  assert.ok(postPassBRes.candidates[0].details.composition.roles.includes('core'));
+  assert.equal(postPassBRes.candidates[0].details.composition.coreIds.length, 1);
+
+  // Regression 3: Single-group internal excision sets mode='split-and-excised' and forged internal omission is rejected
+  const singleExciseCues = [{ startMs: 0, endMs: 3000, text: '家人们，扣个1，美利奴全羊毛。' }];
+  const singleExciseWords = makeCharWords(singleExciseCues);
+  const singleExciseRes = refineCandidateWithWords(singleExciseCues, singleExciseWords);
+  assert.equal(singleExciseRes.length, 1);
+  assert.equal(singleExciseRes[0].mode, 'split-and-excised');
+  assert.ok(singleExciseRes[0].strippedInternal.some((s) => s.includes('扣个1')));
+  assert.equal(isVerifiedPhysicalCut({
+    startMs: singleExciseRes[0].startMs,
+    endMs: singleExciseRes[0].endMs,
+    text: singleExciseRes[0].text,
+    details: {
+      granularity: {
+        physicalCut: {
+          mode: singleExciseRes[0].mode,
+          sourceStartMs: 0,
+          sourceEndMs: 3000,
+          sourceText: singleExciseCues[0].text,
+          cutStartMs: singleExciseRes[0].startMs,
+          cutEndMs: singleExciseRes[0].endMs,
+          cutText: singleExciseRes[0].text,
+          strippedLeading: singleExciseRes[0].strippedLeading,
+          strippedTrailing: singleExciseRes[0].strippedTrailing,
+          strippedInternal: singleExciseRes[0].strippedInternal,
+        },
+      },
+    },
+  }, singleExciseCues, singleExciseWords).valid, true);
+  // Codex P1 regression: forged suffix split claiming cue-start timestamps is rejected with or without words
+  const suffixTamperCues = [{ startMs: 0, endMs: 3000, text: 'CORE70PRICEBUY' }];
+  const suffixTamperCand = {
+    startMs: 0,
+    endMs: 1200,
+    text: 'PRICEBUY',
+    details: {
+      granularity: {
+        physicalCut: {
+          mode: 'split-long-sentence',
+          sourceStartMs: 0,
+          sourceEndMs: 3000,
+          sourceText: 'CORE70PRICEBUY',
+          cutStartMs: 0,
+          cutEndMs: 1200,
+          cutText: 'PRICEBUY',
+          strippedLeading: [],
+          strippedTrailing: [],
+          strippedInternal: [],
+        },
+      },
+    },
+  };
+  assert.deepEqual(isVerifiedPhysicalCut(suffixTamperCand, suffixTamperCues), { valid: false, reason: 'BOUNDARY_UNVERIFIED' });
+  assert.deepEqual(isVerifiedPhysicalCut(suffixTamperCand, suffixTamperCues, makeCharWords(suffixTamperCues)), { valid: false, reason: 'BOUNDARY_UNVERIFIED' });
+  const forgedSourceCues = [{ startMs: 0, endMs: 3000, text: '美利奴羊毛70块买一送一' }];
+  for (const mode of ['split-and-excised', 'split-long-sentence']) {
+    assert.deepEqual(isVerifiedPhysicalCut({
+      startMs: 0,
+      endMs: 2800,
+      text: '美利奴羊毛买一送一',
+      details: {
+        granularity: {
+          physicalCut: {
+            mode,
+            sourceStartMs: 0,
+            sourceEndMs: 3000,
+            sourceText: forgedSourceCues[0].text,
+            cutStartMs: 0,
+            cutEndMs: 2800,
+            cutText: '美利奴羊毛买一送一',
+            strippedLeading: [],
+            strippedTrailing: [],
+            strippedInternal: [],
+          },
+        },
+      },
+    }, forgedSourceCues), { valid: false, reason: 'BOUNDARY_UNVERIFIED' });
+  }
+
+  // Codex P1 regression (word-trimmed without words): forged sub-cue timestamps must be rejected
+  const trimTamperCues = [{ startMs: 0, endMs: 3000, text: '对，COREPRICEBUY' }];
+  const trimTamperCand = {
+    startMs: 0,
+    endMs: 1200,
+    text: 'COREPRICEBUY',
+    details: {
+      granularity: {
+        physicalCut: {
+          mode: 'word-trimmed',
+          sourceStartMs: 0,
+          sourceEndMs: 3000,
+          sourceText: '对，COREPRICEBUY',
+          cutStartMs: 0,
+          cutEndMs: 1200,
+          cutText: 'COREPRICEBUY',
+          strippedLeading: ['对'],
+          strippedTrailing: [],
+        },
+      },
+    },
+  };
+  assert.deepEqual(isVerifiedPhysicalCut(trimTamperCand, trimTamperCues), { valid: false, reason: 'BOUNDARY_UNVERIFIED' });
+  assert.deepEqual(isVerifiedPhysicalCut(trimTamperCand, trimTamperCues, []), { valid: false, reason: 'BOUNDARY_UNVERIFIED' });
+
+  // Regression 4: Shared cueRange split cuts exported via exportShared + includeAllIntervals forward words & map 1-to-1
+  const projSplitA = await mkdtemp(join(verifyTmpRoot, 'phys-split-a-'));
+  t.after(() => rm(projSplitA, { recursive: true, force: true }));
+  const splitSharedCues = [
+    { startMs: 0, endMs: 7000, text: '这件美利奴羊毛马甲质感非常厚实。今天破价只要七十九块钱。' },
+    { startMs: 7500, endMs: 10000, text: '马上点击购买下单带走。' },
+  ];
+  const splitSharedWords = makeCharWords(splitSharedCues);
+  await mkdir(join(projSplitA, 'assets'), { recursive: true });
+  await mkdir(join(projSplitA, '.film'), { recursive: true });
+  await writeFile(join(projSplitA, 'assets/src.mp4'), 'mock');
+  await writeFile(join(projSplitA, '.film/product-analysis.json'), JSON.stringify({
+    version: 1,
+    sources: [{ id: 's1', assetPath: 'assets/src.mp4', durationMs: 10500 }],
+    products: [{ id: 'p1', name: '测试品', sourceIds: ['s1'] }],
+    intervals: [
+      { id: 'i1', sourceId: 's1', productId: 'p1', startMs: 0, endMs: 7200 },
+      { id: 'i2', sourceId: 's1', productId: 'p1', startMs: 7300, endMs: 10500 },
+    ],
+    candidates: [],
+  }));
+  const liveSplitOpts = {
+    modelIdentity: 'mock-phys-split',
+    probeSource: async () => ({ duration: 10.5 }),
+    readTranscript: async () => ({ cues: splitSharedCues, words: splitSharedWords }),
+    modelClient: async ({ input }) => {
+      const parsed = JSON.parse(input);
+      if (parsed.intervalId === 'i1') {
+        return {
+          schema: 'complete-speech-v1',
+          candidates: [
+            { firstCue: 0, lastCue: 0, tags: ['卖点', '价格机制'], price: { kind: 'current', evidence: [0] }, subject: { kind: 'self', evidence: [0] } },
+          ],
+          issues: [],
+        };
+      }
+      return {
+        schema: 'complete-speech-v1',
+        candidates: [
+          { firstCue: 0, lastCue: 0, tags: ['行动指令'], subject: { kind: 'self', evidence: [0] } },
+        ],
+        issues: [],
+      };
+    },
+  };
+  const liveSplitA = createLiveAnalysis(liveSplitOpts);
+  await liveSplitA.startAnalysis(projSplitA, { sourceId: 's1', productId: 'p1', intervalId: 'i1', startMs: 0, endMs: 7200, lectureOnly: true });
+  await liveSplitA.wait(projSplitA, 's1');
+  await liveSplitA.startAnalysis(projSplitA, { sourceId: 's1', productId: 'p1', intervalId: 'i2', startMs: 7300, endMs: 10500, lectureOnly: true });
+  await liveSplitA.wait(projSplitA, 's1');
+  const readerSplitA = createStructurePlanInputReader({ readTranscript: liveSplitOpts.readTranscript, liveAnalysis: liveSplitA });
+  const splitInputA = await readerSplitA(projSplitA, { sourceId: 's1', productId: 'p1', intervalId: 'i1' });
+  assert.equal(splitInputA.engineInput.candidates.length, 2);
+  const splitPublicIds = splitInputA.engineInput.candidates.map((c) => c.id);
+  const splitReviewIds = splitInputA.engineInput.semanticReview.entries.map((e) => e.candidateId);
+  assert.equal(splitReviewIds.length, 2);
+  assert.equal(new Set(splitReviewIds).size, 2);
+  assert.deepEqual([...splitReviewIds].sort(), [...splitPublicIds].sort());
+
+  // Multi-interval "__all__" (includeAllIntervals) forwards words so inspectCompositionInput verifies intra-cue physical splits
+  const allIntervalsInput = await readerSplitA(projSplitA, { sourceId: 's1', productId: 'p1', includeAllIntervals: true });
+  assert.ok(Array.isArray(allIntervalsInput.engineInput.words) && allIntervalsInput.engineInput.words.length > 0);
+  const allIntervalsCheck = inspectCompositionInput(allIntervalsInput.engineInput);
+  assert.equal(allIntervalsCheck.ready, true, JSON.stringify(allIntervalsCheck.issues));
+
+  // Real 11.23 regressions: (a) 92.51 <4-char prefix before excised "对", (b) "好吧，" & "吧哈" stripped tokens, (c) multi-cue narrowed split bounds
+  const shortPrefixCues = [{ startMs: 92510, endMs: 95990, text: '全羊毛，对你用羽绒服，哎，买棉的，这个都得150。' }];
+  const shortPrefixWords = makeCharWords(shortPrefixCues);
+  const shortPrefixRes = await analyzeTextStructure({
+    sourceId: 's-1123a',
+    productId: 'p-1123a',
+    intervalId: 'i-1123a',
+    cues: shortPrefixCues,
+    rangeStartMs: 92510,
+    rangeEndMs: 95990,
+    words: shortPrefixWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 0, tags: ['卖点', '价格机制'], price: { kind: 'current', evidence: [0] }, subject: { kind: 'self', evidence: [0] } }],
+      issues: [],
+    }),
+  });
+  assert.equal(shortPrefixRes.candidates.length, 1);
+  assert.equal(isVerifiedPhysicalCut(shortPrefixRes.candidates[0], shortPrefixCues, shortPrefixWords).valid, true);
+
+  const fillerTokensCues = [
+    { startMs: 0, endMs: 2200, text: '好吧，这瓶能用多久？' },
+    { startMs: 2500, endMs: 6000, text: '你自己看评论吧哈，你不用听我怎么说。' },
+  ];
+  const fillerTokensWords = makeCharWords(fillerTokensCues);
+  const fillerTokensRes = await analyzeTextStructure({
+    sourceId: 's-1123b',
+    productId: 'p-1123b',
+    intervalId: 'i-1123b',
+    cues: fillerTokensCues,
+    rangeStartMs: 0,
+    rangeEndMs: 6000,
+    words: fillerTokensWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 0, lastCue: 0, tags: ['钩子'], subject: { kind: 'self', evidence: [0] } },
+        { firstCue: 1, lastCue: 1, tags: ['信任背书'], subject: { kind: 'self', evidence: [1] } },
+      ],
+      issues: [],
+    }),
+  });
+  assert.equal(fillerTokensRes.candidates.length, 2);
+  assert.equal(isVerifiedPhysicalCut(fillerTokensRes.candidates[0], [fillerTokensCues[0]], fillerTokensWords).valid, true);
+  assert.equal(isVerifiedPhysicalCut(fillerTokensRes.candidates[1], [fillerTokensCues[1]], fillerTokensWords).valid, true);
+
+  const multiNarrowCues = [
+    { startMs: 44200, endMs: 47360, text: '长度是62公分，而且下面能收边，因为在专柜里。' },
+    { startMs: 47720, endMs: 48100, text: '是的。' },
+  ];
+  const multiNarrowWords = makeCharWords(multiNarrowCues);
+  const multiNarrowRes = await analyzeTextStructure({
+    sourceId: 's-1123c',
+    productId: 'p-1123c',
+    intervalId: 'i-1123c',
+    cues: multiNarrowCues,
+    rangeStartMs: 44200,
+    rangeEndMs: 48100,
+    words: multiNarrowWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 1, tags: ['卖点'], subject: { kind: 'self', evidence: [0] } }],
+      issues: [],
+    }),
+  });
+  assert.equal(multiNarrowRes.candidates.length, 1);
+  assert.ok(multiNarrowRes.candidates[0].endMs <= multiNarrowCues[0].endMs, 'narrowed sub-cue endMs must stay <= cueA.endMs');
+  assert.equal(isVerifiedPhysicalCut(multiNarrowRes.candidates[0], [multiNarrowCues[0]], multiNarrowWords).valid, true);
+
+  // Codex Chunk B P1 regressions: multi-char leading phrase "你看" stays intact & empty narrowed control cue is dropped
+  const niKanCues = [{ startMs: 0, endMs: 2500, text: '你看这个面料弹性' }];
+  const niKanWords = makeCharWords(niKanCues);
+  const niKanRes = await analyzeTextStructure({
+    sourceId: 's-nikan',
+    productId: 'p-nikan',
+    intervalId: 'i-nikan',
+    cues: niKanCues,
+    rangeStartMs: 0,
+    rangeEndMs: 2500,
+    words: niKanWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 0, tags: ['卖点'], subject: { kind: 'self', evidence: [0] } }],
+      issues: [],
+    }),
+  });
+  assert.equal(niKanRes.candidates.length, 1);
+  assert.equal(niKanRes.candidates[0].text, '这个面料弹性');
+  assert.equal(isVerifiedPhysicalCut(niKanRes.candidates[0], niKanCues, niKanWords).valid, true);
+
+  const actionControlCues = [
+    { startMs: 0, endMs: 2000, text: '你看这个面料弹性' },
+    { startMs: 3200, endMs: 4800, text: '大家答应我一个事情' },
+  ];
+  const actionControlWords = makeCharWords(actionControlCues);
+  const actionControlRes = await analyzeTextStructure({
+    sourceId: 's-actctrl',
+    productId: 'p-actctrl',
+    intervalId: 'i-actctrl',
+    cues: actionControlCues,
+    rangeStartMs: 0,
+    rangeEndMs: 4800,
+    words: actionControlWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 1, tags: ['卖点'], subject: { kind: 'self', evidence: [0] } }],
+      issues: [],
+    }),
+  });
+  assert.equal(actionControlRes.candidates.length, 1);
+  assert.equal(actionControlRes.candidates[0].text, '这个面料弹性');
+  assert.equal(isVerifiedPhysicalCut(actionControlRes.candidates[0], [actionControlCues[0]], actionControlWords).valid, true);
 });
 

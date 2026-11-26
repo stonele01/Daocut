@@ -140,8 +140,8 @@ test('sentence-sized material stays separate while a dependent phrase retains on
   ];
   const before = structuredClone(cues);
   const result = await analyzeTextStructure({ ...input(), cues, rangeEndMs: 10000, client: async request => {
-    assert.match(request.system, /一句能独立理解就单独保留/);
-    assert.match(request.system, /重点找价格对比/);
+    assert.match(request.system, /一句能独立听懂就单独切成短句/);
+    assert.match(request.system, /价格对比/);
     assert.deepEqual(JSON.parse(request.input).cues, cues.map((cue, index) => ({ ...cue, index })));
     return compact([
       { firstCue: 0, lastCue: 0, subject: { kind: 'self', evidence: [0] }, tags: ['卖点'] },
@@ -252,7 +252,7 @@ test('mock client returns source-derived text and times with verification warnin
   const result = await analyzeTextStructure({ ...input(), client: async ({ system, input: body }) => {
     assert.equal(system, TEXT_STRUCTURE_PROMPT);
     assert.match(system, /当前没有图片或音频/);
-    assert.match(system, /价格机制：.*成交价/);
+    assert.match(system, /价格机制：.*current\/reference\/future/);
     assert.equal(JSON.parse(body).cues.length, 2);
     return { candidates: [item], issues: [] };
   } });

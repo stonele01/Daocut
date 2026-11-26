@@ -1,5 +1,27 @@
 # Daocut 当前交接
 
+## 2026-11-26 剪辑颗粒度物理裁切精修与竖屏硬件编码修复（`feat/whole-live-pipeline-0.2.91`，基线 `a461dae`，包版本保持 `0.2.94`）
+
+- **改动范围与约束遵守**：未构建 Windows NSIS `.exe`、未修改版本号（仍为 `0.2.94`）、未推送、未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`G:\直播片段\` / `G:\DaocutRecovery\` 原文件及 `.fix286` / `.fix278` / `.p29`。
+- **5 项真片精修与稳定性修复**：
+  1. **物理级 `wordTrim` 覆写与权威逐词核验**（`speech-granularity.mjs`、`text-structure.mjs`、`structure-composition.mjs`、`structure-plans.mjs`、`live-analysis.mjs`）：`analyzeTextStructure` 直接按 50/60ms 呼吸余量覆写 `candidate.startMs / endMs / text` 并写入 `details.granularity.physicalCut`；在 `isVerifiedPhysicalCut(candidate, lines, words)` 中强制比对权威 `words` 重建结果（无 `words` 时仅放行完整字幕切片），并在 `live-analysis.mjs`（恢复/共享导入/采用）、`structure-plans.mjs`（含 `includeAllIntervals` `__all__` 分支与 `_rawIndex` / `rawIndexMap` 共用 `cueRange` 消歧）及 `structure-composition.mjs` 全链路透传 `words`。
+  2. **超 5.0 秒长句强制拆短与句中控场挖废**（`speech-granularity.mjs`、`text-structure.mjs`）：`refineCandidateWithWords` 对 `> 5.0s` 长句按停顿拆至 `<= 5.0s`（目标 `<= 4.5s`），物理剔除「你们得答应我一个事情 / 不要在公屏上带节奏 / 扣个1 / 可以吗 / 姐妹们 / 呀 / 啊」等口水与控场插话；`text-structure.mjs` 在子范围缩窄后按实际 `subLines` 重算物理切口并丢弃纯控场空子段。
+  3. **无声纹兜底剔除短附和词**：未开说话人分离时剥离句界与句内独立附和词（如 `是的`、`对`、`好吧`、`啊`、`老铁` 等），并在 `stripLeadingTrailingWordTokens` 保留完整短语审计。
+  4. **「设问/原价锚点 + 破价数字」保护与 `>= 650ms` 下限**（`speech-granularity.mjs`、`text-structure.mjs`、`ai-structure-curated.mjs`、`ai-structure-order.mjs`）：`isHeadlessNumericQuote` 禁止 `70。70。` 单独抢占首刀并优先与前序设问/锚点合并或建立 `requires`；修正 `isPriceComparisonText`（屏蔽 `62公分` 类物理量词并降权常规参数句 `-60`）；强制 `MIN_CUT_DURATION_MS = 650ms` 并保留混合 merge `coreTier`。
+  5. **竖屏 `912x1920` 硬件编码探测与格式协商修复**（`packages/daocut/src/encoders.mjs`、`encoders.test.mjs`、`structure-export-media.mjs`、`exports.mjs`）：新增 `hardwarePixelFormat(encoder)` 对 Windows `*_mf` 返回 `'nv12'`（其余返回 `'yuv420p'`），停止在 `exports.mjs` 中排除 `h264_mf` 并在 `structure-export-media.mjs` 暴露 `__structureExportStats`；在 NVIDIA RTX 5060（路径 FFmpeg `h264_nvenc` API 13.1 与驱动 13.0 不匹配）环境下稳定以 `h264_mf -hw_encoding 1 + nv12` 通过。
+  6. **并发状态读取竞态修复**（`packages/daocut/studio/server/live-analysis.mjs`）：修复 `view()` 在初始 `load()` 后与后台 `finally { running.delete(key); }` 并发导致的偶发误报「任务中断」。
+- **Codex MCP 只读复审**：分 Chunk A（编码器/导出/共享映射/并发恢复）与 Chunk B（粒度/文本结构/规则/单测）两批在 `D:\CodexWork\Daocut\.feat-0291` (`model: "gpt-5.6-sol"`, `sandbox: "read-only"`) 独立审查并关闭全部 P1 后，**Chunk A 与 Chunk B 均已正式返回 `PASS`**。
+- **验证结果（隔离 `.tmp/`，已清理 `OPENFILM_*` 与 `DAOCUT_COMPANY_*`）**：
+  - `git diff --check`、`npx pnpm@9.15.9 typecheck`、`npx pnpm@9.15.9 build` 全部通过（exit 0）。
+  - 修改相关 7 项核心服务端测试套件（`upgrade-0294.test.mjs`、`text-structure.test.mjs`、`structure-composition.test.mjs`、`structure-plans.test.mjs`、`structure-local-plans.test.mjs`、`ai-structure-curated.test.mjs`、`live-analysis-windows.test.mjs`）**117/117 通过**（含本轮新增 Codex P1 与 `11.23` 实测回归）；`encoders.test.mjs`、`render.test.mjs`、`export-perf-0292.test.mjs` 同期通过；`@daocut/shared` **20/20** 通过；`apps/company-service` **47/47** 通过（`DAOCUT_COMPANY_TEST_ROOT` 隔离）。
+  - 全量 `packages/daocut` `pnpm test` 运行 2479 项（2349 通过、25 跳过、105 项为既有历史基线差异：`export-snapshot`/`structure-batch-integration` 仍断言 1s 而非 5s 合并间隔、Windows 非管理员符号链接 `EPERM`、`server.test.mjs` / `subtitle-segments.test.mjs` / `whats-new.test.ts` / `product-structure-tags.test.ts` / `approved-prompts.test.mjs` / `acceptance-1123.test.mjs` 既有上游文案与版本基线，及环境代理下 Playwright UI 超时）。
+- **`11.23` 真实双品 E2E 与保留成片/草稿成果（`.tmp/e2e-real-1123/`）**：
+  - **「全羊毛马甲」**（39 候选 / 9 优选钩子）实跑产出 **1 钩 3 变体**（`1 secondary-multi + 2 primary-plus-secondary`），钩子 `卖269的东西，几百的，你自己看有多好。`（物理剔除「好」），全段单刀 `0.93s–4.58s`、`midChronological: true`、`hasIntro: false`、`pricePushMatched: true`；合并导出剪映草稿至 `.tmp/e2e-real-1123/preview-jianying/全羊毛马甲一钩三变合并验收` 耗时 `7868ms`、`__structureExportStats = {"encodes":20,"cacheHits":0,"lastEncoder":"h264_mf"}`，含 **2 处精确 `5,000,000` 微秒间隔** 与 0 字幕越界。
+  - **「双仓眼部精华」**（80 候选 / 41 优选钩子）实跑产出 **1 钩 3 变体**（`2 primary-plus-secondary + 1 secondary-multi`），物理切碎如 `385.34s->394.02s` 拆为 `2.48s + 4.64s + 1.56s`、剥离无声纹 `是的，`/`老铁。`/`啊`/`哈` 等，全段单刀 `0.78s–4.92s`、`midChronological: true`。
+  - 6 条 1.3 倍速独立可播放 `912x1920`（`h264_mf` + `nv12` + `aac`）成片 `.mp4` 已保留在 `.tmp/e2e-real-1123/preview-videos/`，连同 `.tmp/e2e-real-1123/preview-jianying/` 与 `e2e-results.json` 保留供验收，临时抽段源视频与缓存已清理。
+
+---
+
 - **阶段二（补充轮次，基线 `2e174bd`，包版本保持 `0.2.94`，未打包 `.exe`）豆包 ASR 2.0 官方 4 项能力补齐**：
   1. **语速与音量开关及声学高潮加权**（`doubao.mjs`、`transcription-seams.mjs`、`product-transcript-range.mjs`、`speech-granularity.mjs`、`text-structure.mjs`、`ai-structure-curated.mjs`、`ai-structure-priced.mjs`）：修复仅解析未开开关的遗漏，启用豆包 2.0 增强时透传 `show_speech_rate: true` 与 `show_volume: true`；跨接缝与词界完整保留 `speechRate` / `volume`，通过 `analyzeAcousticIntensity()` 将高音量 + 快语速 + 情绪标签加权识别「破价呐喊钩子」与「高潮逼单」（`acousticBoost` / `climaxPush`）。
   2. **说话人分离剔除场控/助播杂音**：开启 `enable_speaker_info: true` 并透传 `speaker`；`analyzeSpeakers()` 按有效发言总时长识别主讲人，将助播/场控短促插话标为 `offscreen_assistant`（置 `status: 'pending'` 并由 `AI_ORDER_OFFSCREEN_SPEAKER` 硬拦截），单说话人或无标签时安全回退；`live-analysis.mjs` 同步扩展 `transcriptHash` 对 2.0 元数据敏感失效并在已完窗口恢复路径透传完整 `speakerStats` / `baselineCues`。

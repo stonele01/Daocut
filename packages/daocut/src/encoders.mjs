@@ -104,6 +104,14 @@ export function prores709(encoder, alpha) {
 /** @type {Map<string, Promise<boolean>>} */
 const tried = new Map();
 /**
+ * Pixel format required by each encoder when encoding 8-bit SDR frames: Windows Media Foundation hardware encoders
+ * (`*_mf`) negotiate NV12 while outputting standard yuv420p streams; other encoders accept `yuv420p`.
+ * @param {string | null | undefined} encoder
+ */
+export function hardwarePixelFormat(encoder) {
+  return typeof encoder === 'string' && encoder.endsWith('_mf') ? 'nv12' : 'yuv420p';
+}
+/**
  * Whether a hardware encoder works on this machine: one built into ffmpeg may have no chip or driver behind it (a Mac
  * without a ProRes engine, a PC without that maker's chip), so a moment of video goes through it first (once a
  * launch; `broken` remembers one that failed after that).
@@ -112,7 +120,7 @@ const tried = new Map();
 function works(encoder) {
   if (!tried.has(encoder)) {
     const prores = encoder.startsWith('prores_') ? proresOptions(encoder, true) : null;
-    const options = prores ? ['-vf', prores.pix, ...prores.video] : ['-vf', 'format=yuv420p', ...hardwareOptions(encoder, 2e6)];
+    const options = prores ? ['-vf', prores.pix, ...prores.video] : ['-vf', `format=${hardwarePixelFormat(encoder)}`, ...hardwareOptions(encoder, 2e6)];
     tried.set(encoder, new Promise((done) => {
       execFile('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30', '-frames:v', '10',
         ...options, '-f', 'null', '-'], { timeout: 20_000, windowsHide: true }, (error) => done(!error));

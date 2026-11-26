@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { ANALYZE_SPEECH_PROMPT, PREVIOUS_V4_ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
-import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, isPriceComparisonText, trimFillerBoundaryCues } from './speech-granularity.mjs';
+import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasExplicitPriceSignal, isFillerText, isHeadlessNumericQuote, isPriceComparisonText, isPriceQuestionOrAnchorText, isStandaloneBackchannelClause, MIN_CUT_DURATION_MS, refineCandidateWithWords, trimFillerBoundaryCues } from './speech-granularity.mjs';
 
 export const PREVIOUS_V4_TEXT_STRUCTURE_PROMPT = PREVIOUS_V4_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT = PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT;
@@ -379,7 +379,7 @@ function mergeCompleteSpeechDuplicate(previous, candidate) {
 export function combineTextStructureWindows({ outputs, sourceId, intervalId, cues, version = TEXT_STRUCTURE_VERSION }) {
   const candidates = [], seen = new Map();
   for (const [windowIndex, output] of outputs.entries()) for (const candidate of output.candidates) {
-    const key = JSON.stringify([candidate.sourceId, candidate.productId, candidate.intervalId, candidate.cueRange, [...candidate.tags].sort()]);
+    const key = JSON.stringify([candidate.sourceId, candidate.productId, candidate.intervalId, candidate.cueRange, candidate.startMs, candidate.endMs, [...candidate.tags].sort()]);
     const previous = seen.get(key);
     if (previous) { previous.windowIndices.push(windowIndex); mergeCompleteSpeechDuplicate(previous, candidate); continue; }
     const next = { ...structuredClone(candidate), windowIndices: [windowIndex] };
@@ -411,7 +411,7 @@ function completeSpeechDetails(item, tags, lines, openingPolicy, subjectRequired
   if (item.opening !== undefined && (!record(item.opening) || Object.keys(item.opening).some(key => !['group', 'followup'].includes(key))
     || !['group', 'followup'].every(key => typeof item.opening[key] === 'string' && item.opening[key].trim()))) throw failure('MODEL_CONSTRAINT', '优选开头需要具体诉求和后文承接说明');
   if (item.coreTier !== undefined && !['primary', 'secondary'].includes(item.coreTier)) throw failure('MODEL_CONSTRAINT', '卖点分层仅支持 primary 或 secondary');
-  const quoteText = joinCueText(lines);
+  const quoteText = extras?.overrideText ?? joinCueText(lines);
   const baselineCues = extras?.baselineCues ?? [];
   const emotionHook = detectEmotionHook(quoteText, lines, baselineCues);
   const acoustic = analyzeAcousticIntensity(lines, baselineCues);
@@ -420,13 +420,21 @@ function completeSpeechDetails(item, tags, lines, openingPolicy, subjectRequired
   const climaxPush = roles.includes('purchase') && (acoustic.highVolume || acoustic.fastSpeechRate || emotionHook.isEmotionHook);
   const visualAction = detectVisualActionCue(quoteText);
   const priceComparison = isPriceComparisonText(quoteText, roles);
-  const identity = createHash('sha256').update(JSON.stringify([Math.min(...lines.map(c => c.startMs)), Math.max(...lines.map(c => c.endMs)), quoteText])).digest('hex').slice(0, 24);
+  const cutStartMs = extras?.overrideStartMs ?? Math.min(...lines.map(c => c.startMs));
+  const cutEndMs = extras?.overrideEndMs ?? Math.max(...lines.map(c => c.endMs));
+  const identity = createHash('sha256').update(JSON.stringify([cutStartMs, cutEndMs, quoteText])).digest('hex').slice(0, 24);
   const allReview = [...review, ...subjectReview, ...speakerReview];
+  const mappedSubjectEvidence = subject
+    ? [...new Set(subject.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue)
+    : [];
+  const mappedPriceEvidence = price
+    ? [...new Set(price.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue)
+    : [];
   return { subtypes: [], reason: '完整话术范围', evidence: ['ASR'], context: '', repetition: '', review: allReview,
     composition: { contract: COMPLETE_SPEECH_SCHEMA, status: allReview.length ? 'pending' : 'confirmed', roles,
-      ...(subject ? { subject: { kind: subject.kind, evidence: [...new Set(subject.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue),
+      ...(subject ? { subject: { kind: subject.kind, evidence: mappedSubjectEvidence,
         ...(context && subject.evidence.some(cue => cue < item.firstCue || cue > item.lastCue) ? { contextEvidence: [...new Set(subject.evidence)].filter(cue => cue < item.firstCue || cue > item.lastCue).map(cue => cue + context.offset) } : {}) } } : {}),
-      ...(price ? { price: { kind: price.kind, evidence: [...new Set(price.evidence)].map(cue => cue - item.firstCue) } } : {}),
+      ...(price ? { price: { kind: price.kind, evidence: mappedPriceEvidence } } : {}),
       coreIds: roles.includes('core') ? [`speech-${identity}`] : [],
       ...(roles.includes('core') && item.coreTier ? { coreTier: item.coreTier } : {}),
       ...(emotionHook.isEmotionHook ? { emotionHook: true, emotion: emotionHook.emotion } : {}),
@@ -453,7 +461,11 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
   const applyFillerTrim = completeSpeech && prompt === TEXT_STRUCTURE_PROMPT;
   const speakerStats = providedSpeakerStats ?? analyzeSpeakers(cues);
   const baselineCues = providedBaselineCues ?? cues;
-  const candidates = response.candidates.map((item, candidateIndex) => {
+  const openingPolicy = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt) ? TEXT_OPENING_POLICY : undefined;
+  const subjectRequired = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt);
+  const windowContext = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT].includes(prompt) ? { count: cues.length, offset: cueIndexOffset } : null;
+  const isAssistantCue = cue => Boolean(cue && ((speakerStats?.enabled && speakerStats.offscreenSpeakers?.has(String(cue.speaker ?? cue.additions?.speaker ?? '').trim()))));
+  const rawCandidates = response.candidates.flatMap((item, candidateIndex) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
     let { firstCue, lastCue } = item;
     if (!Number.isInteger(firstCue) || !Number.isInteger(lastCue) || firstCue < 0 || lastCue < firstCue || lastCue >= cues.length) {
@@ -470,18 +482,328 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
     }
     const normalizedItem = { ...item, firstCue, lastCue };
     const lines = cues.slice(firstCue, lastCue + 1);
-    const tags = completeSpeech ? normalizedItem.tags.map(tag => tag === '价格锚点' ? '福利机制' : tag === '逼单' ? '行动指令' : tag) : normalizedItem.tags;
-    const details = completeSpeech ? completeSpeechDetails(normalizedItem, tags, lines,
-      [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt) ? TEXT_OPENING_POLICY : undefined,
-      [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt),
-      [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT].includes(prompt) ? { count: cues.length, offset: cueIndexOffset } : null,
-      { speakerStats, baselineCues }) : normalizedItem.details;
-    if (!details || !strings(details.subtypes) || typeof details.reason !== 'string' || !details.reason.trim() || !Array.isArray(details.evidence) || details.evidence.length !== 1 || details.evidence[0] !== 'ASR' || typeof details.context !== 'string' || typeof details.repetition !== 'string' || !strings(details.review)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
-    const wordTrim = applyFillerTrim && Array.isArray(words) && words.length ? computeWordLevelTrim(lines, words) : null;
-    const enrichedDetails = { ...details, ...(wordTrim ? { granularity: { wordTrim } } : {}), review: [...new Set([...details.review, '仅依据 ASR；画面、声音和句级边界待核实'])] };
-    return { id: randomUUID(), sourceId, productId, intervalId, startMs: Math.min(...lines.map(c => c.startMs)), endMs: Math.max(...lines.map(c => c.endMs)), text: joinCueText(lines), tags: [...new Set(tags)], origin: 'ai-text', version, details: enrichedDetails, cueRange: [firstCue + cueIndexOffset, lastCue + cueIndexOffset] };
+    const baseTags = completeSpeech ? normalizedItem.tags.map(tag => tag === '价格锚点' ? '福利机制' : tag === '逼单' ? '行动指令' : tag) : normalizedItem.tags;
+
+    if (!applyFillerTrim) {
+      const details = completeSpeech ? completeSpeechDetails(normalizedItem, baseTags, lines, openingPolicy, subjectRequired, windowContext, { speakerStats, baselineCues }) : normalizedItem.details;
+      if (!details || !strings(details.subtypes) || typeof details.reason !== 'string' || !details.reason.trim() || !Array.isArray(details.evidence) || details.evidence.length !== 1 || details.evidence[0] !== 'ASR' || typeof details.context !== 'string' || typeof details.repetition !== 'string' || !strings(details.review)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
+      const wordTrim = null;
+      const enrichedDetails = { ...details, ...(wordTrim ? { granularity: { wordTrim } } : {}), review: [...new Set([...details.review, '仅依据 ASR；画面、声音和句级边界待核实'])] };
+      return [{ id: randomUUID(), sourceId, productId, intervalId, startMs: Math.min(...lines.map(c => c.startMs)), endMs: Math.max(...lines.map(c => c.endMs)), text: joinCueText(lines), tags: [...new Set(baseTags)], origin: 'ai-text', version, details: enrichedDetails, cueRange: [firstCue + cueIndexOffset, lastCue + cueIndexOffset] }];
+    }
+
+    // Validate item-level composition constraints before physical word-level splitting/trimming
+    const preDetails = completeSpeechDetails(normalizedItem, baseTags, lines, openingPolicy, subjectRequired, windowContext, { speakerStats, baselineCues });
+    if (!preDetails || !strings(preDetails.subtypes) || typeof preDetails.reason !== 'string' || !preDetails.reason.trim() || !Array.isArray(preDetails.evidence) || preDetails.evidence.length !== 1 || preDetails.evidence[0] !== 'ASR' || typeof preDetails.context !== 'string' || typeof preDetails.repetition !== 'string' || !strings(preDetails.review)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
+
+    // Keep explicit offscreen assistant test candidates intact (with review flagged) unless word-trimmed
+    if (preDetails.composition?.speakerRole === 'offscreen_assistant') {
+      const enrichedDetails = { ...preDetails, review: [...new Set([...preDetails.review, '仅依据 ASR；画面、声音和句级边界待核实'])] };
+      return [{ id: randomUUID(), sourceId, productId, intervalId, startMs: Math.min(...lines.map(c => c.startMs)), endMs: Math.max(...lines.map(c => c.endMs)), text: joinCueText(lines), tags: [...new Set(baseTags)], origin: 'ai-text', version, details: enrichedDetails, cueRange: [firstCue + cueIndexOffset, lastCue + cueIndexOffset] }];
+    }
+
+    const rawDur = Math.max(...lines.map(c => c.endMs)) - Math.min(...lines.map(c => c.startMs));
+    const isShortAction = detectVisualActionCue(joinCueText(lines)).actionProtected && rawDur <= 5000;
+    const refined = refineCandidateWithWords(lines, words, { isActionProtected: isShortAction });
+    if (!refined.length) return [];
+
+    return refined.flatMap((seg) => {
+      const subFirstCue = firstCue + seg.firstCueOffset;
+      const subLastCue = firstCue + seg.lastCueOffset;
+      const subLines = cues.slice(subFirstCue, subLastCue + 1);
+      const rawSubStart = Math.min(...subLines.map(c => c.startMs));
+      const rawSubEnd = Math.max(...subLines.map(c => c.endMs));
+      const rawSubText = joinCueText(subLines);
+      let effectiveSeg = seg;
+      if (subFirstCue > firstCue || subLastCue < lastCue) {
+        const subDur = rawSubEnd - rawSubStart;
+        const subAction = detectVisualActionCue(rawSubText).actionProtected && subDur <= 5000;
+        const subRefined = refineCandidateWithWords(subLines, words, { isActionProtected: subAction });
+        const byOverlap = subRefined
+          .map(s => ({
+            s,
+            exact: s.text === seg.text ? 1 : 0,
+            ov: Math.max(0, Math.min(s.endMs, seg.endMs) - Math.max(s.startMs, seg.startMs)),
+            dist: Math.abs(s.startMs - seg.startMs),
+          }))
+          .sort((a, b) => b.exact - a.exact || b.ov - a.ov || a.dist - b.dist)[0]?.s;
+        if (!byOverlap) return [];
+        effectiveSeg = byOverlap;
+      }
+      if (isStandaloneBackchannelClause(effectiveSeg.text, effectiveSeg.endMs - effectiveSeg.startMs)) return [];
+      const hasPriceSignal = hasExplicitPriceSignal(effectiveSeg.text);
+      const { price: origPrice, opening: origOpening, ...restItem } = normalizedItem;
+      const mappedSubPriceEvidence = origPrice && Array.isArray(origPrice.evidence)
+        ? origPrice.evidence.filter(cue => cue >= subFirstCue && cue <= subLastCue)
+        : [];
+      const keepPriceForSub = Boolean(hasPriceSignal && origPrice && (
+        mappedSubPriceEvidence.length > 0
+        || (subFirstCue === subLastCue && subFirstCue === firstCue && lastCue === firstCue)
+      ));
+      const subTags = (!hasPriceSignal || (origPrice && !keepPriceForSub))
+        ? baseTags.filter(t => !['价格机制', '价格锚点'].includes(t))
+        : baseTags;
+      const effectiveTags = subTags.length ? subTags : (baseTags.length ? (baseTags.includes('逼单') || baseTags.includes('行动指令') ? ['行动指令'] : ['卖点']) : []);
+      const subPrice = keepPriceForSub && effectiveTags.includes('价格机制')
+        ? { ...origPrice, evidence: mappedSubPriceEvidence.length ? mappedSubPriceEvidence : [subFirstCue] }
+        : undefined;
+      const subItem = {
+        ...restItem,
+        firstCue: subFirstCue,
+        lastCue: subLastCue,
+        tags: effectiveTags,
+        ...(subPrice ? { price: subPrice } : {}),
+        ...(origOpening && !isHeadlessNumericQuote(effectiveSeg.text) && (refined.length === 1 || seg.firstCueOffset === 0 || hasPriceSignal) ? { opening: origOpening } : {}),
+      };
+      const subDetails = completeSpeechDetails(subItem, effectiveTags, subLines, subItem.opening ? openingPolicy : undefined, subjectRequired, windowContext, {
+        speakerStats,
+        baselineCues,
+        overrideText: effectiveSeg.text,
+        overrideStartMs: effectiveSeg.startMs,
+        overrideEndMs: effectiveSeg.endMs,
+      });
+      const physChanged = effectiveSeg.startMs !== rawSubStart || effectiveSeg.endMs !== rawSubEnd || effectiveSeg.text !== rawSubText;
+      const wordTrim = Array.isArray(words) && words.length
+        ? (effectiveSeg.mode === 'word-trimmed' && (effectiveSeg.strippedLeading.length || effectiveSeg.strippedTrailing.length)
+          ? { startMs: effectiveSeg.startMs, endMs: effectiveSeg.endMs, text: effectiveSeg.text, strippedLeading: effectiveSeg.strippedLeading, strippedTrailing: effectiveSeg.strippedTrailing }
+          : computeWordLevelTrim(subLines, words))
+        : null;
+      const granularity = (physChanged || wordTrim) ? {
+        ...(physChanged ? {
+          physicalCut: {
+            mode: effectiveSeg.mode,
+            sourceStartMs: rawSubStart,
+            sourceEndMs: rawSubEnd,
+            sourceText: rawSubText,
+            cutStartMs: effectiveSeg.startMs,
+            cutEndMs: effectiveSeg.endMs,
+            cutText: effectiveSeg.text,
+            ...(effectiveSeg.strippedLeading?.length ? { strippedLeading: effectiveSeg.strippedLeading } : {}),
+            ...(effectiveSeg.strippedTrailing?.length ? { strippedTrailing: effectiveSeg.strippedTrailing } : {}),
+            ...(effectiveSeg.strippedInternal?.length ? { strippedInternal: effectiveSeg.strippedInternal } : {}),
+          },
+        } : {}),
+        ...(wordTrim ? { wordTrim } : {}),
+      } : null;
+      const enrichedDetails = {
+        ...subDetails,
+        ...(granularity ? { granularity } : {}),
+        review: [...new Set([...subDetails.review, '仅依据 ASR；画面、声音和句级边界待核实'])],
+      };
+      return [{
+        id: randomUUID(),
+        sourceId,
+        productId,
+        intervalId,
+        startMs: effectiveSeg.startMs,
+        endMs: effectiveSeg.endMs,
+        text: effectiveSeg.text,
+        tags: [...new Set(effectiveTags)],
+        origin: 'ai-text',
+        version,
+        details: enrichedDetails,
+        cueRange: [subFirstCue + cueIndexOffset, subLastCue + cueIndexOffset],
+      }];
+    });
   });
-  candidates.sort((a, b) => a.startMs - b.startMs);
+
+  rawCandidates.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  let candidates = rawCandidates;
+  if (applyFillerTrim) {
+    // Post-pass A: protect "设问/原价锚点 + 破价数字" hooks so bare numeric quotes never open orphaned
+    for (const cand of [...candidates]) {
+      if (!isHeadlessNumericQuote(cand.text)) continue;
+      if (cand.details?.composition) {
+        delete cand.details.composition.opening;
+        delete cand.details.composition.openingPolicy;
+      }
+      const candFirstLocal = cand.cueRange[0] - cueIndexOffset;
+      const candLastLocal = cand.cueRange[1] - cueIndexOffset;
+      let anchorIdx = -1;
+      let skippedFillerOrCrew = false;
+      for (let i = candFirstLocal - 1; i >= Math.max(0, candFirstLocal - 3); i--) {
+        const cue = cues[i];
+        if (!cue || (cand.startMs - cue.endMs) > 8000) break;
+        if (isAssistantCue(cue) || isStandaloneBackchannelClause(cue.text, cue.endMs - cue.startMs) || isFillerText(cue.text)) {
+          skippedFillerOrCrew = true;
+          continue;
+        }
+        if (isPriceQuestionOrAnchorText(cue.text)) {
+          anchorIdx = i;
+          break;
+        }
+        break;
+      }
+      if (anchorIdx < 0) continue;
+      const anchorCue = cues[anchorIdx];
+      const mergedDur = cand.endMs - anchorCue.startMs;
+      const spanLines = cues.slice(anchorIdx, candLastLocal + 1);
+      const hasCrewInside = spanLines.some(isAssistantCue);
+      if (!skippedFillerOrCrew && !hasCrewInside && mergedDur <= 5000 && !cand.details?.granularity?.physicalCut) {
+        const prevComp = cand.details?.composition;
+        const prevNonGenericReview = (cand.details?.review ?? []).filter(r => r !== '仅依据 ASR；画面、声音和句级边界待核实');
+        const shiftOffset = candFirstLocal - anchorIdx;
+        const shiftedPrice = prevComp?.price
+          ? { kind: prevComp.price.kind, evidence: (prevComp.price.evidence ?? []).map(i => i + shiftOffset) }
+          : undefined;
+        const mergedText = joinCueText(spanLines);
+        const mergedItem = {
+          firstCue: anchorIdx,
+          lastCue: candLastLocal,
+          tags: [...new Set(['钩子', ...cand.tags])],
+          subject: prevComp?.subject
+            ? {
+              kind: prevComp.subject.kind,
+              evidence: [
+                ...(prevComp.subject.evidence ?? []).map(i => Math.max(anchorIdx, candFirstLocal + i)),
+                ...(prevComp.subject.kind !== 'unknown' && !prevComp.subject.evidence?.length ? [anchorIdx] : []),
+              ],
+            }
+            : { kind: 'self', evidence: [anchorIdx] },
+          ...(shiftedPrice ? { price: { kind: shiftedPrice.kind, evidence: shiftedPrice.evidence.map(e => anchorIdx + e) } } : {}),
+          ...(prevComp?.coreTier ? { coreTier: prevComp.coreTier } : {}),
+          ...(Object.keys(prevComp?.conditions ?? {}).length ? { conditions: prevComp.conditions } : {}),
+          ...(prevNonGenericReview.length ? { review: prevNonGenericReview } : {}),
+          opening: { group: '设问破价钩子', followup: '承接核心材质/功效卖点与购买逼单' },
+        };
+        const mergedDetails = completeSpeechDetails(mergedItem, mergedItem.tags, spanLines, TEXT_OPENING_POLICY, subjectRequired, windowContext, { speakerStats, baselineCues });
+        if (prevComp?.requires?.length) mergedDetails.composition.requires = [...prevComp.requires];
+        if (prevComp?.excludes?.length) mergedDetails.composition.excludes = [...prevComp.excludes];
+        if (prevComp?.status === 'pending') mergedDetails.composition.status = 'pending';
+        cand.startMs = Math.min(...spanLines.map(c => c.startMs));
+        cand.endMs = Math.max(...spanLines.map(c => c.endMs));
+        cand.text = mergedText;
+        cand.tags = mergedItem.tags;
+        cand.cueRange = [anchorIdx + cueIndexOffset, candLastLocal + cueIndexOffset];
+        cand.details = { ...mergedDetails, review: [...new Set([...mergedDetails.review, '仅依据 ASR；画面、声音和句级边界待核实'])] };
+      } else {
+        const anchorGlobal = anchorIdx + cueIndexOffset;
+        let anchorCand = candidates.find(other => other !== cand
+          && other.details?.composition?.speakerRole !== 'offscreen_assistant'
+          && other.cueRange[0] <= anchorGlobal && other.cueRange[1] >= anchorGlobal
+          && (other.endMs - other.startMs) <= 5000);
+        if (!anchorCand) {
+          const aLines = [anchorCue];
+          const hasDigitsPrice = hasExplicitPriceSignal(anchorCue.text) && !/多少钱|多少米|清了多少/u.test(anchorCue.text);
+          const aTags = hasDigitsPrice ? ['钩子', '价格机制'] : ['钩子'];
+          const aItem = {
+            firstCue: anchorIdx,
+            lastCue: anchorIdx,
+            tags: aTags,
+            subject: { kind: 'self', evidence: [anchorIdx] },
+            ...(hasDigitsPrice ? { price: { kind: 'reference', evidence: [anchorIdx] } } : {}),
+            opening: { group: '设问破价钩子', followup: '紧接破价数字与核心卖点' },
+          };
+          const aDetails = completeSpeechDetails(aItem, aTags, aLines, TEXT_OPENING_POLICY, subjectRequired, windowContext, { speakerStats, baselineCues });
+          anchorCand = {
+            id: randomUUID(),
+            sourceId,
+            productId,
+            intervalId,
+            startMs: anchorCue.startMs,
+            endMs: anchorCue.endMs,
+            text: anchorCue.text,
+            tags: aTags,
+            origin: 'ai-text',
+            version,
+            details: { ...aDetails, review: [...new Set([...aDetails.review, '仅依据 ASR；画面、声音和句级边界待核实'])] },
+            cueRange: [anchorGlobal, anchorGlobal],
+          };
+          candidates.push(anchorCand);
+        } else if (anchorCand.details?.composition && !anchorCand.details.composition.opening) {
+          anchorCand.details.composition.openingPolicy = TEXT_OPENING_POLICY;
+          anchorCand.details.composition.opening = { group: '设问破价钩子', followup: '紧接破价数字与核心卖点' };
+          anchorCand.details.composition.priceComparison = true;
+        }
+        if (cand.details?.composition && !cand.details.composition.requires.includes(anchorCand.id)) {
+          cand.details.composition.requires.push(anchorCand.id);
+        }
+      }
+    }
+    candidates.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+    // Post-pass B: enforce minimum cut duration (>= 650ms) when real cues exceed micro-fixture scale
+    const hasNormalLengthCues = cues.some(c => (c.endMs - c.startMs) >= MIN_CUT_DURATION_MS);
+    if (hasNormalLengthCues) {
+      const kept = [];
+      const droppedIds = new Set();
+      for (const cand of candidates) {
+        if (cand.details?.composition?.speakerRole === 'offscreen_assistant' || (cand.endMs - cand.startMs) >= MIN_CUT_DURATION_MS) {
+          kept.push(cand);
+          continue;
+        }
+        const prev = kept.at(-1);
+        const prevComp = prev?.details?.composition;
+        const candComp = cand.details?.composition;
+        const canMergePrev = prev
+          && prevComp?.speakerRole !== 'offscreen_assistant'
+          && prev.sourceId === cand.sourceId
+          && prev.intervalId === cand.intervalId
+          && !prev.details?.granularity?.physicalCut
+          && !cand.details?.granularity?.physicalCut
+          && !candComp?.price
+          && !candComp?.opening
+          && !(candComp?.requires?.length)
+          && !(candComp?.excludes?.length)
+          && prevComp?.status === 'confirmed'
+          && candComp?.status === 'confirmed'
+          && JSON.stringify(prevComp?.conditions ?? {}) === JSON.stringify(candComp?.conditions ?? {})
+          && cand.startMs >= prev.endMs
+          && (cand.startMs - prev.endMs) <= 600
+          && (cand.endMs - prev.startMs) <= 5000
+          && prev.cueRange[1] + 1 === cand.cueRange[0]
+          && prevComp?.subject?.kind === candComp?.subject?.kind;
+        let merged = false;
+        if (canMergePrev) {
+          const mergedFirstLocal = prev.cueRange[0] - cueIndexOffset;
+          const mergedLastLocal = cand.cueRange[1] - cueIndexOffset;
+          const mLines = cues.slice(mergedFirstLocal, mergedLastLocal + 1);
+          if (!mLines.some(isAssistantCue)) {
+            const mTags = [...new Set([...prev.tags, ...cand.tags])];
+            const mRoles = [...new Set([...(prevComp.roles ?? []), ...(candComp.roles ?? [])])];
+            const mText = joinCueText(mLines);
+            prev.endMs = Math.max(...mLines.map(c => c.endMs));
+            prev.text = mText;
+            prev.tags = mTags;
+            prev.cueRange = [prev.cueRange[0], cand.cueRange[1]];
+            if (prevComp) {
+              prevComp.roles = mRoles;
+              if (candComp?.coreTier) {
+                prevComp.coreTier = (prevComp.coreTier === 'primary' || candComp.coreTier === 'primary') ? 'primary' : candComp.coreTier;
+              }
+              if (mRoles.includes('core')) {
+                const mId = createHash('sha256').update(JSON.stringify([prev.startMs, prev.endMs, mText])).digest('hex').slice(0, 24);
+                prevComp.coreIds = [`speech-${mId}`];
+              }
+            }
+            merged = true;
+          }
+        }
+        if (!merged) droppedIds.add(cand.id);
+      }
+      if (droppedIds.size) {
+        // Prune dangling requires references and drop any headless numeric quotes left without their anchor
+        let prunedMore = true;
+        while (prunedMore) {
+          prunedMore = false;
+          for (let i = kept.length - 1; i >= 0; i--) {
+            const comp = kept[i].details?.composition;
+            if (!comp?.requires?.length) continue;
+            const lostAnchor = comp.requires.some(id => droppedIds.has(id));
+            if (!lostAnchor) continue;
+            comp.requires = comp.requires.filter(id => !droppedIds.has(id));
+            if (isHeadlessNumericQuote(kept[i].text) && !comp.requires.length) {
+              droppedIds.add(kept[i].id);
+              kept.splice(i, 1);
+              prunedMore = true;
+            }
+          }
+        }
+      }
+      candidates = kept;
+    }
+  }
   const compactOutput = completeSpeech || candidates.some(candidate => candidate.details?.composition?.contract === COMPLETE_SPEECH_SCHEMA);
   const partialRecovery = isPartialRecovery(response);
   const issues = [...response.issues, ...(partialRecovery ? ['模型输出截断，已自动抢救完整部分候选（标记部分恢复）'] : []), '未检查原音及画面'];

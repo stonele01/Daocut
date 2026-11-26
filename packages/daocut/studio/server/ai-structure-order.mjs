@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { inspectAiCompositionInput } from './structure-composition.mjs';
-import { isPriceComparisonText } from './speech-granularity.mjs';
+import { isHeadlessNumericQuote, isPriceComparisonText, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
 import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
 
 export const AI_STRUCTURE_ORDER_VERSION = 'ai-structure-plans-v4';
@@ -44,6 +44,7 @@ export function inspectAiOrderInput(engineInput) {
     };
     if (counts.get(item.candidateId) !== 1) add('AI_ORDER_DUPLICATE_ID', '话术编号重复，不能确认取用的是哪一段。');
     if (item.review?.speakerRole === 'offscreen_assistant') add('AI_ORDER_OFFSCREEN_SPEAKER', '助播/场控插话（offscreen_assistant），不能作为主讲述话术或开头进入成片。');
+    if (engineInput.editorGradeRules && (item.endMs - item.startMs) < MIN_CUT_DURATION_MS) add('AI_ORDER_CLIP_TOO_SHORT', `片段不足 ${MIN_CUT_DURATION_MS}ms（原速），存在闪帧碎刀风险，不能进入主成片。`);
     const range = candidate?.cueRange;
     const first = Array.isArray(range) ? indices.indexOf(range[0]) : -1;
     const last = Array.isArray(range) ? indices.indexOf(range[1]) : -1;
@@ -54,6 +55,7 @@ export function inspectAiOrderInput(engineInput) {
   }
   const eligible = reviewItems.filter(item => !item.issues.length);
   const openingIds = eligible.filter(item => item.review.roles.length
+    && (!engineInput.editorGradeRules || !isHeadlessNumericQuote(item.text))
     && (!item.review.roles.includes('purchase') || (engineInput.editorGradeRules && item.review.roles.includes('price') && isPriceComparisonText(item.text, item.review.roles)))
     && !item.review.requires.length).map(item => item.candidateId);
   if (!openingIds.length) issues.push({ code: 'AI_ORDER_OPENING_REQUIRED', message: '没有已确认且无需前置话术的非逼单开头。' });

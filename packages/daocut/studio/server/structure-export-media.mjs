@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { cpus } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { clipSpan, kindOf, filmHtml, readFilmFile } from '../../src/film-doc.mjs';
-import { broken, encoders, hardwareEncoder, hardwareOptions } from '../../src/encoders.mjs';
+import { broken, encoders, hardwareEncoder, hardwareOptions, hardwarePixelFormat } from '../../src/encoders.mjs';
 import { kill as killProcess } from '../../src/shared.mjs';
 import { mediaContentHash, SAMPLED_MEDIA_IDENTITY } from '../../src/shared-media-reference.mjs';
 import { verifySourceIdentity } from './export-source-guard.mjs';
@@ -15,6 +15,13 @@ import { clipCues } from './captions.mjs';
 import { parseVtt, transcriptPath, translationsOf, vttOf } from './transcripts.mjs';
 
 const DEFAULT_ENCODE_CONCURRENCY = Math.max(2, Math.min(4, Math.floor((cpus()?.length || 4) / 2)));
+
+export const __structureExportStats = {
+  encodes: 0,
+  cacheHits: 0,
+  lastEncoder: /** @type {string | null} */ (null),
+  reset() { this.encodes = 0; this.cacheHits = 0; this.lastEncoder = null; },
+};
 
 export function createLimiter(limit = DEFAULT_ENCODE_CONCURRENCY) {
   const max = Math.max(1, Number(limit) || 1);
@@ -87,7 +94,7 @@ async function encode(source, range, facts, part, preroll, { signal, encodeTimeo
       ...(videoEncoder
         ? hardwareOptions(videoEncoder, bits, { gop: Math.max(15, Math.round(fps * 2)), forcedIdr: true })
         : ['-c:v', 'libx264', '-preset', 'superfast', '-crf', '18', '-threads', '2']),
-      '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough',
+      '-pix_fmt', videoEncoder ? hardwarePixelFormat(videoEncoder) : 'yuv420p', '-fps_mode', 'passthrough',
     ]
     : ['-vn'];
   const audio = facts.hasAudio ? ['-map', '0:a:0', '-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac', '-b:a', '192k'] : ['-an'];
@@ -143,6 +150,8 @@ export async function encodeVerifiedRange(source, range, facts, part, options = 
   let hw = options.hardware === false ? null : await chooseHardwareEncoder(facts, { exclude: options.excludeEncoders });
   let actual;
   const runAndProbe = async (preroll, videoEncoder) => {
+    __structureExportStats.encodes += 1;
+    __structureExportStats.lastEncoder = videoEncoder || 'libx264';
     await encode(source, range, facts, part, preroll, { ...options, videoEncoder });
     const probed = await probeSource(part, true, { signal: options.signal });
     checkAborted(options.signal);
@@ -181,6 +190,7 @@ async function segment(source, range, facts, mediaRoot, options = {}) {
   if (receiptText) {
     const saved = JSON.parse(receiptText), info = await fs.stat(target);
     if (saved.key !== key || info.size !== saved.size || await hashFile(target) !== saved.sha256) throw error('已保存选段发生变化，未覆盖已有文件');
+    __structureExportStats.cacheHits += 1;
     return { ...saved, path: target, info };
   }
   const exists = await fs.stat(target).catch(e => { if (e.code === 'ENOENT') return null; throw e; });

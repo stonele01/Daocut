@@ -1,5 +1,6 @@
 /** Pure composition of verified source ranges. No provider, filesystem or media operations. */
 import { createHash } from 'node:crypto';
+import { isVerifiedPhysicalCut } from './speech-granularity.mjs';
 
 export const STRUCTURE_COMPOSITION_VERSION = 'structure-composition-v1';
 export const STRUCTURE_COMPOSITION_ROLES = Object.freeze(['hook', 'core', 'purchase', 'pain', 'offer', 'price', 'trust', 'story', 'intro', 'display']);
@@ -83,10 +84,11 @@ function prepare(input = {}, { aiComposition = false } = {}) {
       if (first >= 0) last = cues.findIndex((cue, index) => index >= first && cue?.endMs === candidate.endMs);
     }
     const lines = first >= 0 && last >= first ? cues.slice(first, last + 1) : [];
-    if (!lines.length || lines.some((cue, index) => !record(cue) || !string(cue.text) || !ms(cue.startMs) || !ms(cue.endMs) || cue.endMs <= cue.startMs || !inScopes(cue) || (index > 0 && cue.startMs < lines[index - 1].startMs)) || Math.min(...lines.map(cue => cue.startMs)) !== candidate.startMs || Math.max(...lines.map(cue => cue.endMs)) !== candidate.endMs) {
-      issue('BOUNDARY_UNVERIFIED', '原话边界无法对应本段完整字幕或已确认逐词边界，请先核对。', candidate);
-    } else if (candidate.text !== joinQuotes(lines)) {
-      issue('QUOTE_MISMATCH', '片段文字与所引用原话不一致，不能补写、改写或截断原话。', candidate);
+    const linesOk = lines.length > 0 && !lines.some((cue, index) => !record(cue) || !string(cue.text) || !ms(cue.startMs) || !ms(cue.endMs) || cue.endMs <= cue.startMs || !inScopes(cue) || (index > 0 && cue.startMs < lines[index - 1].startMs));
+    const verified = linesOk ? isVerifiedPhysicalCut(candidate, lines, input.words) : { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+    if (!linesOk || !verified.valid) {
+      if (verified.reason === 'QUOTE_MISMATCH') issue('QUOTE_MISMATCH', '片段文字与所引用原话不一致，不能补写、改写或截断原话。', candidate);
+      else issue('BOUNDARY_UNVERIFIED', '原话边界无法对应本段完整字幕或已确认逐词边界，请先核对。', candidate);
     }
     if (input.semanticReview?.version !== undefined && input.semanticReview.version !== 1) issue('SEMANTIC_VERSION_UNSUPPORTED', '语义核对记录版本无法识别，已有原话保留。', candidate);
     if (!record(review) || !(review.status === 'confirmed' || review.confirmed === true)) {

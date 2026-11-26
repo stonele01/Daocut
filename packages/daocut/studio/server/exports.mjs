@@ -66,7 +66,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { createProjectBackup } from './project-backup.mjs';
 import { FilmPage, launch } from '../../src/host.mjs';
-import { broken, encoders, FRAMES_709, hardwareEncoder, hardwareOptions, onTheChip, prores709, proresOptions } from '../../src/encoders.mjs';
+import { broken, encoders, FRAMES_709, hardwareEncoder, hardwareOptions, hardwarePixelFormat, onTheChip, prores709, proresOptions } from '../../src/encoders.mjs';
 import { COMMAND_ROOM, filmSound, filterScriptOption, kill as killProcess, mix, open } from '../../src/shared.mjs';
 import { defaultWorkers, machine } from '../../src/render.mjs';
 import { filmVideos } from '../../src/seekable.mjs';
@@ -1061,7 +1061,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
       /** @param {string | null} chip */
       const how = (chip) => {
         const { encoder, format } = encoding(codec, quality, size, fps ?? 30, have, chip);
-        const container = /** @type {{ pix?: string }} */ (format).pix ?? (codec === 'h264' || codec === 'hevc' ? YUV_709('yuv420p') : codec === 'vp9' ? YUV_709('yuva420p') : 'format=yuva444p10le');
+        const container = /** @type {{ pix?: string }} */ (format).pix ?? (codec === 'h264' || codec === 'hevc' ? YUV_709(hardwarePixelFormat(encoder)) : codec === 'vp9' ? YUV_709('yuva420p') : 'format=yuva444p10le');
         return { encoder, opts: { fps, scale: place.scale, alpha, silent: ask.audio === false || codec === 'png', format: { ...format, pix: `${place.vf},${container}` }, ...(clip || burn ? { root } : {}) } };
       };
       let { encoder, opts } = how(hw);
@@ -1597,7 +1597,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
                 const real = await realpath(cut.path);
                 const info = await stat(real);
                 const sampled = await mediaContentHash(real, { identityKind: SAMPLED_MEDIA_IDENTITY, signal });
-                const hw = await chooseHardwareEncoder(cut.facts, { exclude: ['h264_mf'] });
+                const hw = await chooseHardwareEncoder(cut.facts);
                 return { realPath: real, size: info.size, mtimeMs: info.mtimeMs, sampled, encoderProfile: /** @type {string} */ (hw || 'x264-superfast') };
               })();
               sourceMeta.set(cut.path, p);
@@ -1647,7 +1647,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
                       { from: cut.from, to: cut.to },
                       cut.facts,
                       part,
-                      { signal, faststart: false, excludeEncoders: ['h264_mf'], forcedIdr: true },
+                      { signal, faststart: false, forcedIdr: true },
                     );
                     if (signal.aborted) throw new Error('cancelled');
                     const partInfo = await stat(part);
@@ -1725,7 +1725,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
       const asEditorsPlay = async (draw, codec) => {
         /** @param {string | null} encoder */
         const formats = (encoder) => (codec === 'h264'
-          ? { format: { video: [...encoding('h264', 'master', doc.stage, timeline.rate.fps, have, encoder).format.video, ...H264_709], pix: YUV_709('yuv420p') }, clear: QUICK_PNG }
+          ? { format: { video: [...encoding('h264', 'master', doc.stage, timeline.rate.fps, have, encoder).format.video, ...H264_709], pix: YUV_709(hardwarePixelFormat(encoder)) }, clear: QUICK_PNG }
           : { format: prores709(encoder ?? 'prores_ks', false), clear: prores709(encoder ?? 'prores_ks', true) });
         const chip = await hardwareEncoder(codec, have);
         try {

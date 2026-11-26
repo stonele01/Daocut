@@ -10,11 +10,30 @@ import { productTranscriptRange } from './product-transcript-range.mjs';
 import { mediaReviewCandidatesHash, validateProductMediaReview } from './product-media-review.mjs';
 import { validateProductVisualReview, visualReviewCandidatesHash } from './product-visual-review.mjs';
 import { extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
-import { analyzeSpeakers } from './speech-granularity.mjs';
+import { analyzeSpeakers, isVerifiedPhysicalCut } from './speech-granularity.mjs';
 import { analyzeTextStructure, combineTextStructureWindows, recoverDeepSeekTextResponse, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
 const idle = () => ({ transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } });
 const file = (root, id) => join(root, '.film', 'live-analysis', `${createHash('sha256').update(id).digest('hex')}.json`);
+const restorePhysicalCuts = (candidates, savedCandidates, cues, cueIndices, words = null) => {
+  if (!Array.isArray(candidates) || !Array.isArray(savedCandidates)) return;
+  candidates.forEach((candidate, idx) => {
+    const saved = savedCandidates[idx];
+    const pc = saved?.details?.granularity?.physicalCut;
+    if (!pc || typeof pc !== 'object' || !Number.isSafeInteger(pc.cutStartMs) || !Number.isSafeInteger(pc.cutEndMs) || typeof pc.cutText !== 'string') return;
+    const restored = { ...candidate, startMs: pc.cutStartMs, endMs: pc.cutEndMs, text: pc.cutText, details: structuredClone(saved.details) };
+    const s0 = cueIndices.indexOf(candidate.cueRange?.[0]);
+    const s1 = cueIndices.indexOf(candidate.cueRange?.[1]);
+    const spanLines = s0 >= 0 && s1 >= s0 ? cues.slice(s0, s1 + 1) : [];
+    if (spanLines.length && isVerifiedPhysicalCut(restored, spanLines, words).valid) {
+      candidate.startMs = restored.startMs;
+      candidate.endMs = restored.endMs;
+      candidate.text = restored.text;
+      candidate.details = restored.details;
+    }
+  });
+};
+
 const segmentsOf = transcript => (transcript?.cues?.length ? transcript.cues : transcript?.words ?? []).map(({ startMs, endMs, text, emotion, events, speechRate, volume, speaker, additions }) => ({
   startMs, endMs, text,
   ...(emotion ? { emotion } : {}),
@@ -244,7 +263,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     const prompt = known.includes(attempt.prompt) && textStructureCachePrompt(attempt.prompt) === textStructureCachePrompt(version.prompt) ? attempt.prompt : version.prompt;
     return { ...version, prompt };
   }
-  async function view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments = true } = {}) {
+  async function view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments = true, _retried = false } = {}) {
     const { source, analysis: storedAnalysis } = await sourceFor(root, id);
     const scope = frozenScope(source, storedAnalysis, requestedIntervalId, requestedProductId, expected);
     const state = await load(root, id);
@@ -289,7 +308,12 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       try { sourceInput = await sourceInputIdentity(root, source, transcript, identityHash); }
       catch { readable = false; }
     }
-    if (!active && transcription.status === 'running') Object.assign(transcription, { status: 'failed', retryBlocked: true, error: '任务中断，提交状态不确定，请先核查后再操作' });
+    if (!active && transcription.status === 'running') {
+      if (!_retried && (running.has(`${root}\0${id}`) || (await load(root, id)).transcription?.status !== 'running')) {
+        return view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments, _retried: true });
+      }
+      Object.assign(transcription, { status: 'failed', retryBlocked: true, error: '任务中断，提交状态不确定，请先核查后再操作' });
+    }
     const ids = new Set(scope ? [scope.intervalId] : [...Object.keys(state.analyses), ...ranges.map(range => range.id)]);
     const resultRangeIds = new Set(Object.values(state.results ?? {}).map(item => item.intervalId));
     for (const rangeId of ids) {
@@ -308,7 +332,13 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       // scope and its candidates without changing the shared AI input or times.
       const historicalEditable = saved.status === 'complete' && /^[a-f0-9]{64}$/.test(saved.historicalRef?.sha256 ?? '') && saved.currentRunId === `historical-${saved.historicalRef.sha256}` && range?.kind === 'historical-analysis' && saved.sourceFingerprint === fingerprint && saved.rangeStartMs === range.startMs && saved.rangeEndMs === range.endMs;
       const item = { ...(cached && !['running', 'failed'].includes(saved.status) ? cached : saved), ...(historicalEditable ? { productId: range.productId } : {}), stale: true, legacyEditable: legacyEditable(saved, range, source, fingerprint), historicalEditable };
-      if (item.status === 'running' && !(active || running.has(analysisLockKey(root, id, range?.productId ?? item.productId ?? '', rangeId)))) Object.assign(item, { status: 'failed', retryBlocked: true, error: '任务中断，提交状态不确定，请先核查后再操作' });
+      const rangeLockKey = analysisLockKey(root, id, range?.productId ?? item.productId ?? '', rangeId);
+      if (item.status === 'running' && !(active || running.has(rangeLockKey))) {
+        if (!_retried && (running.has(rangeLockKey) || (await load(root, id)).analyses?.[rangeId]?.status !== 'running')) {
+          return view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments, _retried: true });
+        }
+        Object.assign(item, { status: 'failed', retryBlocked: true, error: '任务中断，提交状态不确定，请先核查后再操作' });
+      }
       if (item.status === 'failed') {
         const failedWindow = state.attempts[item.attemptId]?.windows?.find(window => window.status === 'failed');
         if (failedWindow?.error === 'MODEL_INCOMPLETE') item.error = textResponseIncompleteMessage(failedWindow.receipt);
@@ -480,7 +510,8 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
               // so their stored conditions/review survive. Empty output needs
               // its explicit contract marker because there is no candidate.
               const output = withSourceIndices(await analyzeTextStructure({ ...args, speakerStats: rangeSpeakerStats, baselineCues: cues, client: async () => ({ ...(!entry.output.candidates.length && entry.output.schema ? { schema: entry.output.schema } : {}), candidates: entry.output.candidates.map(candidate => ({ firstCue: windowCueIndices.indexOf(candidate.cueRange[0]), lastCue: windowCueIndices.indexOf(candidate.cueRange[1]), tags: candidate.tags, details: candidate.details })), issues: entry.output.issues }) }));
-              output.candidates.forEach((candidate, index) => { candidate.id = entry.output.candidates[index].id; });
+              output.candidates.forEach((candidate, index) => { if (entry.output.candidates[index]?.id) candidate.id = entry.output.candidates[index].id; });
+              restorePhysicalCuts(output.candidates, entry.output.candidates, args.cues, windowCueIndices, transcript.words);
               outputs.push(output);
               continue;
             }
@@ -815,6 +846,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const baseline = await analyzeTextStructure({ sourceId, productId: selected.productId, intervalId: selected.intervalId, cues, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, version: previous.version,
         client: async () => ({ ...(!previous.candidates.length && previous.schema ? { schema: previous.schema } : {}), candidates: previous.candidates.map(c => ({ firstCue: cueIndices.indexOf(c.cueRange[0]), lastCue: cueIndices.indexOf(c.cueRange[1]), tags: c.tags, details: c.details })), issues: previous.issues }) });
       baseline.candidates.forEach(c => { c.cueRange = c.cueRange.map(i => cueIndices[i]); });
+      restorePhysicalCuts(baseline.candidates, previous.candidates, cues, cueIndices, transcript.words);
       await updateProductAnalysis(root, data => {
         if (hash(canonical(data)) !== hash(canonical(analysis))) throw new HttpError(409, '采用新版期间工程发生变化，已有结果保留');
         archivePreviousTextRuns(data, state, selected, attempt.id);
@@ -853,6 +885,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const response = { ...(!payload.candidates.length && payload.schema ? { schema: payload.schema } : {}), candidates: payload.candidates.map(c => ({ firstCue: cueIndices.indexOf(c.cueRange?.[0]), lastCue: cueIndices.indexOf(c.cueRange?.[1]), tags: c.tags, details: c.details })), issues: payload.issues };
       const output = await analyzeTextStructure({ sourceId, productId: scope.productId, intervalId: scope.intervalId, cues, rangeStartMs: scope.startMs, rangeEndMs: scope.endMs, client: async () => response, version: structureVersion });
       output.candidates.forEach((c, i) => { c.id = `shared-${hash([sharedRef.sha256, sourceId, scope.intervalId, i])}`; c.runId = runId; c.cueRange = c.cueRange.map(index => cueIndices[index]); });
+      restorePhysicalCuts(output.candidates, payload.candidates, cues, cueIndices, transcript.words);
       if (importedVisual?.status === 'complete' && importedVisual.candidatesHash !== visualReviewCandidatesHash(output.candidates)) throw new HttpError(409, '共享画面核查对应的话术范围不匹配，未覆盖当前结果');
       const committed = await updateProductAnalysis(root, data => {
         if (expectedAnalysis && hash(canonical(data)) !== hash(canonical(expectedAnalysis))) throw new HttpError(409, '商品或结构在导入期间被修改，未覆盖最新修改');

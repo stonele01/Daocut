@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { inspectAiOrderInput, createAiOrderRequest } from './ai-structure-order.mjs';
 import { AI_STRUCTURE_VARIANTS_VERSION, validateAiStructureVariants, getAiVariantsCoverage } from './ai-structure-variants.mjs';
-import { detectEmotionHook, isPriceComparisonText } from './speech-granularity.mjs';
+import { detectEmotionHook, isHeadlessNumericQuote, isPriceComparisonText, isPriceQuestionOrAnchorText, isRoutineParameterText } from './speech-granularity.mjs';
 
 export const AI_STRUCTURE_CURATED_VERSION = 'ai-structure-plans-v6';
 export const AI_STRUCTURE_CURATED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v6.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
@@ -17,7 +17,8 @@ export function inspectAiCuratedInput(engineInput) {
   const base = inspectAiOrderInput(engineInput);
   const selected = base.reviewItems.filter(item => base.openingIds.includes(item.candidateId)
     && item.review.openingPolicy === OPENING_SELECTION_VERSION && record(item.review.opening)
-    && nonempty(item.review.opening.group) && nonempty(item.review.opening.followup));
+    && nonempty(item.review.opening.group) && nonempty(item.review.opening.followup)
+    && (!engineInput.editorGradeRules || !isHeadlessNumericQuote(item.text)));
   // Analysis compares similar expressions. Equal group keys across windows keep
   // the shorter complete expression; all other units remain available as body.
   const groups = new Map();
@@ -30,11 +31,16 @@ export function inspectAiCuratedInput(engineInput) {
       const score = (item) => {
         let s = 0;
         const isPriceComp = Boolean(item.review.priceComparison || isPriceComparisonText(item.text, item.review.roles));
-        if (isPriceComp) s += 100;
-        if (item.review.roles.includes('price') && item.review.roles.includes('purchase')) s += 40;
-        if (item.review.emotionHook || detectEmotionHook(item.text).isEmotionHook) s += 30;
+        const isAnchor = isPriceQuestionOrAnchorText(item.text);
+        const isRoutine = isRoutineParameterText(item.text);
+        if (isPriceComp) s += 120;
+        if (isAnchor) s += 90;
+        if (item.review.roles.includes('price') && item.review.roles.includes('purchase')) s += 45;
+        if (item.review.emotionHook || detectEmotionHook(item.text).isEmotionHook) s += 55;
+        if (item.review.roles.includes('pain')) s += 40;
         if (Number.isFinite(item.review.acousticBoost)) s += item.review.acousticBoost;
         if (isPriceComp && (item.review.highVolume || item.review.fastSpeechRate || item.review.emotionHook)) s += 20;
+        if (isRoutine) s -= 60;
         return s;
       };
       const diff = score(b) - score(a);
