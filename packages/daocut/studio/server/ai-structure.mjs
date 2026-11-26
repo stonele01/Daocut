@@ -38,8 +38,8 @@ export function aiStructurePrompt(version = AI_STRUCTURE_VERSION) {
   throw Error('不支持的 AI 拼结构请求版本');
 }
 
-export function createAiStructureRequest(input, { previous = [], version = AI_STRUCTURE_VERSION, openingIds, feedback = [], targetVariants, targetCounts } = {}) {
-  if (isFlexibleVersion(version)) return createAiPricedRequest(flexibleInput(input, version), { previous, openingIds, feedback });
+export function createAiStructureRequest(input, { previous = [], version = AI_STRUCTURE_VERSION, openingIds, feedback = [], targetVariants, targetCounts, previousPrices } = {}) {
+  if (isFlexibleVersion(version)) return createAiPricedRequest(flexibleInput(input, version), { previous, openingIds, feedback, ...(previousPrices ? { previousPrices } : {}) });
   if (version === AI_STRUCTURE_PRICED_VERSION) return createAiPricedRequest(input, { previous, openingIds, feedback });
   if (version === AI_STRUCTURE_REQUIRED_VERSION) return createAiRequiredRequest(input, { previous, openingIds, feedback });
   if (version === AI_STRUCTURE_CURATED_VERSION) return createAiCuratedRequest(input, { previous, openingIds, feedback });

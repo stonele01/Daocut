@@ -1,5 +1,32 @@
 # Daocut 当前交接
 
+## 2026-11-26 开箱默认豆包 ASR 2.0 满血增强与「共享第 1 刀钩子、钩子后主体物理互斥」收口（`feat/whole-live-pipeline-0.2.91`，基线 `78f8889`，包版本保持 `0.2.94`）
+
+- **改动范围与约束遵守**：未构建 Windows NSIS `.exe`、未修改版本号（`packages/daocut/package.json` 与 `apps/desktop/package.json` 仍为 `0.2.94`）、未推送、未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`G:\直播片段\` / `G:\DaocutRecovery\` 原文件及 `.fix286` / `.fix278` / `.p29`。
+- **2 项收口硬规则落地清单**：
+  1. **软件开箱默认直通豆包 ASR 2.0 满血增强模式（含权限不足自动降级保护）**（`packages/daocut/studio/server/providers/doubao.mjs`、`keys.mjs`、`providers/index.mjs`、`get.mjs`、`product-transcription.mjs`、`desktop-analysis-services.mjs`、`project-backup-rebind.mjs`、`source-move.mjs`、`studio/ui/src/components/settings/ProvidersSection.tsx`、`apps/company-service/src/company-data.mjs`、`apps/company-service/public/app.js`）：
+     - 未显式指定 `'flash'` 时默认启用 `'standard'`（`volc.seedasr.auc`），并默认全部开启 `enable_speaker_info: true`、`enable_emotion_detection: true`、`show_volume: true`、`show_speech_rate: true`、`enable_itn: true`、`enable_punc: true` 及硬锁 `enable_ddc: false`。
+     - `resolveDoubaoAsrConfig` 保留已解析 `flashEndpoint` 避免二次解析覆盖；`desktop-analysis-services.mjs` 在公司后台未显式保存设置（`updatedAt == null`）时遵循本地显式配置或新默认 2.0；`project-backup-rebind.mjs` 与 `source-move.mjs` 同时兼容 `volc.bigasr.auc_turbo` 与 `volc.seedasr.auc` 分段身份校验。
+     - Level-1 可选扩展预受理降级之后新增 Level-2 权限拒绝兜底：仅当 `volc.seedasr.auc` 基础提交仍被明确拒绝权限（HTTP `403` 或状态码 `45000010` / `45000030`）时单次回退至 `runFlash` 基础模式（标记 `degradedToFlash: true`），严禁对 `401` / `402` / `429` / `5xx` 或已受理 `20000000` 重试。
+  2. **代码级「共享第 1 刀钩子、钩子后主体物理排他互斥」硬门禁**（`packages/daocut/studio/server/structure-composition.mjs`、`ai-structure-order.mjs`、`ai-structure-priced.mjs`、`ai-structure.mjs`、`ai-structure-plans.mjs`、`prompts/03-compose-structure-v12.txt`）：
+     - 新增纯函数 `computePostHookOverlap`、`buildSiblingExclusionPool` 与 `validateSiblingVariantExclusion`：
+       - **物理冷却屏蔽池**：候选 `>= 20` 的商品在单开头连续生成第 2、3 条变体时，将前序变体钩子后的 `core` / `pain` / `trust` / `purchase` 单元及 `requires` 闭合依赖物理移出 `body.units`（定价审计单元保留并标注 `cooldownExcludedFromPlans: true`；全品仅唯一 `<= 3.0s` 现价锚点及其 `requires` 前置链豁免）；防死锁守卫统一按 `excludedSet U dependentExcludedSet` 反查可达性，且 `unusedPurchaseIds` 同步排除已冷却的中段逼单避免误判或无单可收尾。
+       - **硬拦截门禁**：剥离第 1 刀共享钩子后拦截 `AI_VARIANT_SUBSET_DUPLICATE`（严格子集或连续 3 刀及以上一致）、`AI_VARIANT_OVERLAP_EXCEEDED`（`>= 20` 候选 `> 20%`、`< 20` 候选 `> 30%`）、`AI_VARIANT_CLOSING_DUPLICATE`（仍有未冷却可用结尾 `purchase` 时复用同结尾）与 `AI_VARIANT_SIBLING_POOL_CONFLICT`（使用冷却池主体碎片）；`ai-structure-plans.mjs` 在 `v12` 本地生成、自动细修轮次及共享端 `importPublishedVariants` 均透传 `previousPrices` 保证公私重放哈希一致。
+- **Codex MCP 只读审查结果（`cwd: D:\CodexWork\Daocut\.feat-0291`, `model: "gpt-5.6-sol"`, `sandbox: "read-only"`）**：
+  - **Chunk 1（豆包 2.0 默认直通与双层降级/备份兼容）**：**`PASS`**（0 项问题）。
+  - **Chunk 2（同钩互斥池与重合度硬门禁）**：初审及首次复核指出 `unusedPurchaseIds` 未排除已冷却中段 `purchase` 及 `core`/`primary`/`purchase` 防死锁守卫仅遍历 `excludedSet` 而未覆盖 `dependentExcludedSet` 2 项 P1 与 3 项回归用例边界（P2）；全部修复后终审返回 **`PASS`**（0 项遗留问题）。
+- **验证与单测结果（隔离 `.tmp/`，已清空 `OPENFILM_*` 与 `DAOCUT_COMPANY_*`）**：
+  - `git diff --check`、`npx pnpm@9.15.9 typecheck`、`npx pnpm@9.15.9 build` 全部退出码 `0`。
+  - 12 组服务端测试套件（`upgrade-0294.test.mjs`、`providers/doubao.test.mjs`、`providers/doubao-standard.test.mjs`、`providers/doubao-receipts.test.mjs`、`ai-structure.test.mjs`、`ai-structure-plans.test.mjs`、`ai-structure-v8.test.mjs`、`ai-structure-v9.test.mjs`、`ai-structure-v10.test.mjs`、`product-transcription-segments.test.mjs`、`product-transcription-recovery.test.mjs`、`project-backup.test.mjs`）：**110/110 执行通过、0 失败**（1 项既有 Windows 符号链接跳过）；注：`source-move.test.mjs` 第 128 行存在 1 项早于本轮的 `ASR_BOUNDARY_REVIEW` 既有历史基线失败（`transcription-seams.mjs` 已改为自动接缝衔接）。
+  - `apps/company-service` 测试（`DAOCUT_COMPANY_TEST_ROOT` 隔离）：**47/47 通过、0 失败**。
+- **双品 `11.23` 真实素材端到端复跑与保留成片/草稿（`.tmp/e2e-real-1123/`，本次同步覆盖导出）**：
+  - 注：当前 shell 环境无在线 `DOUBAO_ASR_API_KEY`，沿用 `11.23` 实录本地 `whole-asr-result.json` + FFmpeg RMS 音量与语速估算（`全羊毛马甲` 注入场控 `spk_crew` 标识，**`offscreen_assistant = 0`**；`双仓眼部精华` 无真实声纹标签，仅主讲候选 90 条），调用真实 DeepSeek 与真实 FFmpeg `lightweight-visual-tags` 全量提帧。另实事求是说明：当前仓内实现具备 `offscreen_assistant` 说话人拦截与 `lightweight-visual-tags.mjs` 灰度景别/连续度标签，尚无专门的“主播低头看手机”人脸视线分类器。
+  - **《全羊毛马甲》**（37 候选，钩子 `a2d8bfa1`）：产出 `2 primary-plus-secondary + 1 secondary-multi`，3 条结尾逼单均不重复（`020f4bf5` / `96cdef9e` / `c883e6e7`），**钩子后两两重合率 `postHookOverlap` = `1v2: 0.0%`、`1v3: 0.0%`、`2v3: 19.4%`**（全部 `<= 20%`，0 子集、0 连续 3 刀雷同、`zeroAssistantVerified: true`）。
+  - **《双仓眼部精华》**（90 候选，钩子 `b3067a07`）：产出 `2 primary-plus-secondary + 1 secondary-multi`，混合 `hasIntro`（`true / false / true`）与 3 条不同结尾逼单（`856e9a0f` / `112c0edf` / `82982aeb`），**钩子后两两重合率 `postHookOverlap` = `1v2: 0.0%`、`1v3: 0.0%`、`2v3: 0.0%`**。
+  - 已覆盖输出 6 条 `912x1920`（`h264_mf` + `aac`）1.3 倍速 `.mp4` 至 `.tmp/e2e-real-1123/preview-videos/` 及合并剪映草稿至 `.tmp/e2e-real-1123/preview-jianying/全羊毛马甲一钩三变合并验收`（2 处精确 `5,000,000 us` 间隔、0 字幕越界）。
+
+---
+
 ## 2026-11-26 剪辑颗粒度物理裁切精修与竖屏硬件编码修复（`feat/whole-live-pipeline-0.2.91`，基线 `a461dae`，包版本保持 `0.2.94`）
 
 - **改动范围与约束遵守**：未构建 Windows NSIS `.exe`、未修改版本号（仍为 `0.2.94`）、未推送、未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`G:\直播片段\` / `G:\DaocutRecovery\` 原文件及 `.fix286` / `.fix278` / `.p29`。

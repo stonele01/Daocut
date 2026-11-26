@@ -7,7 +7,7 @@ import { inside, readable } from './files.mjs';
 import { parseVtt, transcriptPath } from './transcripts.mjs';
 import { AUDIO_SEGMENT_POLICY, planAudioSegments, mergeAudioTranscript, validateTranscriptCues } from './transcription-segments.mjs';
 import { resolveSharedMedia, sharedMediaManifest } from './shared-media.mjs';
-import doubao, { doubaoResult } from './providers/doubao.mjs';
+import doubao, { DOUBAO_FLASH_MODEL, DOUBAO_STANDARD_MODEL, doubaoResult } from './providers/doubao.mjs';
 import { probe } from './derived.mjs';
 import { readReviewedTranscript, readCompletedSegmentTranscript } from './transcript-review.mjs';
 
@@ -339,7 +339,7 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
 async function transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, productNames, audioPolicy, onProgress }) {
   const plan = planAudioSegments(source.durationMs, audioPolicy);
   const resolvedFormat = audioFormat ?? (readAudio === extractAudio ? 'mp3' : undefined);
-  const modelTag = asrConfig?.mode === 'standard' && asrConfig?.model ? asrConfig.model : 'volc.bigasr.auc_turbo';
+  const modelTag = asrConfig?.mode === 'flash' ? (asrConfig.model || DOUBAO_FLASH_MODEL) : (asrConfig?.model || DOUBAO_STANDARD_MODEL);
   const identity = digest(JSON.stringify({ sourceId: source.id, assetPath: source.assetPath, fingerprint: loc.fingerprint, durationMs: source.durationMs, plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model: modelTag, audio: 'mp3-16k-mono-32k' }));
   const manifestPath = `${loc.path}.segments.json`;
   let manifest;

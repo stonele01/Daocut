@@ -16,7 +16,7 @@ export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSetting
     // Same key precedence/off semantics as Providers, without readSettings' permission changes.
     settings = { ...settings, keys: settings.keys ?? {}, off: settings.off ?? [] };
     const companySettings = typeof getCompanyAsrSettings === 'function' ? await getCompanyAsrSettings().catch(() => null) : null;
-    const useCompany = companySettings && (companySettings.updatedAt || companySettings.doubaoAsrMode === 'standard');
+    const useCompany = Boolean(companySettings && companySettings.updatedAt);
     const asrConfig = resolveDoubaoAsrConfig(useCompany
       ? {
         mode: companySettings.doubaoAsrMode,

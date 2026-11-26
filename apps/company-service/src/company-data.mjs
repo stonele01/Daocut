@@ -258,15 +258,15 @@ export function createCompanyData(db, { now = Date.now } = {}) {
   function getSettings() {
     const rows = db.prepare('SELECT key, value, updatedAt FROM company_settings').all();
     const map = Object.fromEntries(rows.map((row) => [row.key, row]));
-    const mode = map.doubaoAsrMode?.value === 'standard' ? 'standard' : 'flash';
+    const mode = map.doubaoAsrMode?.value === 'flash' ? 'flash' : 'standard';
     const rawId = typeof map.doubaoAsrResourceId?.value === 'string' ? map.doubaoAsrResourceId.value : '';
-    const enableEmotion = map.doubaoAsrEnableEmotion?.value === 'true';
+    const enableEmotion = map.doubaoAsrEnableEmotion ? map.doubaoAsrEnableEmotion.value === 'true' : mode === 'standard';
     const hotwords = typeof map.doubaoAsrHotwords?.value === 'string' ? map.doubaoAsrHotwords.value : '';
     const updatedAt = rows.map((row) => row.updatedAt).filter(Boolean).sort().at(-1) || null;
     return {
       doubaoAsrMode: mode,
       doubaoAsrResourceId: rawId,
-      ...(enableEmotion ? { doubaoAsrEnableEmotion: true } : {}),
+      doubaoAsrEnableEmotion: enableEmotion,
       ...(hotwords ? { doubaoAsrHotwords: hotwords } : {}),
       updatedAt,
     };

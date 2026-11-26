@@ -7,7 +7,7 @@ const audio = Buffer.from('synthetic isolated audio');
 const credential = 'synthetic-provider-secret';
 const responseBody = () => ({ audio_info: { duration: 2500 }, result: { text: '合成一句。', utterances: [{ text: '合成一句。', start_time: 200, end_time: 1800, words: [{ text: '合成一句', start_time: 200, end_time: 1800 }] }] } });
 const context = onResponse => ({ key: credential, root: '/synthetic', signal: new AbortController().signal, read: async () => audio, say: () => {}, ...(onResponse ? { onResponse } : {}) });
-const run = onResponse => doubao.run('asr', { src: 'assets/synthetic.mp4', requestId }, context(onResponse));
+const run = onResponse => doubao.run('asr', { src: 'assets/synthetic.mp4', requestId, asrConfig: { mode: 'flash' } }, context(onResponse));
 const reply = (body, status = 200, serviceStatus = '20000000') => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'X-Api-Status-Code': serviceStatus } });
 
 test('successful raw response is awaited before parsed transcript is returned and carries no request secrets', async t => {

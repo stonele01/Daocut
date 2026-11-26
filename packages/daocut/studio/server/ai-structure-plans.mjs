@@ -11,7 +11,7 @@ import { AI_STRUCTURE_ORDER_VERSION, inspectAiOrderInput, getAiOrderCoverage, va
 import { AI_STRUCTURE_VARIANTS_VERSION, inspectAiVariantsInput, getAiVariantsCoverage, planAiVariantBatches } from './ai-structure-variants.mjs';
 import { AI_STRUCTURE_CURATED_VERSION, inspectAiCuratedInput, getAiCuratedCoverage } from './ai-structure-curated.mjs';
 import { AI_STRUCTURE_REQUIRED_VERSION, inspectAiRequiredInput, getAiRequiredCoverage } from './ai-structure-required.mjs';
-import { FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
+import { EDITOR_GRADE_VERSION, FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
 import { isPartialRecovery, recoverDeepSeekTextResponse } from './text-structure.mjs';
 import { AI_STRUCTURE_VERSION, AI_STRUCTURE_VERSIONS, PREVIOUS_AI_STRUCTURE_VERSION, aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 
@@ -33,6 +33,13 @@ function canRecoverReply(round) {
 }
 const OPENING_BATCH_ATTEMPTS = 2;
 const PRICE_AUDIT_FEEDBACK_CODES = new Set(['AI_PRICE_AUDIT_INCOMPLETE', 'AI_PRICE_REPLACEMENT_EVIDENCE']);
+const SIBLING_REFINEMENT_CODES = new Set([
+  'AI_VARIANT_SUBSET_DUPLICATE',
+  'AI_VARIANT_OVERLAP_EXCEEDED',
+  'AI_VARIANT_SIBLING_POOL_CONFLICT',
+  'AI_VARIANT_CLOSING_DUPLICATE',
+  'AI_FISSION_QUOTA_MISMATCH',
+]);
 const isPriced = version => isFlexibleVersion(version) || version === AI_STRUCTURE_PRICED_VERSION;
 const isCurated = m => isPriced(m.version) || [AI_STRUCTURE_CURATED_VERSION, AI_STRUCTURE_REQUIRED_VERSION].includes(m.version);
 const isVariants = m => m.version === AI_STRUCTURE_VARIANTS_VERSION || isCurated(m);
@@ -379,8 +386,12 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const budget = isVariants(m) ? variantBudget(m, coverage, await identity(m)) : undefined;
     const openingIds = options?.openingIds ?? (isVariants(m) ? budget.batches[0]?.openingIds : coverage?.remainingIds.slice(0, OPENING_BATCH_SIZE));
     const feedback = options?.feedback ?? (m.version === AI_STRUCTURE_ORDER_VERSION ? m.saved?.rounds.at(-1)?.result?.issues ?? [] : []);
+    const priorSequences = previousFor(m);
+    const previousPrices = m.version === EDITOR_GRADE_VERSION && priorSequences.length
+      ? options?.previousPrices ?? [...(m.saved?.rounds ?? [])].reverse().find(r => Array.isArray(r?.result?.prices) && r.result.prices.length)?.result?.prices
+      : undefined;
     let request, lookupOnly = false;
-    try { request = createAiStructureRequest(m.input, { previous: previousFor(m), version: m.version, openingIds, feedback }); }
+    try { request = createAiStructureRequest(m.input, { previous: priorSequences, version: m.version, openingIds, feedback, ...(previousPrices ? { previousPrices } : {}) }); }
     catch (error) {
       if (options?.lookupOnly !== true || error.code !== 'AI_STRUCTURE_INPUT_TOO_LARGE' || !error.lookupRequest) throw error;
       request = error.lookupRequest; lookupOnly = true;
@@ -482,11 +493,14 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
       // batch size. Older results contain no usage metadata, so match each
       // possible contiguous next group against its saved input hash.
       const choices = [];
-      const add = (openingIds, passNumber, correction = false, feedback = [], prior = previousFor(m), insertAfter) => {
+      const add = (openingIds, passNumber, correction = false, feedback = [], prior = previousFor(m), insertAfter, previousPrices) => {
+        const resolvedPrices = previousPrices ?? (m.version === EDITOR_GRADE_VERSION && prior.length
+          ? [...(m.saved?.rounds ?? [])].reverse().find(r => Array.isArray(r?.result?.prices) && r.result.prices.length)?.result?.prices
+          : undefined);
         let request;
-        try { request = createAiStructureRequest(m.input, { previous: prior, version: m.version, openingIds, feedback }); }
+        try { request = createAiStructureRequest(m.input, { previous: prior, version: m.version, openingIds, feedback, ...(resolvedPrices ? { previousPrices: resolvedPrices } : {}) }); }
         catch (error) { if (error.code === 'AI_STRUCTURE_INPUT_TOO_LARGE') return false; throw error; }
-        choices.push({ request, passNumber, correction, insertAfter, dataHash: sharedHash(roundIdentity(m, request, passNumber, correction)) });
+        choices.push({ request, passNumber, correction, insertAfter, previousPrices: resolvedPrices, dataHash: sharedHash(roundIdentity(m, request, passNumber, correction)) });
         return true;
       };
       // An older client may already have skipped corrections and imported later
@@ -496,8 +510,15 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         if (round.status !== 'complete' || round.correction === true) continue;
         const prior = [...(m.seed?.sequences ?? []), ...previous({ rounds: m.saved.rounds.slice(0, index + 1) })];
         const missing = new Set(getAiVariantsCoverage(m.input, prior, { targetVariants: 1 }).remainingIds);
-        const targets = (round.openingIds ?? []).filter(id => missing.has(id));
-        if (targets.length) add(targets, round.passNumber, true, round.result?.issues ?? [], prior, index);
+        const refinementIds = m.version === EDITOR_GRADE_VERSION
+          ? new Set((round.result?.issues ?? []).filter(i => SIBLING_REFINEMENT_CODES.has(i.code) && i.openingId).map(i => i.openingId))
+          : new Set();
+        const pricedCov = refinementIds.size
+          ? new Map(getAiPricedCoverage(m.input, prior, { openingIds: round.openingIds }).perOpening.map(item => [item.openingId, item]))
+          : null;
+        const targets = (round.openingIds ?? []).filter(id => missing.has(id)
+          || (refinementIds.has(id) && (pricedCov?.get(id)?.distinctCount ?? 0) < MAX_OPENING_VARIANTS));
+        if (targets.length) add(targets, round.passNumber, true, round.result?.issues ?? [], prior, index, m.version === EDITOR_GRADE_VERSION ? round.result?.prices : undefined);
       }
       const remaining = requestCoverage(m).remainingIds;
       const passNumber = m.saved?.pass ? m.saved.pass.number + (finished(m) ? 1 : 0) : 1;
@@ -510,7 +531,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         if (!Array.isArray(feedback)) continue;
         for (const choice of baseChoices) {
           const body = JSON.parse(choice.request.input);
-          add(body.openingIds, choice.passNumber, choice.correction, feedback, body.previous, choice.insertAfter);
+          add(body.openingIds, choice.passNumber, choice.correction, feedback, body.previous, choice.insertAfter, choice.previousPrices);
         }
       }
       let match;
@@ -734,9 +755,19 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         if (!group?.length) break;
         for (let attempt = 0; attempt < OPENING_BATCH_ATTEMPTS; attempt++) {
           // A successful pass may add zero, one or many variants for a seeded
-          // opening. Only a never-covered opening receives one coverage retry.
+          // opening. Only a never-covered opening receives one coverage retry,
+          // plus v12 sibling-refinement retries when fewer than 3 distinct plans succeeded.
+          const currentCov = orderCoverage(m);
+          const covById = new Map(currentCov.perOpening.map(item => [item.openingId, item]));
           const uncovered = new Set(getAiVariantsCoverage(m.input, previousFor(m), { targetVariants: 1 }).remainingIds);
-          const targets = attempt === 0 ? group : group.filter(id => initiallyUncovered.has(id) && uncovered.has(id));
+          const prevIssues = m.saved.rounds.at(-1)?.result?.issues ?? [];
+          const refinementIds = m.version === EDITOR_GRADE_VERSION
+            ? new Set(prevIssues.filter(i => SIBLING_REFINEMENT_CODES.has(i.code) && i.openingId).map(i => i.openingId))
+            : new Set();
+          const targets = attempt === 0
+            ? group
+            : group.filter(id => (initiallyUncovered.has(id) && uncovered.has(id))
+              || (refinementIds.has(id) && (covById.get(id)?.distinctCount ?? 0) < MAX_OPENING_VARIANTS));
           if (!targets.length) break;
           if (requestCount >= requestLimit) throw new Error('本次确认的请求次数已用完，已保存返回；剩余开头可继续补充');
           let round = firstRound; firstRound = undefined;

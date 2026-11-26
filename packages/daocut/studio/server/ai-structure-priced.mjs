@@ -3,6 +3,13 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { inspectAiRequiredInput, createAiRequiredRequest } from './ai-structure-required.mjs';
 import { AI_STRUCTURE_VARIANTS_VERSION, validateAiStructureVariants, getAiVariantsCoverage } from './ai-structure-variants.mjs';
+import {
+  buildSiblingExclusionPool,
+  validateSiblingVariantExclusion,
+  SIBLING_SUFFICIENT_CANDIDATES,
+  SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL,
+  SIBLING_MAX_POST_HOOK_OVERLAP_SHORT,
+} from './structure-composition.mjs';
 import { classifyCoreTiers, isPriceComparisonText } from './speech-granularity.mjs';
 
 export const AI_STRUCTURE_PRICED_VERSION = 'ai-structure-plans-v8';
@@ -65,6 +72,11 @@ export function createAiPricedRequest(input, options = {}) {
     body.rules.dedupOverlappingAudio = true;
   }
   if (input.engineInput.editorGradeRules) {
+    const inspected = inspectAiPricedInput(input.engineInput);
+    const eligibleItems = inspected.reviewItems.filter(item => !item.issues.length);
+    const maxPostHookOverlap = eligibleItems.length >= SIBLING_SUFFICIENT_CANDIDATES
+      ? SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL
+      : SIBLING_MAX_POST_HOOK_OVERLAP_SHORT;
     Object.assign(body.rules, {
       requiredRoles: ['core'],
       optionalIntro: true,
@@ -74,6 +86,10 @@ export function createAiPricedRequest(input, options = {}) {
       fissionRatio: { primaryPlusSecondary: 2, secondaryMulti: 1 },
       minDurationMs: 20000,
       minSourceDurationMs: 26000,
+      siblingMutualExclusion: true,
+      maxPostHookOverlap,
+      forbidSubsetDuplicate: true,
+      preferDistinctClosingPurchase: true,
     });
   }
   const coreTiers = input.engineInput.editorGradeRules ? classifyCoreTiers(input.engineInput.candidates) : null;
@@ -96,6 +112,56 @@ export function createAiPricedRequest(input, options = {}) {
       cueRange: candidate.cueRange,
     };
   });
+  if (input.engineInput.editorGradeRules) {
+    const inspected = inspectAiPricedInput(input.engineInput);
+    const eligibleItems = inspected.reviewItems.filter(item => !item.issues.length);
+    const eligibleById = new Map(eligibleItems.map(item => [item.candidateId, item]));
+    const coreIdSet = new Set(eligibleItems.filter(item => item.review.roles.includes('core')).map(item => item.candidateId));
+    const singleTarget = body.openingIds.length === 1 ? body.openingIds[0] : null;
+    const siblingExclusion = {};
+    for (const openingId of body.openingIds) {
+      const priorForOpening = (body.previous ?? []).filter(seq => Array.isArray(seq) && seq[0] === openingId);
+      if (!priorForOpening.length) continue;
+      const fissionBucket = { primary: 0, secondary: 0 };
+      for (const seq of priorForOpening) {
+        const hasPrimary = seq.some(id => coreIdSet.has(id) && coreTiers?.get(id) === 'primary');
+        fissionBucket[hasPrimary ? 'primary' : 'secondary'] += 1;
+      }
+      const priorPrices = options.previousPrices instanceof Map
+        ? options.previousPrices
+        : Array.isArray(options.previousPrices) && options.previousPrices.length
+          ? new Map(options.previousPrices.filter(p => p && typeof p.id === 'string').map(p => [p.id, p]))
+          : null;
+      const pool = buildSiblingExclusionPool({
+        openingId,
+        previousSequences: priorForOpening,
+        eligibleItems,
+        candidatesById: candidates,
+        prices: priorPrices,
+        coreTiers,
+        fissionBucket,
+      });
+      const physicallyFiltered = Boolean(singleTarget === openingId && pool.physicalExclusionActive);
+      if (physicallyFiltered) {
+        const blockedSet = new Set([...pool.excludedIds, ...pool.dependentExcludedIds]);
+        body.units = body.units.flatMap(unit => {
+          if (!blockedSet.has(unit.id) || unit.id === openingId) return [unit];
+          const item = eligibleById.get(unit.id);
+          const isPriceAuditUnit = unit.roles.includes('price') || Boolean(item?.tags?.includes('价格机制'));
+          if (isPriceAuditUnit) return [{ ...unit, cooldownExcludedFromPlans: true }];
+          return [];
+        });
+      }
+      siblingExclusion[openingId] = {
+        excludedIds: [...pool.excludedIds, ...pool.dependentExcludedIds],
+        usedClosingPurchaseIds: pool.usedClosingPurchaseIds,
+        exemptPriceAnchorId: pool.exemptPriceAnchorId,
+        maxPostHookOverlap: pool.maxPostHookOverlap,
+        physicallyFiltered,
+      };
+    }
+    if (Object.keys(siblingExclusion).length) body.siblingExclusion = siblingExclusion;
+  }
   // Price changes and their conditions may be outside an isolated candidate.
   // Supply the whole selected lecture, with original cue IDs, before variable targets.
   const { units, rules, ...variable } = body;
@@ -284,13 +350,18 @@ export function validateAiPricedResponse(input, value, options = {}) {
   const hasMultiCorePlan = editorGrade && [...(options.previous ?? []), ...checked.sequences].some(seq => Array.isArray(seq) && seq.filter(id => coreIdSet.has(id)).length >= 2);
   const enforceSecondaryCap = enforceFissionRatio && (hasExplicitCoreTiers || hasMultiCorePlan);
   const fissionCounts = new Map();
-  if (enforceFissionRatio) {
+  const siblingsByOpening = new Map();
+  if (editorGrade) {
     for (const seq of options.previous ?? []) {
       if (!Array.isArray(seq) || !seq.length) continue;
-      const bucket = fissionCounts.get(seq[0]) ?? { primary: 0, secondary: 0 };
-      const hasPrimary = seq.some(id => coreTiers.get(id) === 'primary');
-      bucket[hasPrimary ? 'primary' : 'secondary'] += 1;
-      fissionCounts.set(seq[0], bucket);
+      if (!siblingsByOpening.has(seq[0])) siblingsByOpening.set(seq[0], []);
+      siblingsByOpening.get(seq[0]).push(seq);
+      if (enforceFissionRatio) {
+        const bucket = fissionCounts.get(seq[0]) ?? { primary: 0, secondary: 0 };
+        const hasPrimary = seq.some(id => coreTiers.get(id) === 'primary');
+        bucket[hasPrimary ? 'primary' : 'secondary'] += 1;
+        fissionCounts.set(seq[0], bucket);
+      }
     }
   }
   for (const [index, sequence] of checked.sequences.entries()) {
@@ -325,8 +396,8 @@ export function validateAiPricedResponse(input, value, options = {}) {
       const secondaryCoreIds = [...new Set(sequence.filter(id => coreIdSet.has(id) && coreTiers.get(id) === 'secondary'))];
       const hasPrimary = primaryCoreIds.length > 0;
       const fissionRole = hasPrimary ? 'primary-plus-secondary' : 'secondary-multi';
+      const bucket = fissionCounts.get(sequence[0]) ?? { primary: 0, secondary: 0 };
       if (enforceFissionRatio) {
-        const bucket = fissionCounts.get(sequence[0]) ?? { primary: 0, secondary: 0 };
         if (enforceSecondaryCap && fissionRole === 'primary-plus-secondary' && secondaryCoreIds.length < 1) {
           reject('AI_FISSION_QUOTA_MISMATCH', '「主要卖点+补充次要卖点」路线须至少包含1个次要卖点（不能仅用单一主卖点）。'); continue;
         }
@@ -339,9 +410,26 @@ export function validateAiPricedResponse(input, value, options = {}) {
         if (enforceSecondaryCap && fissionRole === 'secondary-multi' && bucket.secondary >= 1) {
           reject('AI_FISSION_QUOTA_MISMATCH', '同一好钩子裂变的3条方案中至多1条为「多维次要卖点变阵」，其余方案请围绕「主要卖点+补充次要卖点」展开。'); continue;
         }
+      }
+      const sibCheck = validateSiblingVariantExclusion({
+        sequence,
+        priorSiblings: siblingsByOpening.get(sequence[0]) ?? [],
+        eligibleItems: eligible,
+        candidatesById: units,
+        prices,
+        coreTiers,
+        fissionBucket: bucket,
+      });
+      if (!sibCheck.ok) {
+        reject(sibCheck.code, sibCheck.message);
+        continue;
+      }
+      if (enforceFissionRatio) {
         bucket[hasPrimary ? 'primary' : 'secondary'] += 1;
         fissionCounts.set(sequence[0], bucket);
       }
+      if (!siblingsByOpening.has(sequence[0])) siblingsByOpening.set(sequence[0], []);
+      siblingsByOpening.get(sequence[0]).push(sequence);
       const hasIntro = sequence.some(id => checked.reviews.get(id)?.review.roles.includes('intro'));
       const priceEarly = sequence.slice(0, 2).some(id => prices.get(id)?.kind === 'current' || isPriceComparisonText(units.get(id)?.text, checked.reviews.get(id)?.review.roles));
       const pricePushMatched = sequence.some((id, idx) => idx > 0 && checked.reviews.get(id)?.review.roles.includes('purchase') && (prices.has(sequence[idx - 1]) || checked.reviews.get(sequence[idx - 1])?.review.roles.includes('price')));
@@ -352,6 +440,7 @@ export function validateAiPricedResponse(input, value, options = {}) {
       });
       editorMeta = {
         hasIntro, priceEarly, pricePushMatched, bodyChronological: true, fissionRole,
+        ...(sibCheck.maxOverlap !== undefined ? { postHookMaxOverlap: Number(sibCheck.maxOverlap.toFixed(4)) } : {}),
         ...(openingAcousticBoost > 0 ? { acousticHookBoost: openingAcousticBoost } : {}),
         ...(climaxPurchasePush ? { climaxPurchasePush: true } : {}),
       };

@@ -81,21 +81,25 @@ function abilityPhrase(verbs: readonly ProviderVerb[], t: (key: string) => strin
   return words.length > 1 ? `${words.slice(0, -1).join(', ')} ${t('settings.providers.and')} ${words.at(-1)}` : words[0] ?? '';
 }
 
-/** Compact collapsible Doubao ASR 2.0 options (flash/standard, emotion detection, hotwords). */
+/** Compact collapsible Doubao ASR 2.0 options (standard 2.0 default / flash fallback, emotion/speaker/volume/rate detection, hotwords). */
 function DoubaoAsrOptionsPanel({ hook }: { hook: ProvidersHook }) {
   const opts = hook.state?.asrOptions;
   const [open, setOpen] = React.useState(false);
-  const [mode, setMode] = React.useState<'flash' | 'standard'>(opts?.doubaoMode === 'standard' ? 'standard' : 'flash');
+  const initialMode: 'flash' | 'standard' = opts?.doubaoMode === 'flash' ? 'flash' : 'standard';
+  const [mode, setMode] = React.useState<'flash' | 'standard'>(initialMode);
   const [resourceId, setResourceId] = React.useState(opts?.doubaoResourceId ?? '');
-  const [enableEmotion, setEnableEmotion] = React.useState(Boolean(opts?.doubaoEnableEmotion));
+  const [enableEmotion, setEnableEmotion] = React.useState(
+    typeof opts?.doubaoEnableEmotion === 'boolean' ? opts.doubaoEnableEmotion : initialMode === 'standard',
+  );
   const [hotwords, setHotwords] = React.useState(opts?.doubaoHotwords ?? '');
   const [savedTip, setSavedTip] = React.useState(false);
 
   React.useEffect(() => {
     if (!opts) return;
-    setMode(opts.doubaoMode === 'standard' ? 'standard' : 'flash');
+    const nextMode: 'flash' | 'standard' = opts.doubaoMode === 'flash' ? 'flash' : 'standard';
+    setMode(nextMode);
     setResourceId(opts.doubaoResourceId ?? '');
-    setEnableEmotion(Boolean(opts.doubaoEnableEmotion));
+    setEnableEmotion(typeof opts.doubaoEnableEmotion === 'boolean' ? opts.doubaoEnableEmotion : nextMode === 'standard');
     setHotwords(opts.doubaoHotwords ?? '');
   }, [opts]);
 
@@ -138,8 +142,8 @@ function DoubaoAsrOptionsPanel({ hook }: { hook: ProvidersHook }) {
               label="豆包服务模式"
               value={mode}
               options={[
-                { value: 'flash', label: '极速版（默认）' },
-                { value: 'standard', label: '标准版 2.0' },
+                { value: 'standard', label: '标准版 2.0（默认）' },
+                { value: 'flash', label: '极速版' },
               ]}
               onChange={onModeChange}
             />
@@ -156,10 +160,10 @@ function DoubaoAsrOptionsPanel({ hook }: { hook: ProvidersHook }) {
           </div>
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-[13.5px] text-[var(--text)]">情绪与副语言识别</div>
-              <div className="text-[12.5px] text-[var(--text-faint)]">标准版 2.0 透传 emotion/events，辅助挑出高情绪钩子</div>
+              <div className="text-[13.5px] text-[var(--text)]">声纹分离与情绪/语速/音量增强</div>
+              <div className="text-[12.5px] text-[var(--text-faint)]">标准版 2.0 默认开启主助播分离、emotion/events、语速与音量</div>
             </div>
-            <SettingsSwitch checked={enableEmotion} onChange={setEnableEmotion} label="启用情绪与副语言识别" />
+            <SettingsSwitch checked={enableEmotion} onChange={setEnableEmotion} label="启用声纹分离与情绪/语速/音量增强" />
           </div>
           <div className="flex flex-col gap-1">
             <span className="text-[13px] text-[var(--text-muted)]">上下文热词（逗号或换行分隔）</span>

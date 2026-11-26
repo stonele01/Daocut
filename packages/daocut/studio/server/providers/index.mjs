@@ -120,12 +120,18 @@ async function state() {
       return { id: p.id, name: p.name, verbs: p.verbs, models: p.models ?? {}, keysUrl: p.keysUrl, env: key?.env ?? inEnv?.env ?? p.env, envKey: Boolean(inEnv), source: key?.source ?? null, last4: key ? key.key.slice(-4) : null };
     }),
     ...shownChoices(settings),
-    asrOptions: {
-      doubaoMode: settings.asrOptions?.doubaoMode === 'standard' ? 'standard' : 'flash',
-      doubaoResourceId: settings.asrOptions?.doubaoResourceId ?? '',
-      ...(settings.asrOptions?.doubaoEnableEmotion === true ? { doubaoEnableEmotion: true } : {}),
-      ...(settings.asrOptions?.doubaoHotwords ? { doubaoHotwords: settings.asrOptions.doubaoHotwords } : {}),
-    },
+    asrOptions: (() => {
+      const doubaoMode = settings.asrOptions?.doubaoMode === 'flash' ? 'flash' : 'standard';
+      const doubaoEnableEmotion = typeof settings.asrOptions?.doubaoEnableEmotion === 'boolean'
+        ? settings.asrOptions.doubaoEnableEmotion
+        : doubaoMode === 'standard';
+      return {
+        doubaoMode,
+        doubaoResourceId: settings.asrOptions?.doubaoResourceId ?? '',
+        doubaoEnableEmotion,
+        ...(settings.asrOptions?.doubaoHotwords ? { doubaoHotwords: settings.asrOptions.doubaoHotwords } : {}),
+      };
+    })(),
     custom: settings.custom.map(shownService),
   };
 }
@@ -214,7 +220,7 @@ export async function providersRoute(req, res, parts, { openBrowser }) {
       s.asrOptions = {
         doubaoMode,
         ...(resourceId ? { doubaoResourceId: resourceId } : {}),
-        ...(body.doubaoEnableEmotion === true ? { doubaoEnableEmotion: true } : {}),
+        ...(typeof body.doubaoEnableEmotion === 'boolean' ? { doubaoEnableEmotion: body.doubaoEnableEmotion } : {}),
         ...(doubaoHotwords ? { doubaoHotwords } : {}),
       };
     });

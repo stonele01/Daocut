@@ -301,7 +301,7 @@ export async function runGet(root, verb, given, { via, model, yes = false, ask, 
 
   const spec = VERBS[verb];
   const said = /** @type {string[]} */ ([]);
-  const timeoutSec = verb === 'asr' && provider.id === 'doubao' && settings.asrOptions?.doubaoMode === 'standard' ? 3600 : spec.timeoutSec + 60;
+  const timeoutSec = verb === 'asr' && provider.id === 'doubao' && settings.asrOptions?.doubaoMode !== 'flash' ? 3600 : spec.timeoutSec + 60;
   const clock = deadline(timeoutSec, signal);
   /** @param {Spend} spend */
   const approve = async (spend) => {

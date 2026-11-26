@@ -1,9 +1,16 @@
 /** Whole-speech ordering and opening coverage. No model, project writes or media operations. */
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { inspectAiCompositionInput } from './structure-composition.mjs';
+import {
+  inspectAiCompositionInput,
+  computePostHookOverlap,
+  buildSiblingExclusionPool,
+  validateSiblingVariantExclusion,
+} from './structure-composition.mjs';
 import { isHeadlessNumericQuote, isPriceComparisonText, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
 import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
+
+export { computePostHookOverlap, buildSiblingExclusionPool, validateSiblingVariantExclusion };
 
 export const AI_STRUCTURE_ORDER_VERSION = 'ai-structure-plans-v4';
 // Only the reader of verified historical rows supplies this in-memory set.
@@ -219,6 +226,8 @@ function checkedSequences(input, sequences, inspected) {
   const engine = input.engineInput, scope = engine.scope;
   const byId = new Map((engine.candidates ?? []).map(candidate => [candidate.id, candidate]));
   const reviews = new Map(inspected.reviewItems.map(item => [item.candidateId, item]));
+  const eligibleItems = inspected.reviewItems.filter(item => !item.issues.length);
+  const siblingsByOpening = new Map();
   const plans = [], accepted = [], issues = [], seen = new Set();
   const visual = visualFor(input);
   sequences.forEach((sequence, row) => {
@@ -328,7 +337,26 @@ function checkedSequences(input, sequences, inspected) {
     }
     const id = `ai-${hash([AI_STRUCTURE_ORDER_VERSION, engine.sourceIdentity ?? scope.sourceId, scope.startMs, scope.endMs, SPEED, playback])}`;
     if (seen.has(id)) return;
+    if (engine.editorGradeRules) {
+      const priorSiblings = siblingsByOpening.get(sequence[0]) ?? [];
+      if (priorSiblings.length) {
+        const sibCheck = validateSiblingVariantExclusion({
+          sequence,
+          priorSiblings,
+          eligibleItems,
+          candidatesById: byId,
+        });
+        if (!sibCheck.ok) {
+          reject(sibCheck.code, sibCheck.message);
+          return;
+        }
+      }
+    }
     seen.add(id); clips[0].roles = unique(['hook', ...clips[0].roles]);
+    if (engine.editorGradeRules) {
+      if (!siblingsByOpening.has(sequence[0])) siblingsByOpening.set(sequence[0], []);
+      siblingsByOpening.get(sequence[0]).push([...sequence]);
+    }
     const visualContinuityScore = engine.editorGradeRules ? scorePlanVisualContinuity(clips) : undefined;
     const cleanClips = clips.map(({ visualTag, ...rest }) => rest);
     const coreLabels = Object.fromEntries(cleanClips.flatMap(clip => clip.coreIds.map(coreId => [coreId, clip.text.length > 24 ? `${clip.text.slice(0, 24)}…` : clip.text])));

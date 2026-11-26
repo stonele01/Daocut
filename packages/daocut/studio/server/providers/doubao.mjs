@@ -54,23 +54,28 @@ export function mergeHotwords(...inputs) {
 const resolveOptBool = (explicit, fallback) => typeof explicit === 'boolean' ? explicit : fallback;
 
 /**
- * Resolve Flash vs Standard 2.0 configuration with strict backward compatibility ('flash' default).
+ * Resolve Flash vs Standard 2.0 configuration.
+ * Out-of-the-box defaults to Doubao 2.0 Standard ('volc.seedasr.auc') with full enhanced metadata
+ * (emotion/events, speaker diarization, speech rate, volume, enable_ddc: false, enable_itn: true).
+ * Explicit 'flash' still routes cleanly to the legacy sync endpoint.
  * @param {any} [options]
  */
 export function resolveDoubaoAsrConfig(options = {}) {
-  const mode = options?.mode === 'standard' || options?.doubaoMode === 'standard' || options?.doubaoAsrMode === 'standard'
-    ? 'standard'
-    : 'flash';
+  const explicitFlash = options?.mode === 'flash' || options?.doubaoMode === 'flash' || options?.doubaoAsrMode === 'flash';
+  const mode = explicitFlash ? 'flash' : 'standard';
   const rawId = typeof options?.resourceId === 'string' ? options.resourceId
     : typeof options?.doubaoResourceId === 'string' ? options.doubaoResourceId
     : typeof options?.doubaoAsrResourceId === 'string' ? options.doubaoAsrResourceId
     : '';
   const trimmedId = rawId.trim();
-  const enableEmotion = Boolean(options?.enableEmotion ?? options?.doubaoEnableEmotion ?? options?.doubaoAsrEnableEmotion);
-  const showSpeechRate = resolveOptBool(options?.showSpeechRate ?? options?.doubaoShowSpeechRate ?? options?.doubaoAsrShowSpeechRate, enableEmotion);
-  const showVolume = resolveOptBool(options?.showVolume ?? options?.doubaoShowVolume ?? options?.doubaoAsrShowVolume, enableEmotion);
-  const enableSpeakerInfo = resolveOptBool(options?.enableSpeakerInfo ?? options?.doubaoEnableSpeakerInfo ?? options?.doubaoAsrEnableSpeakerInfo, enableEmotion);
+  const enableEmotion = resolveOptBool(options?.enableEmotion ?? options?.doubaoEnableEmotion ?? options?.doubaoAsrEnableEmotion, mode === 'standard');
+  const showSpeechRate = resolveOptBool(options?.showSpeechRate ?? options?.doubaoShowSpeechRate ?? options?.doubaoAsrShowSpeechRate, mode === 'standard' ? enableEmotion : false);
+  const showVolume = resolveOptBool(options?.showVolume ?? options?.doubaoShowVolume ?? options?.doubaoAsrShowVolume, mode === 'standard' ? enableEmotion : false);
+  const enableSpeakerInfo = resolveOptBool(options?.enableSpeakerInfo ?? options?.doubaoEnableSpeakerInfo ?? options?.doubaoAsrEnableSpeakerInfo, mode === 'standard' ? enableEmotion : false);
   const hotwords = mergeHotwords(options?.hotwords ?? options?.doubaoHotwords ?? options?.doubaoAsrHotwords, options?.productNames);
+  const rawFlashUrl = options?.flashEndpoint || (options?.endpoint && options.endpoint !== options?.submitEndpoint ? options.endpoint : '');
+  const flashEndpoint = serviceUrl('DOUBAO', rawFlashUrl || DOUBAO_FLASH_ENDPOINT);
+  const allowFlashFallback = options?.allowFlashFallback !== false;
   if (mode === 'standard') {
     const resourceId = trimmedId && trimmedId !== DOUBAO_FLASH_MODEL ? trimmedId : DOUBAO_STANDARD_MODEL;
     const submitEndpoint = serviceUrl('DOUBAO_SUBMIT', options?.submitEndpoint || DOUBAO_STANDARD_SUBMIT_ENDPOINT);
@@ -82,6 +87,8 @@ export function resolveDoubaoAsrConfig(options = {}) {
       endpoint: submitEndpoint,
       submitEndpoint,
       queryEndpoint,
+      flashEndpoint,
+      allowFlashFallback,
       enableEmotion,
       showSpeechRate,
       showVolume,
@@ -90,14 +97,15 @@ export function resolveDoubaoAsrConfig(options = {}) {
     };
   }
   const resourceId = trimmedId && trimmedId !== DOUBAO_STANDARD_MODEL ? trimmedId : DOUBAO_FLASH_MODEL;
-  const endpoint = serviceUrl('DOUBAO', options?.endpoint || DOUBAO_FLASH_ENDPOINT);
   return {
     mode: /** @type {const} */ ('flash'),
     resourceId,
     model: resourceId,
-    endpoint,
-    submitEndpoint: endpoint,
+    endpoint: flashEndpoint,
+    submitEndpoint: flashEndpoint,
     queryEndpoint: null,
+    flashEndpoint,
+    allowFlashFallback,
     enableEmotion,
     showSpeechRate,
     showVolume,
@@ -279,6 +287,74 @@ async function postWithReconnect(send, ctx, requestId, phaseLabel) {
   }
 }
 
+/** @param {any} ctx @param {ReturnType<typeof resolveDoubaoAsrConfig>} config @param {string} src @param {Buffer} bytes @param {string} audioFormat @param {string} outerRequestId @param {{ activeRequestId?: string, degradedExtensions?: boolean, degradedToFlash?: boolean, degradedReason?: string }} [fallbackMeta] */
+async function runFlash(ctx, config, src, bytes, audioFormat, outerRequestId, fallbackMeta = {}) {
+  const activeId = fallbackMeta.activeRequestId ?? outerRequestId;
+  const flashEndpoint = config.flashEndpoint || config.endpoint || DOUBAO_FLASH_ENDPOINT;
+  const flashConfig = {
+    ...config,
+    mode: /** @type {const} */ ('flash'),
+    resourceId: config.mode === 'flash' ? config.resourceId : DOUBAO_FLASH_MODEL,
+    model: config.mode === 'flash' ? config.model : DOUBAO_FLASH_MODEL,
+    endpoint: flashEndpoint,
+    submitEndpoint: flashEndpoint,
+    queryEndpoint: null,
+    enableEmotion: false,
+    showSpeechRate: false,
+    showVolume: false,
+    enableSpeakerInfo: false,
+  };
+  const audioBase64 = bytes.toString('base64');
+  const secrets = [ctx.key, audioBase64];
+  const response = await postWithReconnect(() => fetch(flashConfig.endpoint, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(180_000)]),
+    headers: { 'Content-Type': 'application/json', 'X-Api-Key': ctx.key, 'X-Api-Resource-Id': flashConfig.resourceId, 'X-Api-Request-Id': activeId, 'X-Api-Sequence': '-1' },
+    body: JSON.stringify(buildDoubaoRequestBody(flashConfig, { audioBase64, audioFormat })),
+  }), ctx, activeId, '');
+  const status = response.headers.get('X-Api-Status-Code');
+  let body;
+  if (response.ok || ctx.onResponse) {
+    try { body = await response.json(); }
+    catch {
+      if (response.ok) throw Object.assign(new Error(`Doubao response could not be read and may have charged. Check the console before retrying. Request id: ${activeId}. Not retried.`), { diagnostic: '服务回包未能完整读取' });
+      // A non-JSON HTTP error still preserves the existing safe HTTP/balance error below.
+    }
+  }
+  const extraMeta = {
+    ...(activeId !== outerRequestId ? { providerRequestId: activeId } : {}),
+    ...(fallbackMeta.degradedExtensions ? { degradedExtensions: true } : {}),
+    ...(fallbackMeta.degradedToFlash ? { degradedToFlash: true } : {}),
+    ...(fallbackMeta.degradedReason ? { degradedReason: fallbackMeta.degradedReason } : {}),
+  };
+  if (ctx.onResponse && body !== undefined) {
+    // Await local persistence before validation. Propagate save errors unchanged; never resend a paid request.
+    await ctx.onResponse({
+      provider: 'doubao', model: flashConfig.resourceId, requestId: outerRequestId,
+      ...extraMeta,
+      httpStatus: response.status,
+      serviceStatus: /** @type {string | null} */ (archivedBody(status, secrets)),
+      body: archivedBody(body, secrets),
+    });
+  }
+  if (response.status === 429 || status === '45000292' || body?.header?.code === 45000292 || body?.code === 45000292) {
+    throw flashQuotaError({ httpStatus: response.status, status, requestId: activeId });
+  }
+  if (!response.ok) {
+    if (response.status === 402) throw Object.assign(noBalance(NAME), { diagnostic: '服务返回 HTTP 402（余额或计费问题）' });
+    throw Object.assign(new Error(`Doubao HTTP ${response.status}. Use a Volcengine Speech API key with flash recognition access (not an Ark chat key), and check the balance. Request id: ${activeId}. Not retried.`), { diagnostic: '服务返回 HTTP ' + response.status });
+  }
+  let result;
+  try { result = doubaoResult(body, status); } catch (error) { throw Object.assign(/** @type {Error} */ (error), { diagnostic: status === '20000000' ? '服务回包缺少有效转写或时间戳' : '服务未返回成功状态' + (/^\d{8}$/.test(status ?? '') ? '（' + status + '）' : '') }); }
+  return {
+    files: [], index: [{ src, ...result, transcribed: true }],
+    receipt: {
+      provider: 'doubao', model: flashConfig.resourceId, mode: 'flash', format: audioFormat, src, text: result.text, words: result.words.length, requestId: outerRequestId,
+      ...extraMeta,
+    },
+    cost: billedBy(NAME),
+  };
+}
+
 /** @param {Record<string, unknown>} args @param {any} ctx @param {ReturnType<typeof resolveDoubaoAsrConfig>} config @param {string} src @param {Buffer} bytes @param {string} audioFormat @param {string} requestId */
 async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId) {
   const anyCtx = /** @type {any} */ (ctx);
@@ -319,10 +395,12 @@ async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId
   let degradedExtensions = false;
   let degradedReason = '';
 
-  // Graceful fallback only when submit explicitly refuses optional 2.0 parameters or permissions before queueing.
-  // Never retry after 20000000 acceptance or on billing (402), rate-limit (429), or 5xx responses even if a status code appears.
+  // Level-1 graceful fallback: when submit explicitly refuses optional 2.0 parameters or permissions before queueing,
+  // strip optional 2.0 extensions and retry standard submit once with a fresh request ID.
+  // Never retry after 20000000 acceptance or on auth (401), billing (402), rate-limit (429), or 5xx responses.
   const canDegradeSubmit = hasOptionalExtensions
     && submitStatus !== '20000000'
+    && submitRes.status !== 401
     && submitRes.status !== 402
     && submitRes.status !== 429
     && submitRes.status < 500
@@ -334,6 +412,26 @@ async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId
     ({ res: submitRes, reqBody } = await submitWith(activeRequestId, true));
     submitStatus = submitRes.headers.get('X-Api-Status-Code');
     submitMessage = submitRes.headers.get('X-Api-Message') || '';
+  }
+
+  // Level-2 graceful fallback: if basic 2.0 submit still fails explicitly due to missing 2.0 permission (403 / 45000010 / 45000030),
+  // fall back once to Flash basic mode and mark degradedToFlash so downstream uses local acoustic/visual fallbacks.
+  const canDegradeToFlash = config.allowFlashFallback !== false
+    && config.resourceId === DOUBAO_STANDARD_MODEL
+    && submitStatus !== '20000000'
+    && submitRes.status !== 401
+    && submitRes.status !== 402
+    && submitRes.status !== 429
+    && submitRes.status < 500
+    && (submitRes.status === 403 || submitStatus === '45000010' || submitStatus === '45000030');
+  if (canDegradeToFlash) {
+    const flashReason = submitMessage || (submitStatus ? `status ${submitStatus}` : `HTTP ${submitRes.status}`);
+    return runFlash(ctx, config, src, bytes, audioFormat, requestId, {
+      activeRequestId: randomUUID(),
+      degradedExtensions: true,
+      degradedToFlash: true,
+      degradedReason: degradedReason || flashReason,
+    });
   }
 
   if (!submitRes.ok) {
@@ -411,7 +509,7 @@ export default {
   id: 'doubao', name: NAME, env: 'DOUBAO_ASR_API_KEY', speechFormat: 'mp3',
   keysUrl: 'https://console.volcengine.com/speech/app',
   billingUrl: 'https://console.volcengine.com/finance/overview/',
-  verbs: ['asr'], models: { asr: [{ id: DOUBAO_FLASH_MODEL, name: '极速版 (volc.bigasr.auc_turbo)' }, { id: DOUBAO_STANDARD_MODEL, name: '标准版 2.0 (volc.seedasr.auc)' }] },
+  verbs: ['asr'], models: { asr: [{ id: DOUBAO_STANDARD_MODEL, name: '标准版 2.0 (volc.seedasr.auc)' }, { id: DOUBAO_FLASH_MODEL, name: '极速版 (volc.bigasr.auc_turbo)' }] },
   async run(verb, args, ctx) {
     if (verb !== 'asr') throw new Error(`${NAME} does not do ${verb}.`);
     const src = needed(args, 'src');
@@ -422,37 +520,6 @@ export default {
     const audioFormat = detectAudioFormat(src, bytes, args?.audioFormat ?? anyCtx?.audioFormat);
     const requestId = typeof args.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(args.requestId) ? args.requestId : randomUUID();
     if (config.mode === 'standard') return runStandard(args, ctx, config, src, bytes, audioFormat, requestId);
-
-    const response = await postWithReconnect(() => fetch(config.endpoint, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(180_000)]),
-      headers: { 'Content-Type': 'application/json', 'X-Api-Key': ctx.key, 'X-Api-Resource-Id': config.resourceId, 'X-Api-Request-Id': requestId, 'X-Api-Sequence': '-1' },
-      body: JSON.stringify(buildDoubaoRequestBody(config, { audioBase64: bytes.toString('base64'), audioFormat })),
-    }), ctx, requestId, '');
-    const status = response.headers.get('X-Api-Status-Code');
-    let body;
-    if (response.ok || ctx.onResponse) {
-      try { body = await response.json(); }
-      catch {
-        if (response.ok) throw Object.assign(new Error(`Doubao response could not be read and may have charged. Check the console before retrying. Request id: ${requestId}. Not retried.`), { diagnostic: '服务回包未能完整读取' });
-        // A non-JSON HTTP error still preserves the existing safe HTTP/balance error below.
-      }
-    }
-    if (ctx.onResponse && body !== undefined) {
-      // Await local persistence before validation. Propagate save errors unchanged; never resend a paid request.
-      await ctx.onResponse({ provider: 'doubao', model: config.resourceId, requestId, httpStatus: response.status,
-        serviceStatus: /** @type {string | null} */ (archivedBody(status, [ctx.key, bytes.toString('base64')])),
-        body: archivedBody(body, [ctx.key, bytes.toString('base64')]) });
-    }
-    if (response.status === 429 || status === '45000292' || body?.header?.code === 45000292 || body?.code === 45000292) {
-      throw flashQuotaError({ httpStatus: response.status, status, requestId });
-    }
-    if (!response.ok) {
-      if (response.status === 402) throw Object.assign(noBalance(NAME), { diagnostic: '服务返回 HTTP 402（余额或计费问题）' });
-      throw Object.assign(new Error(`Doubao HTTP ${response.status}. Use a Volcengine Speech API key with flash recognition access (not an Ark chat key), and check the balance. Request id: ${requestId}. Not retried.`), { diagnostic: '服务返回 HTTP ' + response.status });
-    }
-    let result;
-    try { result = doubaoResult(body, status); } catch (error) { throw Object.assign(/** @type {Error} */ (error), { diagnostic: status === '20000000' ? '服务回包缺少有效转写或时间戳' : '服务未返回成功状态' + (/^\d{8}$/.test(status ?? '') ? '（' + status + '）' : '') }); }
-    return { files: [], index: [{ src, ...result, transcribed: true }],
-      receipt: { provider: 'doubao', model: config.resourceId, mode: 'flash', format: audioFormat, src, text: result.text, words: result.words.length, requestId }, cost: billedBy(NAME) };
+    return runFlash(ctx, config, src, bytes, audioFormat, requestId);
   },
 };

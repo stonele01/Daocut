@@ -17,21 +17,30 @@ import { startStudio } from '../server.mjs';
 
 const testRoot = resolve(import.meta.dirname, '../../../../.tmp/doubao-standard-tests');
 
-test('resolveDoubaoAsrConfig defaults to flash for backward compatibility and resolves standard 2.0 options', () => {
+test('resolveDoubaoAsrConfig defaults out-of-the-box to Doubao 2.0 Standard full enhanced mode and supports explicit flash fallback', () => {
   const unset = resolveDoubaoAsrConfig();
-  assert.equal(unset.mode, 'flash');
-  assert.equal(unset.resourceId, DOUBAO_FLASH_MODEL);
-  assert.equal(unset.endpoint, DOUBAO_FLASH_ENDPOINT);
-  assert.equal(unset.queryEndpoint, null);
+  assert.equal(unset.mode, 'standard');
+  assert.equal(unset.resourceId, DOUBAO_STANDARD_MODEL);
+  assert.equal(unset.model, 'volc.seedasr.auc');
+  assert.equal(unset.enableEmotion, true);
+  assert.equal(unset.showSpeechRate, true);
+  assert.equal(unset.showVolume, true);
+  assert.equal(unset.enableSpeakerInfo, true);
+  assert.ok(unset.queryEndpoint);
 
   const standardDefault = resolveDoubaoAsrConfig({ doubaoMode: 'standard' });
   assert.equal(standardDefault.mode, 'standard');
   assert.equal(standardDefault.resourceId, DOUBAO_STANDARD_MODEL);
   assert.equal(standardDefault.model, 'volc.seedasr.auc');
+  assert.equal(standardDefault.enableEmotion, true);
+  assert.equal(standardDefault.enableSpeakerInfo, true);
 
   const switchedBack = resolveDoubaoAsrConfig({ mode: 'flash', resourceId: DOUBAO_STANDARD_MODEL });
   assert.equal(switchedBack.mode, 'flash');
   assert.equal(switchedBack.resourceId, DOUBAO_FLASH_MODEL);
+  assert.equal(switchedBack.endpoint, DOUBAO_FLASH_ENDPOINT);
+  assert.equal(switchedBack.queryEndpoint, null);
+  assert.equal(switchedBack.enableSpeakerInfo, false);
 });
 
 test('doubao Standard 2.0 submits once, polls query with same UUID without X-Api-Sequence, preserves dynamic format, and accepts utterance fallback', async (t) => {
@@ -140,7 +149,7 @@ test('flash 429 and 45000292 raise DOUBAO_FLASH_QUOTA_EXHAUSTED with admin switc
   });
 
   await assert.rejects(
-    doubao.run('asr', { src: 'clip.ogg', requestId: '11111111-2222-4333-8444-666666666666' }, {
+    doubao.run('asr', { src: 'clip.ogg', requestId: '11111111-2222-4333-8444-666666666666', asrConfig: { mode: 'flash' } }, {
       key: 'synthetic-key',
       signal: new AbortController().signal,
       read: async () => Buffer.from('OggS-fake-audio-bytes'),
@@ -176,7 +185,7 @@ test('PUT /api/providers/doubao/options saves ASR mode without clearing or alter
   });
   assert.equal(put.status, 200);
   const putJson = await put.json();
-  assert.deepEqual(putJson.asrOptions, { doubaoMode: 'standard', doubaoResourceId: 'volc.seedasr.auc' });
+  assert.deepEqual(putJson.asrOptions, { doubaoMode: 'standard', doubaoResourceId: 'volc.seedasr.auc', doubaoEnableEmotion: true });
 
   const settings = await readSettings();
   assert.equal(settings.keys.doubao, 'existing-secret-key-kept');
@@ -184,7 +193,7 @@ test('PUT /api/providers/doubao/options saves ASR mode without clearing or alter
   assert.deepEqual(settings.asrOptions, { doubaoMode: 'standard', doubaoResourceId: 'volc.seedasr.auc' });
 });
 
-test('desktop-analysis-services prioritizes company ASR settings over local fallback and restores standard 2.0 receipt', async (t) => {
+test('desktop-analysis-services defaults fresh environment to Doubao 2.0 Standard and respects company override / explicit flash fallback', async (t) => {
   await mkdir(testRoot, { recursive: true });
   const scratch = await mkdtemp(join(testRoot, 'desktop-'));
   t.after(() => rm(scratch, { recursive: true, force: true }));
@@ -193,16 +202,27 @@ test('desktop-analysis-services prioritizes company ASR settings over local fall
   await writeFile(providersFile, JSON.stringify({
     keys: { doubao: 'synthetic-key' },
     use: { asr: 'doubao' },
-    asrOptions: { doubaoMode: 'flash', doubaoResourceId: '' },
   }));
 
-  let modeFromCompany = { doubaoAsrMode: 'standard', doubaoAsrResourceId: 'volc.seedasr.auc', updatedAt: '2026-11-24T00:00:00Z' };
+  let modeFromCompany = { doubaoAsrMode: 'standard', doubaoAsrResourceId: '', doubaoAsrEnableEmotion: true, updatedAt: null };
   const services = createDesktopAnalysisServices({
     providersFile,
     env: {},
     textBridge: async () => null,
     getCompanyAsrSettings: async () => modeFromCompany,
   });
+  const freshDefault = (await services.analysisServices()).transcription;
+  assert.equal(freshDefault.enabled, true);
+  assert.equal(freshDefault.mode, 'standard');
+  assert.equal(freshDefault.model, 'volc.seedasr.auc');
+
+  await writeFile(providersFile, JSON.stringify({
+    keys: { doubao: 'synthetic-key' },
+    use: { asr: 'doubao' },
+    asrOptions: { doubaoMode: 'flash', doubaoResourceId: '' },
+  }));
+
+  modeFromCompany = { doubaoAsrMode: 'standard', doubaoAsrResourceId: 'volc.seedasr.auc', doubaoAsrEnableEmotion: true, updatedAt: '2026-11-24T00:00:00Z' };
   const stdStatus = (await services.analysisServices()).transcription;
   assert.equal(stdStatus.enabled, true);
   assert.equal(stdStatus.mode, 'standard');
@@ -243,4 +263,67 @@ test('desktop-analysis-services prioritizes company ASR settings over local fall
   assert.equal(restored.status, 'complete');
   assert.equal(restored.cues.length, 1);
   assert.equal(restored.cues[0].text, '测试标准版恢复');
+});
+
+test('doubao Standard 2.0 falls back to Flash only on explicit 2.0 permission denial (403/45000010/45000030), never on 401/402/429', async (t) => {
+  const hits = [];
+  let submitStatus = 403;
+  let apiCode = '45000010';
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    hits.push({ url: req.url, resourceId: req.headers['x-api-resource-id'], reqId: req.headers['x-api-request-id'], body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') });
+    if (req.url === '/submit') {
+      res.writeHead(submitStatus, { 'Content-Type': 'application/json', 'X-Api-Status-Code': apiCode, 'X-Api-Message': 'no 2.0 permission' }).end('{}');
+      return;
+    }
+    if (req.url === '/flash') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '20000000' }).end(JSON.stringify({
+        audio_info: { duration: 2500 },
+        result: { text: '回退极速版成功', utterances: [{ text: '回退极速版成功', start_time: 0, end_time: 2000, words: [{ text: '回退极速版成功', start_time: 0, end_time: 2000 }] }] },
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const archived = [];
+  const outerId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const cfg = resolveDoubaoAsrConfig({
+    submitEndpoint: `http://127.0.0.1:${port}/submit`,
+    queryEndpoint: `http://127.0.0.1:${port}/query`,
+    endpoint: `http://127.0.0.1:${port}/flash`,
+  });
+  const out = await doubao.run('asr', { src: 'clip.mp3', requestId: outerId, asrConfig: cfg }, {
+    key: 'synthetic-key',
+    signal: new AbortController().signal,
+    read: async () => Buffer.from('ID3-test-audio'),
+    onResponse: async (p) => archived.push(p),
+  });
+  assert.equal(hits.filter((h) => h.url === '/submit').length, 2, 'Level-1 strips optional flags then basic submit fails');
+  assert.equal(hits.filter((h) => h.url === '/flash').length, 1, 'Level-2 falls back once to flash');
+  assert.equal(hits.at(-1).resourceId, DOUBAO_FLASH_MODEL);
+  assert.equal(out.receipt.mode, 'flash');
+  assert.equal(out.receipt.requestId, outerId);
+  assert.equal(out.receipt.degradedExtensions, true);
+  assert.equal(out.receipt.degradedToFlash, true);
+  assert.equal(archived[0].degradedToFlash, true);
+
+  // Never degrades to Flash on 401/402/429
+  for (const [code, xCode] of [[401, '45000001'], [402, '45000001'], [429, '45000292']]) {
+    hits.length = 0;
+    submitStatus = code;
+    apiCode = xCode;
+    await assert.rejects(
+      doubao.run('asr', { src: 'clip.mp3', requestId: outerId, asrConfig: cfg }, {
+        key: 'synthetic-key',
+        signal: new AbortController().signal,
+        read: async () => Buffer.from('ID3-test-audio'),
+      }),
+    );
+    assert.equal(hits.filter((h) => h.url === '/flash').length, 0, `HTTP ${code} must never trigger flash fallback`);
+  }
 });

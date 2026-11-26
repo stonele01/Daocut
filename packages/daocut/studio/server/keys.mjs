@@ -48,7 +48,7 @@ function keptAsrOptions(raw) {
   const out = {};
   if (obj.doubaoMode === 'standard' || obj.doubaoMode === 'flash') out.doubaoMode = obj.doubaoMode;
   if (typeof obj.doubaoResourceId === 'string' && obj.doubaoResourceId.trim()) out.doubaoResourceId = obj.doubaoResourceId.trim();
-  if (obj.doubaoEnableEmotion === true) out.doubaoEnableEmotion = true;
+  if (typeof obj.doubaoEnableEmotion === 'boolean') out.doubaoEnableEmotion = obj.doubaoEnableEmotion;
   if (typeof obj.doubaoHotwords === 'string' && obj.doubaoHotwords.trim()) out.doubaoHotwords = obj.doubaoHotwords.trim().slice(0, 2000);
   return out;
 }

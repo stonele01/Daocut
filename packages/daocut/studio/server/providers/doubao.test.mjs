@@ -95,7 +95,7 @@ test('MP4 to fake Doubao to word-timed VTT; cache reuse, HTTP failures and uncer
   process.env.DAOCUT_STUDIO_HOME = join(root, 'settings');
   try {
     execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-c:a', 'aac', join(root, 'assets', 'speech.mp4')], { windowsHide: true });
-    await changeSettings(s => { s.keys.doubao = 'fake-test-key'; s.use.asr = 'doubao'; });
+    await changeSettings(s => { s.keys.doubao = 'fake-test-key'; s.use.asr = 'doubao'; s.asrOptions = { doubaoMode: 'flash' }; });
     assert.equal((await chooseProvider('asr')).id, 'doubao');
     await runGet(root, 'asr', { src: 'assets/speech.mp4' });
     assert.equal(seen.length, 1);
@@ -163,7 +163,7 @@ test('a real mixed-language response lands a VTT whose cues contain all timed wo
   process.env.DAOCUT_STUDIO_HOME = join(root, 'settings');
   try {
     execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=9', '-c:a', 'aac', join(root, 'assets', 'speech.mp4')], { windowsHide: true });
-    await changeSettings(s => { s.keys.doubao = 'fake-test-key'; s.use.asr = 'doubao'; });
+    await changeSettings(s => { s.keys.doubao = 'fake-test-key'; s.use.asr = 'doubao'; s.asrOptions = { doubaoMode: 'flash' }; });
     reply = (_req, res) => res.writeHead(200, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '20000000' }).end(JSON.stringify(body));
     await runGet(root, 'asr', { src: 'assets/speech.mp4' });
     const { lines } = await readTranscript(root, 'assets/speech.mp4');

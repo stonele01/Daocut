@@ -60,8 +60,10 @@ export async function prepareSourceMove(root, from, to) {
       const segments = record.segments;
       if (segments.version !== 1 || segments.sourceId !== source.id || !Array.isArray(segments.segments)) fail('分段记录无效');
       record.plan = segments.segments.map(({ id, coreStartMs, coreEndMs, startMs, endMs }) => ({ id, coreStartMs, coreEndMs, startMs, endMs }));
-      record.segmentIdentity = (assetPath, fingerprint) => hash(JSON.stringify({ sourceId: source.id, assetPath, fingerprint, durationMs: source.durationMs, plan: record.plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model: 'volc.bigasr.auc_turbo', audio: 'mp3-16k-mono-32k' }));
-      if (segments.identity !== record.segmentIdentity(source.assetPath, record.fingerprint)) fail('旧分段身份无法安全迁移，请先核对');
+      const buildSegmentIdentity = (model, assetPath, fingerprint) => hash(JSON.stringify({ sourceId: source.id, assetPath, fingerprint, durationMs: source.durationMs, plan: record.plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model, audio: 'mp3-16k-mono-32k' }));
+      const matchedModel = ['volc.bigasr.auc_turbo', 'volc.seedasr.auc'].find((model) => segments.identity === buildSegmentIdentity(model, source.assetPath, record.fingerprint));
+      if (!matchedModel) fail('旧分段身份无法安全迁移，请先核对');
+      record.segmentIdentity = (assetPath, fingerprint) => buildSegmentIdentity(matchedModel, assetPath, fingerprint);
     }
     if (record.review) {
       const previous = hash({ manifest: hash(files.get(`${record.cachePath}.segments.json`)?.text ?? ''), sourceId: source.id, assetPath: source.assetPath, fingerprint: record.fingerprint, durationMs: source.durationMs });

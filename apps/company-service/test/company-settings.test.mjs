@@ -36,7 +36,7 @@ async function startService(t) {
   return { dataDir, closeOnce, req };
 }
 
-test('company settings default to flash when unset, require admin for PUT, validate input, and persist across restart', async (t) => {
+test('company settings default to standard 2.0 enhanced when unset, require admin for PUT, validate input, and persist across restart', async (t) => {
   const { dataDir, closeOnce, req } = await startService(t);
   const admin = { username: 'settings.admin', name: '设置管理员', password: 'Synthetic-Admin-Password-99!' };
   const employee = { username: 'settings.emp', name: '普通员工', password: 'Synthetic-Emp-Password-99!' };
@@ -51,8 +51,9 @@ test('company settings default to flash when unset, require admin for PUT, valid
   const initial = await req('/api/company/settings', { token: empToken });
   assert.equal(initial.status, 200);
   assert.deepEqual(initial.data.settings, {
-    doubaoAsrMode: 'flash',
+    doubaoAsrMode: 'standard',
     doubaoAsrResourceId: '',
+    doubaoAsrEnableEmotion: true,
     updatedAt: null,
   });
 
@@ -77,20 +78,31 @@ test('company settings default to flash when unset, require admin for PUT, valid
   });
   assert.equal(badResource.status, 400);
 
+  const flashSaved = await req('/api/company/settings', {
+    method: 'PUT',
+    token: adminToken,
+    body: { doubaoAsrMode: 'flash', doubaoAsrResourceId: '', doubaoAsrEnableEmotion: false },
+  });
+  assert.equal(flashSaved.status, 200);
+  assert.equal(flashSaved.data.settings.doubaoAsrMode, 'flash');
+  assert.equal(flashSaved.data.settings.doubaoAsrEnableEmotion, false);
+
   const saved = await req('/api/company/settings', {
     method: 'PUT',
     token: adminToken,
-    body: { doubaoAsrMode: 'standard', doubaoAsrResourceId: 'volc.seedasr.auc' },
+    body: { doubaoAsrMode: 'standard', doubaoAsrResourceId: 'volc.seedasr.auc', doubaoAsrEnableEmotion: true },
   });
   assert.equal(saved.status, 200);
   assert.equal(saved.data.settings.doubaoAsrMode, 'standard');
   assert.equal(saved.data.settings.doubaoAsrResourceId, 'volc.seedasr.auc');
+  assert.equal(saved.data.settings.doubaoAsrEnableEmotion, true);
   assert.ok(saved.data.settings.updatedAt);
 
   const empRead = await req('/api/company/settings', { token: empToken });
   assert.equal(empRead.status, 200);
   assert.equal(empRead.data.settings.doubaoAsrMode, 'standard');
   assert.equal(empRead.data.settings.doubaoAsrResourceId, 'volc.seedasr.auc');
+  assert.equal(empRead.data.settings.doubaoAsrEnableEmotion, true);
 
   await closeOnce();
   const restarted = await createCompanyService({ dataDir, host: '127.0.0.1', port: 0, baseURL: 'http://127.0.0.1:4719' });
@@ -110,6 +122,7 @@ test('company settings default to flash when unset, require admin for PUT, valid
     const persisted = (await persistedRes.json()).settings;
     assert.equal(persisted.doubaoAsrMode, 'standard');
     assert.equal(persisted.doubaoAsrResourceId, 'volc.seedasr.auc');
+    assert.equal(persisted.doubaoAsrEnableEmotion, true);
     assert.equal(persisted.updatedAt, saved.data.settings.updatedAt);
   } finally {
     await restarted.close();

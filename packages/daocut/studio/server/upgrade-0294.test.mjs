@@ -48,8 +48,11 @@ import {
   createAiStructureRequest,
   validateAiStructureResponse,
 } from './ai-structure.mjs';
-import { inspectAiOrderInput } from './ai-structure-order.mjs';
+import { createAiStructurePlans } from './ai-structure-plans.mjs';
+import { inspectAiOrderInput, validateAiStructureOrder } from './ai-structure-order.mjs';
 import { inspectAiCuratedInput } from './ai-structure-curated.mjs';
+import { buildSiblingExclusionPool, computePostHookOverlap } from './structure-composition.mjs';
+import { sharedHash } from './shared-analysis.mjs';
 import { structureTranscriptHash, createLiveAnalysis } from './live-analysis.mjs';
 import { createStructurePlanInputReader } from './structure-plans.mjs';
 import { flexibleInput, inspectAiPricedInput } from './ai-structure-priced.mjs';
@@ -66,7 +69,7 @@ function execFfmpeg(args) {
 }
 
 function makeEditorGradeFixture() {
-  const scope = { sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 0, endMs: 140000 };
+  const scope = { sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 0, endMs: 165000 };
   const rows = [
     // c0: opener without purchase/core
     { id: 'c0', text: '平时专柜卖四五百，今天只收二十九块九包装费！', roles: ['price', 'hook'], startMs: 0, endMs: 8000, opening: { group: '价格对比钩子', followup: '紧接逼单或核心卖点' }, priceComparison: true },
@@ -78,7 +81,7 @@ function makeEditorGradeFixture() {
     { id: 'c3', text: '采用百分百美丽诺全羊毛面料，专利自发热锁温抗起球实测有效', roles: ['core'], coreTier: 'primary', startMs: 22000, endMs: 31000 },
     // c4: pain (no price/core)
     { id: 'c4', text: '冬天出门冻得发抖，普通外套笨重还不保暖', roles: ['pain'], startMs: 31000, endMs: 39000 },
-    // c5: secondary core #1 (must come chronologically after c3 when both are in body)
+    // c5: secondary core #1
     { id: 'c5', text: '黑白米三个主推色百搭耐脏，小个子和高个子都能穿', roles: ['core'], coreTier: 'secondary', startMs: 39000, endMs: 47000 },
     // c6: secondary core #2
     { id: 'c6', text: '全包边立体走线肩线显瘦，平时遛娃干活机洗都不变形', roles: ['core'], coreTier: 'secondary', startMs: 47000, endMs: 56000 },
@@ -86,10 +89,20 @@ function makeEditorGradeFixture() {
     { id: 'c7', text: '配长靴短靴都好看，九成九买家真实好评回购', roles: ['core'], coreTier: 'secondary', startMs: 56000, endMs: 65000 },
     // c8: emotional late hook from later in the raw stream
     { id: 'c8', text: '真没见过这么玩的，全网比完这个价格简直疯了！', roles: ['hook', 'price'], startMs: 90000, endMs: 97000, opening: { group: '高情绪钩子', followup: '顺接产品介绍或痛点卖点' }, emotionHook: true, priceComparison: true },
-    // c9: closing purchase
+    // c9: closing purchase #1
     { id: 'c9', text: '想要的姐妹赶紧去拍，倒数五秒下架链接', roles: ['purchase'], startMs: 100000, endMs: 108000 },
     // c10: offer
     { id: 'c10', text: '今天下单再额外送你一条同款羊毛围巾', roles: ['offer'], startMs: 65000, endMs: 73000 },
+    // c11: primary core #2
+    { id: 'c11', text: '里外双层锁温工艺，零下十度照样暖和不怕风', roles: ['core'], coreTier: 'primary', startMs: 108000, endMs: 117000 },
+    // c12: secondary core #4
+    { id: 'c12', text: '立体裁剪微宽松不挑肩宽，苹果梨形身材都藏肉', roles: ['core'], coreTier: 'secondary', startMs: 117000, endMs: 126000 },
+    // c13: secondary core #5
+    { id: 'c13', text: '门襟隐形拉链顺滑不卡毛，细节质感拉满', roles: ['core'], coreTier: 'secondary', startMs: 126000, endMs: 135000 },
+    // c14: closing purchase #2
+    { id: 'c14', text: '最后一波库存直接冲，拍下立减立刻发走', roles: ['purchase'], startMs: 135000, endMs: 143000 },
+    // c15: closing purchase #3
+    { id: 'c15', text: '手慢没尺码了，看准颜色抓紧锁单', roles: ['purchase'], startMs: 143000, endMs: 151000 },
   ];
 
   const cues = rows.map((row) => ({ text: row.text, startMs: row.startMs, endMs: row.endMs }));
@@ -150,12 +163,15 @@ const editorPrices = [
   { id: 'c8', kind: 'current', evidence: [8] },
 ];
 
-test('Doubao 2.0 ASR sends enable_emotion_detection & corpus.context only when configured and preserves additions through seams', async (t) => {
-  // Backward compatible defaults
+test('Doubao 2.0 ASR sends enable_emotion_detection & corpus.context out-of-the-box and preserves additions through seams', async (t) => {
+  // Out-of-the-box Standard 2.0 full enhanced defaults + explicit flash switch
   const defaultCfg = resolveDoubaoAsrConfig();
-  assert.equal(defaultCfg.mode, 'flash');
-  assert.equal(defaultCfg.resourceId, DOUBAO_FLASH_MODEL);
-  assert.equal(defaultCfg.enableEmotion, false);
+  assert.equal(defaultCfg.mode, 'standard');
+  assert.equal(defaultCfg.resourceId, DOUBAO_STANDARD_MODEL);
+  assert.equal(defaultCfg.enableEmotion, true);
+  assert.equal(defaultCfg.showSpeechRate, true);
+  assert.equal(defaultCfg.showVolume, true);
+  assert.equal(defaultCfg.enableSpeakerInfo, true);
   assert.deepEqual(defaultCfg.hotwords, []);
 
   // Optional 2.0 payload assertions
@@ -411,13 +427,13 @@ test('v12 editor-grade rules enforce price+push hooks, optional intro, 2+1 fissi
   assert.equal(reqBody.units.find((u) => u.id === 'c3')?.coreTier, 'primary');
   assert.equal(reqBody.units.find((u) => u.id === 'c5')?.coreTier, 'secondary');
 
-  // 1) Valid 2+1 fission plans for hook c0:
-  // Plan A: intro-free, price(c0) -> immediate purchase(c1) -> primary(c3) -> secondary(c5) (29s sourceMs >= 26s)
-  // Plan B: with intro(c2), c0 -> intro(c2) -> primary(c3) -> secondary(c6) -> offer(c10) -> close purchase(c9)
-  // Plan C: multi-secondary route (no primary!), c0 -> c4(pain) -> c5(sec) -> c6(sec) -> c7(sec) -> c9
+  // 1) Valid 2+1 fission plans for hook c0 (disjoint bodies + distinct closing purchases):
+  // Plan A: intro-free, price(c0) -> immediate purchase(c1) -> primary(c3) -> secondary(c5) (32s sourceMs >= 26s)
+  // Plan B: with intro(c2), c0 -> intro(c2) -> offer(c10) -> primary(c11) -> secondary(c12) -> close purchase(c14)
+  // Plan C: multi-secondary route (no primary!), c0 -> c4(pain) -> c6(sec) -> c7(sec) -> c13(sec) -> close purchase(c15)
   const planA = ['c0', 'c1', 'c3', 'c5'];
-  const planB = ['c0', 'c2', 'c3', 'c6', 'c10', 'c9'];
-  const planC = ['c0', 'c4', 'c5', 'c6', 'c7', 'c9'];
+  const planB = ['c0', 'c2', 'c10', 'c11', 'c12', 'c14'];
+  const planC = ['c0', 'c4', 'c6', 'c7', 'c13', 'c15'];
   const okRes = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
@@ -431,7 +447,8 @@ test('v12 editor-grade rules enforce price+push hooks, optional intro, 2+1 fissi
   assert.equal(okRes.plans[0].pricePushMatched, true);
 
   // 2) Violation: 3rd primary-plus-secondary plan violates 2+1 quota -> AI_FISSION_QUOTA_MISMATCH
-  const thirdPrimary = ['c0', 'c2', 'c3', 'c7', 'c9'];
+  //    Choose chronological non-overlapping c2@15s -> c3@22s -> c6@47s -> c15@143s (~30% overlap on <20 fixture, passes chronology & exclusion)
+  const thirdPrimary = ['c0', 'c2', 'c3', 'c6', 'c15'];
   const quotaViolation = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
@@ -641,8 +658,16 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
 });
 
 test('Doubao 2.0 ASR enhanced parameters: speech_rate, volume, speaker diarization, enable_ddc: false, project product hotwords, graceful fallback, and acoustic/assistant ranking', async (t) => {
-  // 1) Strict request lock & backward compatibility
-  const flashBody = buildDoubaoRequestBody(resolveDoubaoAsrConfig(), { audioBase64: 'AAAA', audioFormat: 'mp3', productNames: ['全羊毛马甲'] });
+  // 1) Strict request lock & out-of-the-box 2.0 default vs explicit flash fallback
+  const stdDefaultBody = buildDoubaoRequestBody(resolveDoubaoAsrConfig(), { audioBase64: 'AAAA', audioFormat: 'mp3', productNames: ['全羊毛马甲'] });
+  assert.equal(stdDefaultBody.request.enable_ddc, false);
+  assert.equal(stdDefaultBody.request.enable_itn, true);
+  assert.equal(stdDefaultBody.request.enable_speaker_info, true);
+  assert.equal(stdDefaultBody.request.enable_emotion_detection, true);
+  assert.equal(stdDefaultBody.request.show_speech_rate, true);
+  assert.equal(stdDefaultBody.request.show_volume, true);
+
+  const flashBody = buildDoubaoRequestBody(resolveDoubaoAsrConfig({ mode: 'flash' }), { audioBase64: 'AAAA', audioFormat: 'mp3', productNames: ['全羊毛马甲'] });
   assert.equal(flashBody.request.enable_ddc, false);
   assert.equal(flashBody.request.enable_itn, true);
   assert.equal(Object.hasOwn(flashBody.request, 'enable_speaker_info'), false);
@@ -1579,5 +1604,384 @@ test('physical word trimming, <=5.0s long-sentence splitting, intra-control exci
   assert.equal(actionControlRes.candidates.length, 1);
   assert.equal(actionControlRes.candidates[0].text, '这个面料弹性');
   assert.equal(isVerifiedPhysicalCut(actionControlRes.candidates[0], [actionControlCues[0]], actionControlWords).valid, true);
+});
+
+function makeLargeSiblingFixture({ singleShortPriceAnchor = false } = {}) {
+  const scope = { sourceId: 'src-sib', productId: 'prod-sib', intervalId: 'int-sib', startMs: 0, endMs: 260000 };
+  const rows = [
+    // Opening hook (no price role if singleShortPriceAnchor so u1 is the sole <=3.0s current price anchor!)
+    {
+      id: 'u0',
+      text: singleShortPriceAnchor ? '家里穿真舒服，今天必须闭眼带走' : '专柜五百多，今天破价直接降到底！',
+      roles: singleShortPriceAnchor ? ['hook'] : ['hook', 'price'],
+      startMs: 0,
+      endMs: 5000,
+      ...(singleShortPriceAnchor ? {} : { isCurrentPrice: true }),
+    },
+    { id: 'u1', text: '今天只要29块9', roles: ['price'], isCurrentPrice: true, startMs: 5000, endMs: 7500 },
+    { id: 'u2', text: '马上拍一号链接抢', roles: ['purchase'], startMs: 7500, endMs: 11500 },
+    { id: 'u3', text: '这件采用高支美丽诺全羊毛面料保暖锁温', roles: ['core'], coreTier: 'primary', startMs: 12000, endMs: 22000 },
+    { id: 'u4', text: '内里立体羊羔绒亲肤软糯不扎脖子', roles: ['core'], coreTier: 'secondary', startMs: 23000, endMs: 32000 },
+    { id: 'u5', text: '秋天冷空气一来普通打底衫根本抗不住寒风', roles: ['pain'], startMs: 33000, endMs: 41000 },
+    { id: 'u6', text: '双层锁边走线非常工整耐磨不容易脱线', roles: ['core'], coreTier: 'secondary', startMs: 42000, endMs: 51000 },
+    { id: 'u7', text: '水洗机洗实测不变形不起球掉毛', roles: ['core'], coreTier: 'primary', startMs: 52000, endMs: 62000 },
+    { id: 'u8', text: '三个百搭高级色系随便配大衣羽绒服都很显瘦', roles: ['core'], coreTier: 'secondary', startMs: 63000, endMs: 72000 },
+    { id: 'u9', text: '肩宽手臂围做得微宽松不挑身形微胖姐妹也能穿', roles: ['core'], coreTier: 'secondary', startMs: 73000, endMs: 82000 },
+    { id: 'u10', text: '质感厚实得像毛呢大衣一样挺括有型', roles: ['core'], coreTier: 'secondary', startMs: 83000, endMs: 92000 },
+    { id: 'u11', text: '平时上班通勤接娃买菜穿这件直接出门就够了', roles: ['core'], coreTier: 'secondary', startMs: 93000, endMs: 102000 },
+    { id: 'u12', text: '线下专柜同款吊牌实拍给你们看过一模一样', roles: ['trust'], startMs: 103000, endMs: 111000 },
+    { id: 'u13', text: '今天额外加赠一条同色系防风小围巾', roles: ['offer'], startMs: 112000, endMs: 120000 },
+    { id: 'u14', text: '现在下方小黄车直接拍立减发顺丰', roles: ['purchase'], startMs: 121000, endMs: 127000 },
+    { id: 'u15', text: '倒计时十秒赶紧去抢这一波库存', roles: ['purchase'], startMs: 128000, endMs: 134000 },
+    { id: 'u16', text: '前五十单全部优先安排今天发货', roles: ['purchase'], startMs: 135000, endMs: 141000 },
+    { id: 'u17', text: '老顾客回购三件四件给全家囤着穿', roles: ['trust'], startMs: 142000, endMs: 150000 },
+    { id: 'u18', text: '领口袖口高弹罗纹收口久穿不松垮', roles: ['core'], coreTier: 'secondary', startMs: 151000, endMs: 160000 },
+    { id: 'u19', text: '轻盈无压感外面叠穿棉服一点也不臃肿', roles: ['core'], coreTier: 'secondary', startMs: 161000, endMs: 170000 },
+    { id: 'u20', text: '今天没抢到明天马上恢复原价二百九，而且品质丝毫不打折', roles: singleShortPriceAnchor ? ['price'] : ['core', 'price'], ...(singleShortPriceAnchor ? {} : { coreTier: 'secondary' }), isCurrentPrice: !singleShortPriceAnchor, startMs: 171000, endMs: 179000 },
+    { id: 'u21', text: '最后十件余量拍完直接下架链接', roles: ['purchase'], startMs: 180000, endMs: 186000 },
+  ];
+  const cues = rows.map((r) => ({ text: r.text, startMs: r.startMs, endMs: r.endMs }));
+  const candidates = rows.map((r, idx) => ({
+    id: r.id,
+    sourceId: scope.sourceId,
+    productId: scope.productId,
+    intervalId: scope.intervalId,
+    startMs: r.startMs,
+    endMs: r.endMs,
+    text: r.text,
+    cueRange: [idx, idx],
+    tags: r.roles.includes('price') ? ['价格机制'] : [],
+    details: {
+      composition: {
+        contract: 'complete-speech-v1',
+        status: 'confirmed',
+        roles: r.roles,
+        requires: [],
+        excludes: [],
+        conditions: {},
+        ...(r.coreTier ? { coreTier: r.coreTier } : {}),
+        ...(r.roles.includes('price') ? { price: { kind: r.isCurrentPrice ? 'current' : 'reference', evidence: [idx] } } : {}),
+        openingPolicy: 'curated-openings-v1',
+        ...(r.id === 'u0' ? { opening: { group: '高情绪钩子', followup: '顺接' } } : {}),
+      },
+    },
+  }));
+  return {
+    source: { id: scope.sourceId, assetPath: 'assets/sib.mp4' },
+    scope,
+    context: scope,
+    visibility: 'local',
+    engineInput: {
+      scope,
+      sourceIdentity: 'fixture-sib',
+      cues,
+      cueIndices: cues.map((_, i) => i),
+      candidates,
+    },
+    issues: [],
+  };
+}
+
+test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% postHookOverlap gate, closing diversity, and auto-refinement', async (t) => {
+  const input22 = makeLargeSiblingFixture({ singleShortPriceAnchor: false });
+  const prices22 = [
+    { id: 'u0', kind: 'current', evidence: [0] },
+    { id: 'u1', kind: 'current', evidence: [1] },
+    { id: 'u20', kind: 'current', evidence: [20] },
+  ];
+
+  // Plan 1: primary(u3) + secondary(u4) + trust(u12) + close(u14)
+  const seq1 = ['u0', 'u3', 'u4', 'u12', 'u14'];
+  // Plan 2: disjoint primary(u7) + secondary(u8) + offer(u13) + close(u15) -> 0% postHookOverlap
+  const seq2 = ['u0', 'u7', 'u8', 'u13', 'u15'];
+  // Plan 3: disjoint secondary-multi (u9, u10, u11) + trust(u17) + close(u16) -> 0% postHookOverlap
+  const seq3 = ['u0', 'u9', 'u10', 'u11', 'u16'];
+
+  const clean3 = validateAiStructureResponse(input22, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: prices22,
+    plans: [seq1, seq2, seq3],
+  });
+  assert.equal(clean3.plans.length, 3, `expected 3 disjoint siblings; issues=${JSON.stringify(clean3.issues)}`);
+  for (const p of clean3.plans) {
+    assert.ok((p.postHookMaxOverlap ?? 0) <= 0.20);
+  }
+  assert.deepEqual(computePostHookOverlap(seq1, seq2, new Map(input22.engineInput.candidates.map((c) => [c.id, c]))).ratio, 0);
+
+  // 1) Physical exclusion pool in createAiPricedRequest for >=20 candidates:
+  //    u3, u4, u12, u14 are physically removed from body.units, u0 kept, and short unique price anchor u1 in singleShortPriceAnchor is exempted!
+  const reqNext = JSON.parse(createAiStructureRequest(input22, {
+    openingIds: ['u0'],
+    previous: [seq1],
+  }).input);
+  const unitIds = new Set(reqNext.units.map((u) => u.id));
+  assert.ok(unitIds.has('u0'), 'shared hook u0 stays in units');
+  assert.equal(unitIds.has('u3'), false, 'used body core u3 physically excluded from units');
+  assert.equal(unitIds.has('u4'), false, 'used body secondary u4 physically excluded from units');
+  assert.equal(unitIds.has('u12'), false, 'used trust u12 physically excluded from units');
+  assert.equal(unitIds.has('u14'), false, 'used closing purchase u14 physically excluded from units');
+  assert.ok(reqNext.siblingExclusion?.u0?.physicallyFiltered);
+
+  // Sole <=3.0s price anchor exemption + cooldownExcludedFromPlans on used price units
+  const singleAnchorInput = makeLargeSiblingFixture({ singleShortPriceAnchor: true });
+  const reqAnchor = JSON.parse(createAiStructureRequest(singleAnchorInput, {
+    openingIds: ['u0'],
+    previous: [['u0', 'u1', 'u3', 'u4', 'u14']],
+  }).input);
+  assert.ok(reqAnchor.units.some((u) => u.id === 'u1'), 'sole <=3.0s price anchor u1 remains usable');
+  assert.equal(reqAnchor.siblingExclusion?.u0?.exemptPriceAnchorId, 'u1');
+
+  // When a non-exempt core+price unit IS excluded (e.g. u20 was used post-hook), u20 stays in units ONLY for price audit with cooldownExcludedFromPlans: true
+  const reqMultiPriceCooldown = JSON.parse(createAiStructureRequest(input22, {
+    openingIds: ['u0'],
+    previous: [['u0', 'u3', 'u4', 'u20', 'u14']],
+  }).input);
+  const cooledPriceUnit = reqMultiPriceCooldown.units.find((u) => u.id === 'u20');
+  assert.equal(cooledPriceUnit?.cooldownExcludedFromPlans, true);
+
+  // 2) Subset & 3-consecutive-cut duplicate hard rejection -> AI_VARIANT_SUBSET_DUPLICATE
+  const subsetInput = structuredClone(input22);
+  const subsetAttempt = validateAiStructureResponse(subsetInput, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: prices22,
+    plans: [['u0', 'u3', 'u4', 'u6', 'u9', 'u15']], // u3, u4, u6 consecutive 3 cuts match!
+  }, { previous: [['u0', 'u3', 'u4', 'u6', 'u14']] });
+  assert.equal(subsetAttempt.plans.length, 0);
+  assert.ok(subsetAttempt.issues.some((i) => i.code === 'AI_VARIANT_SUBSET_DUPLICATE'));
+
+  const strictSubsetAttempt = validateAiStructureResponse(makeEditorGradeFixture(), {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c2', 'c3', 'c6', 'c14']], // strict subset of previous post-hook (without c10)
+  }, { previous: [['c0', 'c2', 'c3', 'c6', 'c10', 'c14']] });
+  assert.equal(strictSubsetAttempt.plans.length, 0);
+  assert.ok(strictSubsetAttempt.issues.some((i) => i.code === 'AI_VARIANT_SUBSET_DUPLICATE'));
+
+  // 3) Post-hook overlap >20% on >=20 candidates -> AI_VARIANT_OVERLAP_EXCEEDED
+  const overlap25Attempt = validateAiStructureResponse(input22, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: prices22,
+    plans: [['u0', 'u3', 'u7', 'u9', 'u15']], // shares u3(10s) out of 34s -> 29.4% > 20%
+  }, { previous: [['u0', 'u3', 'u6', 'u8', 'u14']] });
+  assert.equal(overlap25Attempt.plans.length, 0);
+  assert.ok(overlap25Attempt.issues.some((i) => i.code === 'AI_VARIANT_OVERLAP_EXCEEDED'));
+
+  // On <20 candidate short fixture, 25% is <=30% so allowed, while >30% (e.g. 37.5%) is rejected with AI_VARIANT_OVERLAP_EXCEEDED
+  const shortFix = makeEditorGradeFixture();
+  const shortOver30 = validateAiStructureResponse(shortFix, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c2', 'c3', 'c6', 'c14']], // has primary c3 + secondary c6; shares c3(9s) out of 24s -> 37.5% > 30%
+  }, { previous: [['c0', 'c1', 'c3', 'c5']] });
+  assert.equal(shortOver30.plans.length, 0);
+  assert.ok(shortOver30.issues.some((i) => i.code === 'AI_VARIANT_OVERLAP_EXCEEDED'));
+
+  // 4) Closing purchase diversity: reusing same closing u14 while u15/u16 unused -> AI_VARIANT_CLOSING_DUPLICATE
+  const dupClosing = validateAiStructureResponse(input22, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: prices22,
+    plans: [['u0', 'u7', 'u8', 'u9', 'u10', 'u14']], // post-hook overlaps ONLY on u14 (6/33 = 18.2% <= 20%) -> caught by closing diversity!
+  }, { previous: [['u0', 'u3', 'u4', 'u5', 'u14']] });
+  assert.equal(dupClosing.plans.length, 0);
+  assert.ok(dupClosing.issues.some((i) => i.code === 'AI_VARIANT_CLOSING_DUPLICATE'));
+
+  // 5) Independent AI_VARIANT_SIBLING_POOL_CONFLICT gate: reuse cooled body unit u12 (8s) with <=20% overlap (8/40 = 20.0%) and distinct closing purchase u15
+  const siblingPoolConflict = validateAiStructureResponse(input22, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: prices22,
+    plans: [['u0', 'u7', 'u12', 'u18', 'u19', 'u15']], // u7(10)+u12(8)+u18(9)+u19(9)+u15(6)=42s; u12(8s)/40s = 20.0% <= 20% -> isolated Hard Gate D!
+  }, { previous: [['u0', 'u4', 'u6', 'u10', 'u12', 'u14']] }); // post dur 9+9+9+8+6 = 41s (8/41 = 19.5%)
+  assert.equal(siblingPoolConflict.plans.length, 0);
+  assert.ok(siblingPoolConflict.issues.some((i) => i.code === 'AI_VARIANT_SIBLING_POOL_CONFLICT'));
+
+  // 6) validateAiStructureOrder batch check with editorGradeRules + allowAdditionalCores
+  const orderBatchCheck = validateAiStructureOrder(
+    { ...input22, engineInput: { ...input22.engineInput, editorGradeRules: true, flexibleClosing: true, wholeLiveRules: true, allowAdditionalCores: true } },
+    { schema: 'ai-structure-plans-v4', plans: [['u0', 'u3', 'u4', 'u5', 'u14'], ['u0', 'u7', 'u8', 'u9', 'u10', 'u14']] },
+  );
+  assert.equal(orderBatchCheck.plans.length, 1);
+  assert.ok(orderBatchCheck.issues.some((i) => i.code === 'AI_VARIANT_CLOSING_DUPLICATE'));
+
+  // 7) createAiStructurePlans v12 auto-refinement pass: attempt 1 returns 1 valid + 1 overlapping plan -> attempt 2 sees physically excluded units and completes 3 variants!
+  await mkdir(verifyTmpRoot, { recursive: true });
+  const sibProj = await mkdtemp(join(verifyTmpRoot, 'sib-plans-'));
+  t.after(() => rm(sibProj, { recursive: true, force: true }));
+  const calls = [];
+  const plansSvc = createAiStructurePlans({
+    readInput: async () => input22,
+    modelIdentity: { provider: 'deepseek', model: 'deepseek-chat', endpoint: 'https://api.deepseek.com/responses' },
+    modelClient: async ({ input: rawReq }) => {
+      const parsed = JSON.parse(rawReq);
+      calls.push(parsed);
+      if (calls.length === 1) {
+        return {
+          schema: AI_STRUCTURE_VERSION,
+          prices: prices22,
+          plans: [
+            seq1,
+            ['u0', 'u3', 'u7', 'u9', 'u15'], // overlaps u3 -> rejected!
+          ],
+        };
+      }
+      // Attempt 2: verify seq1 body units (u3, u4, u12, u14) were physically excluded in request!
+      assert.equal(parsed.units.some((u) => u.id === 'u3'), false, 'attempt 2 must physically exclude u3');
+      assert.ok(parsed.feedback?.some((f) => f.code === 'AI_VARIANT_OVERLAP_EXCEEDED'));
+      return {
+        schema: AI_STRUCTURE_VERSION,
+        prices: prices22,
+        plans: [seq2, seq3],
+      };
+    },
+  });
+  const initStatus = await plansSvc.status(sibProj, { sourceId: input22.scope.sourceId, productId: input22.scope.productId, intervalId: input22.scope.intervalId });
+  await plansSvc.generate(sibProj, { sourceId: input22.scope.sourceId, productId: input22.scope.productId, intervalId: input22.scope.intervalId, confirmed: true, confirmationId: initStatus.confirmation.id });
+  await plansSvc.wait();
+  const finalStatus = await plansSvc.status(sibProj, { sourceId: input22.scope.sourceId, productId: input22.scope.productId, intervalId: input22.scope.intervalId });
+  assert.equal(calls.length, 2);
+  assert.equal(finalStatus.plans.length, 3, `expected auto-refinement to complete 3 plans; status=${JSON.stringify(finalStatus.issues)}`);
+
+  // 8) Codex P1/P2 regressions:
+  //    a) mid-body purchase + closing purchase never leave 0 reachable purchases
+  //    b) dependent `requires` closure preserves sole reachable core & current price anchor
+  //    c) shared-mode Peer B replays v12 sibling-refinement round (with previousPrices) cleanly with 0 model calls
+  const p1Eligible = input22.engineInput.candidates.map((c) => ({
+    candidateId: c.id,
+    startMs: c.startMs,
+    endMs: c.endMs,
+    review: c.details.composition,
+  }));
+  const candMap = new Map(input22.engineInput.candidates.map((c) => [c.id, c]));
+  // Filter to only 2 purchases (u2 midPurchase + u14 closingPurchase) to verify anti-deadlock preservation
+  const twoPurchaseItems = p1Eligible.filter((i) => !['u15', 'u16', 'u21'].includes(i.candidateId)).map((i) => structuredClone(i));
+  // Pad back to >=20 items using extra core items so physical exclusion stays active
+  for (let k = 0; k < 3; k++) {
+    const id = `extra-core-${k}`;
+    twoPurchaseItems.push({
+      candidateId: id,
+      startMs: 200000 + k * 5000,
+      endMs: 204000 + k * 5000,
+      review: { status: 'confirmed', roles: ['core'], coreTier: 'secondary', requires: [], excludes: [], conditions: {} },
+    });
+  }
+  const poolMidPurchase = buildSiblingExclusionPool({
+    openingId: 'u0',
+    previousSequences: [['u0', 'u2', 'u3', 'u4', 'u14']],
+    eligibleItems: twoPurchaseItems,
+    candidatesById: candMap,
+  });
+  const blockedMidSet = new Set([...poolMidPurchase.excludedIds, ...poolMidPurchase.dependentExcludedIds]);
+  const reachablePurchases = twoPurchaseItems.filter((i) => i.candidateId !== 'u0' && i.review.roles.includes('purchase') && !blockedMidSet.has(i.candidateId));
+  assert.ok(reachablePurchases.length > 0, 'mid-body + closing purchases must never leave zero reachable purchase candidates');
+  assert.deepEqual(poolMidPurchase.unusedPurchaseIds, [], 'cooled mid-body purchase u2 must never be reported as an unused closing alternative');
+
+  // b1) Sole core depending on cooled non-core unit (`cooledTrust`) -> core guard unexcludes `cooledTrust` via requires closure
+  const baseNonCore = twoPurchaseItems.filter((i) => !i.review.roles.includes('core') && !i.review.roles.includes('price')).slice();
+  const cooledTrust = { candidateId: 'cooledTrust', startMs: 12000, endMs: 18000, review: { status: 'confirmed', roles: ['trust'], requires: [], excludes: [], conditions: {} } };
+  const soleDepCore = { candidateId: 'soleCore', startMs: 20000, endMs: 28000, review: { status: 'confirmed', roles: ['core'], coreTier: 'secondary', requires: ['cooledTrust'], excludes: [], conditions: {} } };
+  const depCoreEligible = [
+    ...baseNonCore,
+    cooledTrust,
+    soleDepCore,
+    ...Array.from({ length: 20 }, (_, k) => ({ candidateId: `fill-core-${k}`, startMs: 220000 + k * 2000, endMs: 221500 + k * 2000, review: { status: 'confirmed', roles: ['pain'], requires: [], excludes: [], conditions: {} } })),
+  ];
+  const depCoreMap = new Map(depCoreEligible.map((i) => [i.candidateId, { id: i.candidateId, startMs: i.startMs, endMs: i.endMs, sourceId: 'src-sib' }]));
+  const depCorePool = buildSiblingExclusionPool({
+    openingId: 'u0',
+    previousSequences: [['u0', 'cooledTrust', 'u14']],
+    eligibleItems: depCoreEligible,
+    candidatesById: depCoreMap,
+  });
+  const depCoreBlocked = new Set([...depCorePool.excludedIds, ...depCorePool.dependentExcludedIds]);
+  assert.equal(depCoreBlocked.has('soleCore'), false, 'dependent core depending on cooled trust must stay reachable');
+
+  // b2) Sole current-price anchor depending on cooled non-price unit (`cooledTrust`) -> price guard unexcludes `cooledTrust` via requires closure
+  const soleDepPrice = { candidateId: 'solePrice', startMs: 30000, endMs: 37000, review: { status: 'confirmed', roles: ['price'], price: { kind: 'current', evidence: [1] }, requires: ['cooledTrust'], excludes: [], conditions: {} } };
+  const spareCore = { candidateId: 'spareCore', startMs: 38000, endMs: 45000, review: { status: 'confirmed', roles: ['core'], coreTier: 'secondary', requires: [], excludes: [], conditions: {} } };
+  const depPriceEligible = [
+    ...baseNonCore,
+    cooledTrust,
+    spareCore,
+    soleDepPrice,
+    ...Array.from({ length: 20 }, (_, k) => ({ candidateId: `fill-price-${k}`, startMs: 220000 + k * 2000, endMs: 221500 + k * 2000, review: { status: 'confirmed', roles: ['pain'], requires: [], excludes: [], conditions: {} } })),
+  ];
+  const depPriceMap = new Map(depPriceEligible.map((i) => [i.candidateId, { id: i.candidateId, startMs: i.startMs, endMs: i.endMs, sourceId: 'src-sib' }]));
+  const depPricePool = buildSiblingExclusionPool({
+    openingId: 'u0',
+    previousSequences: [['u0', 'cooledTrust', 'u14']],
+    eligibleItems: depPriceEligible,
+    candidatesById: depPriceMap,
+  });
+  const depPriceBlocked = new Set([...depPricePool.excludedIds, ...depPricePool.dependentExcludedIds]);
+  assert.equal(depPriceBlocked.has('solePrice'), false, 'dependent sole current-price anchor depending on cooled trust must stay reachable');
+
+  // c) Shared-mode Peer B deterministic replay parity across v12 sibling-refinement rounds with previousPrices
+  const sharedA = await mkdtemp(join(verifyTmpRoot, 'sib-shared-a-'));
+  const sharedB = await mkdtemp(join(verifyTmpRoot, 'sib-shared-b-'));
+  t.after(() => rm(sharedA, { recursive: true, force: true }));
+  t.after(() => rm(sharedB, { recursive: true, force: true }));
+  const tasks = new Map();
+  const ledger = [];
+  let peerCalls = 0;
+  const sharedCoord = {
+    validateSource: async () => {},
+    prepareExisting: async (_r, _s, req) => {
+      const taskKey = sharedHash(req.payload);
+      const found = tasks.get(taskKey);
+      if (found?.snapshot) return { mode: 'reuse', taskKey, result: { sha256: found.sha256 }, snapshot: found.snapshot };
+      return { mode: 'publish', taskKey };
+    },
+    acquire: async (d) => {
+      tasks.set(d.taskKey, {});
+      return { attemptId: `att-${d.taskKey.slice(0, 8)}` };
+    },
+    complete: async (_r, d, _att, payload) => {
+      const snapshot = { dataHash: d.taskKey, payload: structuredClone(payload) };
+      const sha256 = sharedHash(snapshot);
+      tasks.set(d.taskKey, { snapshot, sha256 });
+      ledger.push({ taskKey: d.taskKey, sha256, snapshot });
+    },
+    fail: async () => {},
+    read: async (_r, d) => tasks.get(d.taskKey)?.snapshot,
+    history: async () => ({
+      results: ledger.map((e) => ({
+        taskKey: e.taskKey,
+        result: { sha256: e.sha256 },
+        catalog: { action: 'structure-plans', scope: { startMs: 0, endMs: 260000 }, provenance: { inputRevision: 'rev-1' } },
+      })),
+    }),
+    historicalArtifact: async (_r, _s, taskKey) => {
+      const entry = tasks.get(taskKey);
+      return { descriptor: { taskKey }, result: { sha256: entry.sha256 }, snapshot: entry.snapshot };
+    },
+  };
+  const sharedInput = {
+    ...input22,
+    visibility: 'shared',
+    analysisVersion: 'rev-1',
+    baselineDescriptor: { taskKey: 'base', result: { sha256: 'b'.repeat(64) } },
+  };
+  const svcA = createAiStructurePlans({
+    readInput: async () => sharedInput,
+    modelIdentity: { provider: 'deepseek', model: 'deepseek-chat', endpoint: 'https://api.deepseek.com/responses' },
+    sharedAnalysis: sharedCoord,
+    modelClient: async () => {
+      peerCalls += 1;
+      if (peerCalls === 1) return { schema: AI_STRUCTURE_VERSION, prices: prices22, plans: [seq1, ['u0', 'u3', 'u7', 'u9', 'u15']] };
+      return { schema: AI_STRUCTURE_VERSION, prices: prices22, plans: [seq2, seq3] };
+    },
+  });
+  const initShared = await svcA.status(sharedA, { sourceId: sharedInput.scope.sourceId, productId: sharedInput.scope.productId, intervalId: sharedInput.scope.intervalId });
+  await svcA.generate(sharedA, { sourceId: sharedInput.scope.sourceId, productId: sharedInput.scope.productId, intervalId: sharedInput.scope.intervalId, confirmed: true, confirmationId: initShared.confirmation.id });
+  await svcA.wait();
+  assert.equal(ledger.length, 2, 'shared peer A publishes both round 1 and sibling-refinement round 2');
+
+  const svcB = createAiStructurePlans({
+    readInput: async () => sharedInput,
+    modelIdentity: { provider: 'deepseek', model: 'deepseek-chat', endpoint: 'https://api.deepseek.com/responses' },
+    sharedAnalysis: sharedCoord,
+    modelClient: async () => { throw new Error('Peer B must replay both shared v12 rounds without calling model'); },
+  });
+  const replayedB = await svcB.status(sharedB, { sourceId: sharedInput.scope.sourceId, productId: sharedInput.scope.productId, intervalId: sharedInput.scope.intervalId });
+  assert.equal(replayedB.plans.length, 3, `Peer B must deterministically import all 3 shared plans: ${JSON.stringify(replayedB.issues)}`);
 });
 

@@ -36,12 +36,13 @@ export async function rebindRestoredProject(stage, target, sources, options = {}
       const oldReviewIdentity = hash({ manifest: hash(oldText), sourceId: source.sourceId, assetPath: source.assetPath, fingerprint: source.fingerprint, durationMs: source.durationMs });
       if (review && review.identity !== oldReviewIdentity) throw new ProjectBackupError('接缝修改与备份来源不一致，不能安全恢复');
       const plan = planAudioSegments(source.durationMs);
-      const oldIdentity = hash(JSON.stringify({ sourceId: source.sourceId, assetPath: source.assetPath, fingerprint: source.fingerprint, durationMs: source.durationMs, plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model: 'volc.bigasr.auc_turbo', audio: 'mp3-16k-mono-32k' }));
+      const segmentIdentityFor = (model, fp) => hash(JSON.stringify({ sourceId: source.sourceId, assetPath: source.assetPath, fingerprint: fp, durationMs: source.durationMs, plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model, audio: 'mp3-16k-mono-32k' }));
+      const matchedModel = ['volc.bigasr.auc_turbo', 'volc.seedasr.auc'].find((model) => manifest.identity === segmentIdentityFor(model, source.fingerprint));
       // Only rebind a recognized plan. An unknown incomplete plan cannot safely resume.
-      if (manifest.identity !== oldIdentity && manifest.segments.some(segment => segment.status !== 'complete')) throw new ProjectBackupError('旧分段计划无法安全恢复，未重新请求任何分段');
-      if (manifest.identity === oldIdentity) {
+      if (!matchedModel && manifest.segments.some(segment => segment.status !== 'complete')) throw new ProjectBackupError('旧分段计划无法安全恢复，未重新请求任何分段');
+      if (matchedModel) {
         manifest.restoreProvenance = { identity: manifest.identity, backupId: options.backupId };
-        manifest.identity = hash(JSON.stringify({ sourceId: source.sourceId, assetPath: source.assetPath, fingerprint, durationMs: source.durationMs, plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model: 'volc.bigasr.auc_turbo', audio: 'mp3-16k-mono-32k' }));
+        manifest.identity = segmentIdentityFor(matchedModel, fingerprint);
         await save(manifestPath, manifest);
       }
       if (review) { review.restoreProvenance = { identity: review.identity, backupId: options.backupId }; review.identity = hash({ manifest: hash(await readFile(manifestPath, 'utf8')), sourceId: source.sourceId, assetPath: source.assetPath, fingerprint, durationMs: source.durationMs }); await save(reviewPath, review); }
