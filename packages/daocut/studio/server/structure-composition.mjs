@@ -475,6 +475,24 @@ export function buildSiblingExclusionPool({
     }
   }
 
+  const findIntervalTwins = (id) => {
+    const c = candidatesById?.get(id) ?? eligibleById.get(id);
+    if (!c || !Number.isFinite(c.startMs) || !Number.isFinite(c.endMs) || c.endMs <= c.startMs) return [id];
+    const src = c.sourceId ?? '__default__';
+    const dur = c.endMs - c.startMs;
+    const out = [id];
+    for (const item of eligibleItems ?? []) {
+      if (!item || item.candidateId === id) continue;
+      const itemSrc = item.sourceId ?? candidatesById?.get(item.candidateId)?.sourceId ?? '__default__';
+      if (itemSrc !== src) continue;
+      const is = item.startMs, ie = item.endMs;
+      if (!Number.isFinite(is) || !Number.isFinite(ie) || ie <= is) continue;
+      const ov = Math.min(c.endMs, ie) - Math.max(c.startMs, is);
+      if (ov > 0 && ov / Math.min(dur, ie - is) >= 0.8) out.push(item.candidateId);
+    }
+    return out;
+  };
+
   const usedClosingPurchaseIds = [];
   const usedClosingSeen = new Set();
   const usedBodyOrder = [];
@@ -482,17 +500,22 @@ export function buildSiblingExclusionPool({
 
   for (const seq of siblings) {
     const lastId = seq.length > 1 ? seq.at(-1) : null;
-    if (lastId && lastId !== openingId && eligibleById.get(lastId)?.review?.roles?.includes('purchase') && !usedClosingSeen.has(lastId)) {
-      usedClosingSeen.add(lastId);
-      usedClosingPurchaseIds.push(lastId);
+    if (lastId && lastId !== openingId && eligibleById.get(lastId)?.review?.roles?.includes('purchase')) {
+      for (const tid of findIntervalTwins(lastId)) {
+        if (tid === openingId || usedClosingSeen.has(tid)) continue;
+        if (!eligibleById.get(tid)?.review?.roles?.includes('purchase') && tid !== lastId) continue;
+        usedClosingSeen.add(tid);
+        usedClosingPurchaseIds.push(tid);
+      }
     }
     for (const id of seq.slice(1)) {
       if (!id || id === openingId || exemptChainIds.has(id)) continue;
-      const roles = eligibleById.get(id)?.review?.roles ?? [];
-      if (!roles.some(r => SIBLING_COOLDOWN_ROLES.includes(r))) continue;
-      if (!usedBodySeen.has(id)) {
-        usedBodySeen.add(id);
-        usedBodyOrder.push(id);
+      for (const tid of findIntervalTwins(id)) {
+        if (!tid || tid === openingId || exemptChainIds.has(tid) || usedBodySeen.has(tid)) continue;
+        const roles = eligibleById.get(tid)?.review?.roles ?? [];
+        if (!roles.some(r => SIBLING_COOLDOWN_ROLES.includes(r))) continue;
+        usedBodySeen.add(tid);
+        usedBodyOrder.push(tid);
       }
     }
   }

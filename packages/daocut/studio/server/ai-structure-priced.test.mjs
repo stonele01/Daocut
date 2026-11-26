@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { createAiStructureRequest, validateAiStructureResponse, AI_STRUCTURE_VERSION } from './ai-structure.mjs';
 import { aiStructurePrompt } from './ai-structure.mjs';
-import { flexibleInput, getAiPricedCoverage, inspectAiPricedInput } from './ai-structure-priced.mjs';
+import { flexibleInput, getAiPricedCoverage, inspectAiPricedInput, WHOLE_LIVE_VERSION } from './ai-structure-priced.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
 import { sharedHash } from './shared-analysis.mjs';
 
@@ -41,7 +41,7 @@ const prices = [
 const validate = (input, plans, extra = {}, options) => validateAiStructureResponse(input, { schema: AI_STRUCTURE_VERSION, prices, plans, ...extra }, options);
 
 test('the current rule accepts three selling points within 30–40 seconds and keeps v9 strict', () => {
-  const input = fixture(), route = ['c0', 'c1', 'c6', 'c7', 'c4', 'c9'];
+  const input = fixture(), route = ['c0', 'c1', 'c4', 'c6', 'c7', 'c9'];
   for (const list of [input.engineInput.cues, input.engineInput.candidates]) {
     for (const [index, cue] of list.entries()) {
       cue.startMs = index * 8500;
@@ -199,43 +199,45 @@ test('a verified saved response is rechecked without changing the original resul
 
 test('three substantive routes per opening across rounds, no extra route for a different closing, and shortages are allowed', () => {
   const input = fixture(), routes = [1, 6, 7, 8].map(core => ['c0', `c${core}`, 'c4', 'c5']);
-  const first = validate(input, [...routes, ['c0', 'c1', 'c4', 'c9']]);
+  const validateV11 = (inp, plans, extra = {}, options) => validateAiStructureResponse(inp, { schema: WHOLE_LIVE_VERSION, prices, plans, ...extra }, options);
+  const first = validateV11(input, [...routes, ['c0', 'c1', 'c4', 'c9']]);
   assert.equal(first.plans.length, 3);
   assert.ok(first.issues.some(issue => issue.code === 'AI_VARIANT_NOT_DISTINCT'));
   assert.ok(first.issues.some(issue => issue.code === 'AI_OPENING_VARIANT_LIMIT'));
-  assert.equal(validate(input, [routes[3]], {}, { previous: first.sequences }).plans.length, 0);
-  const short = validate(input, [routes[0]]);
+  assert.equal(validateV11(input, [routes[3]], {}, { previous: first.sequences }).plans.length, 0);
+  const short = validateV11(input, [routes[0]]);
   assert.equal(short.plans.length, 1);
   assert.equal(short.modelComplete, true, 'one feasible route is not a failed round');
-  assert.equal(getAiPricedCoverage(input, first.sequences).perOpening[0].distinctCount, 3);
-  assert.equal(validate(input, [['c0', 'c4', 'c5']]).plans.length, 0, 'no selling point and too short');
+  assert.equal(getAiPricedCoverage(flexibleInput(input, WHOLE_LIVE_VERSION), first.sequences).perOpening[0].distinctCount, 3);
+  assert.equal(validateV11(input, [['c0', 'c4', 'c5']]).plans.length, 0, 'no selling point and too short');
 });
 
 test('fallback closing accepts verified unit price, benefit, or price-free core', () => {
   const input = fixture(), engine = input.engineInput;
+  const validateV11 = (inp, plans, extra = {}) => validateAiStructureResponse(inp, { schema: WHOLE_LIVE_VERSION, prices, plans, ...extra });
   engine.candidates = engine.candidates.filter(c => ['c0', 'c1', 'c3', 'c6'].includes(c.id));
   const price = engine.candidates.find(c => c.id === 'c3');
   price.text = engine.cues[3].text = '十九块九，到手二十四包，一包卫生纸八毛钱';
   delete price.details.composition.price;
   const quote = [{ id: 'c3', kind: 'current', evidence: [123] }];
   const plan = ['c0', 'c1', 'c6', 'c3'];
-  assert.ok(inspectAiPricedInput(flexibleInput(input).engineInput).ready);
-  assert.equal(validate(input, [plan], { prices: quote }).plans.length, 1);
-  assert.equal(validate(input, [['c0','c1','c3','c6']], { prices: quote }).plans.length, 0);
+  assert.ok(inspectAiPricedInput(flexibleInput(input, WHOLE_LIVE_VERSION).engineInput).ready);
+  assert.equal(validateV11(input, [plan], { prices: quote }).plans.length, 1);
+  assert.equal(validateV11(input, [['c0','c1','c3','c6']], { prices: quote }).plans.length, 0);
   price.tags = ['价格机制'];
   price.details.composition.roles = ['trust'];
-  const body = JSON.parse(createAiStructureRequest(input).input);
+  const body = JSON.parse(createAiStructureRequest(input, { version: WHOLE_LIVE_VERSION }).input);
   assert.equal(body.rules.purchaseLast, false);
   assert.ok(body.units.find(unit => unit.id === 'c3').roles.includes('price'));
-  assert.equal(validate(input, [plan], { prices: quote }).plans.length, 1);
-  assert.throws(() => validate(input, [plan], { prices: [] }), /全部价格/);
+  assert.equal(validateV11(input, [plan], { prices: quote }).plans.length, 1);
+  assert.throws(() => validateV11(input, [plan], { prices: [] }), /全部价格/);
   price.tags = [];
   price.text = engine.cues[3].text = '下单还额外赠送一个收纳袋';
   price.details.composition.roles = ['offer'];
-  assert.equal(validate(input, [plan], { prices: [] }).plans.length, 1);
+  assert.equal(validateV11(input, [plan], { prices: [] }).plans.length, 1);
   price.text = engine.cues[3].text = '有多个老顾客回购';
   price.details.composition.roles = ['trust'];
-  assert.equal(validate(input, [['c0','c1','c3','c6']], { prices: [] }).plans.length, 1);
+  assert.equal(validateV11(input, [['c0','c1','c3','c6']], { prices: [] }).plans.length, 1);
   assert.equal(validateAiStructureResponse(input, {schema:'ai-structure-plans-v8', plans:[plan], prices:[]}).plans.length, 0);
 });
 

@@ -1,4 +1,4 @@
-import { createDeepSeekTextClient } from 'daocut/analysis-services';
+import { createDeepSeekTextClient, createDeepSeekVisionClient } from 'daocut/analysis-services';
 import { createProductVisionClient } from './product-vision-client.mjs';
 
 /** Called only by the trusted Studio utility process; no credential-returning renderer IPC. */
@@ -23,6 +23,27 @@ export function createDesktopTextService({ roster, company = () => null, quota =
     }
     if (message?.operation === 'public-config') return roster()?.analysisModel() ?? null;
     if (message?.operation === 'public-visual-config') return roster()?.visualModel() ?? null;
+    if (message?.operation === 'execute-deepseek-vision') {
+      const currentVisual = roster()?.visualModel();
+      const isDeepSeekVisual = Boolean(currentVisual && (/deepseek/i.test(String(currentVisual.model ?? '')) || /deepseek\.com/i.test(String(currentVisual.baseUrl ?? '')) || currentVisual.provider === 'deepseek'));
+      if (!isDeepSeekVisual
+        || (message.expectedConfig && JSON.stringify(currentVisual) !== JSON.stringify(message.expectedConfig))) {
+        throw Object.assign(new Error('视觉模型配置已变化，请重新确认'), { code: 'MODEL_INPUT_CHANGED' });
+      }
+      const visionClient = createDeepSeekVisionClient({
+        ...(fetchImpl !== globalThis.fetch ? { fetch: fetchImpl } : {}),
+        apiFormat: currentVisual.api === 'openai-responses' ? 'responses' : 'auto',
+        getPublicConfig: async () => roster()?.visualModel() ?? null,
+        getConfig: async () => {
+          const liveVisual = roster()?.visualModel();
+          if (message.expectedConfig && JSON.stringify(liveVisual) !== JSON.stringify(message.expectedConfig)) {
+            throw Object.assign(new Error('视觉模型配置已变化'), { code: 'MODEL_INPUT_CHANGED' });
+          }
+          return roster()?.visualModel(true) ?? null;
+        },
+      });
+      return visionClient({ system: message.system, input: message.input, images: message.images });
+    }
     if (message?.operation === 'execute-visual') return createProductVisionClient({
       getPublicConfig: async () => roster()?.visualModel() ?? null, getConfig: async () => roster()?.visualModel(true) ?? null,
       ...(fetchImpl !== globalThis.fetch ? { fetch: fetchImpl } : {}), ...(visualStream ? { stream: visualStream } : {}), quota,

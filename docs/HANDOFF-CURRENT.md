@@ -1,5 +1,30 @@
 # Daocut 当前交接
 
+## 2026-11-26 音画双锁、Visual Payoff 延展、全程严格时间单调与 11.23 豆包 2.0 + DeepSeek-V4.1 真实重跑（`feat/whole-live-pipeline-0.2.91`，基于 `07fe01b`，包版本保持 `0.2.94`）
+
+- **约束遵守**：未打包 Windows NSIS `.exe`、未改动版本号（`0.2.94`）、未推送、未修改 `D:\Daocut\`、`D:\OpenFilm\`、`G:\` 原目录及 `.fix286`/`.fix278`/`.p29`。
+- **四大实战硬伤修复清单**：
+  1. **听觉+视觉双锁封杀助播/场外音/全程低头废镜头**：
+     - 听觉层（`packages/daocut/studio/server/audio-speaker-anchor.mjs`、`speech-granularity.mjs`、`text-structure.mjs`、`live-analysis.mjs`）：`speaker !== primarySpeaker` 一律按 `offscreen_assistant` 100% 硬拦截剔除（不限时长）；新增 16kHz PCM 基频 Pitch F0 + 频谱质心声学校验（含八度倍频谐波保护与跨窗说话人对齐）防止编号漂移与同麦串音。
+     - 视觉层（`packages/daocut/studio/server/deepseek-vision-client.mjs`、`lightweight-visual-tags.mjs`、`desktop-analysis-services.mjs`、`apps/desktop/src/desktop-analysis-service.mjs`、`apps/desktop/src/agent-roster.mjs`、`structure-plans.mjs`）：接通 `deepseek-flash`（DeepSeek-V4.1-Flash）Chat Completions `image_url` 与 Responses API `input_image` 关键帧拼图审查（含试穿模特展示识别、同时间窗双胞胎候选去重与拒审传递 `propagateIdenticalIntervalVisualVerdicts`、离线 `256x456` RGB 兜底及无全片人脸基线保护）；严格保护 `closeup_showcase` 与 `host_up_facing`，一票否决 `non_host_or_offscreen` 与 `head_down_reject`（`AI_ORDER_VISUAL_REJECT`），且仅限本地私密视角透传 `localVisualTags`（保持共享 `inputHash` 不变）。
+  2. **视觉承诺兑现（Visual Payoff Lock）**：
+     - `applyVisualPayoffExtensions`（`lightweight-visual-tags.mjs`）与 `isVerifiedPhysicalCut`（`speech-granularity.mjs`）：台词命中「看上身/看这个型/看版型/看区别/摸摸」等短语时，抽检后续 `0.6s / +1.5s / +2.4s` 帧，由 `deepseek-flash`（本地兜底严格仅认 `closeup_showcase`）确认真实展示画面后将 `endMs` 物理向后延展 `1.2s–2.5s`（含画面兑现切片单刀放宽至 `5.5s`）并写入防篡改审计记录。
+  3. **全程严格时间递增与片尾钩子禁入**：
+     - `ai-structure-order.mjs`、`ai-structure-priced.mjs`、`prompts/03-compose-structure-v12.txt`：`editorGradeRules`（`v12`）下取消结尾 `purchase` 与 `price/offer` 的时间倒流豁免，从第 2 刀至全片最后 1 刀强制 `unit[i].startMs >= unit[i-1].endMs`（保留 `v11` 向后兼容）；`isDisqualifiedTailOpening` 与 `ai-structure-curated.mjs` 统一剥夺 `>= 85%` 片尾（`>= 40s`）及包含 `刷新去拍/直接去拍/不要占订单` 的开头资格；`ai-structure-curated.mjs` 同 `opening.group` 按分数优选钩子；`structure-composition.mjs` 为 `buildSiblingExclusionPool` 补齐同时间段双胞胎冷却。
+  4. **卖点快刀细拆与消灭悬空残句**：
+     - `speech-granularity.mjs`、`text-structure.mjs`：纯口播目标 `1.0s–3.8s`、硬上限 `4.2s`（`restorePhysicalCuts` 与 `AI_ORDER_CLIP_TOO_LONG` 同步卡控，兼容无逐词时间戳 VTT 测试）；剥离或阻断句尾悬空连词（`因为/所以/而且/但是` 等，`AI_ORDER_DANGLING_CLAUSE`）；多段拆分后若无显式逼单信号，剥除误继承的 `行动指令`/`逼单` 标签并安全回落至 `卖点`。
+- **Codex MCP 独立只读终审（`cwd: D:\CodexWork\Daocut\.feat-0291`，`model: "gpt-5.6-sol"`，`sandbox: "read-only"`）**：
+  - 分 Pass A（音频/视觉/粒度/桌面接线）与 Pass B（拼结构/排序/测试），首轮分别指出 5 项（1 Blocking 桌面生产接线 + 4 High）与 3 项（1 High 片尾去拍规则 + 2 Medium）问题；全部修复并补充回归单测后复审，**Pass A 与 Pass B 均已明确返回 `PASS`**。
+- **隔离实测结果（`.tmp/`，`OPENFILM_*` 与 `DAOCUT_COMPANY_*` 已清理）**：
+  - `git diff --check`、`npx pnpm@9.15.9 typecheck`、`npx pnpm@9.15.9 build`（`daocut` + `@daocut/desktop`）全部通过（exit 0）。
+  - 核心服务端与桌面端 16 个测试套件（`upgrade-0294.test.mjs`、`acceptance-1123.test.mjs`、`text-structure.test.mjs`、`structure-composition.test.mjs`、`structure-plans.test.mjs`、`ai-structure.test.mjs`、`ai-structure-order.test.mjs`、`ai-structure-priced.test.mjs`、`ai-structure-plans.test.mjs`、`ai-structure-curated.test.mjs`、`live-analysis-windows.test.mjs`、`providers/doubao.test.mjs`、`providers/doubao-standard.test.mjs`、`desktop-analysis-services.test.mjs`、`apps/desktop/src/desktop-analysis-service.test.mjs`、`apps/desktop/src/product-vision-client.test.mjs`）：**235/235 全部通过**（0 失败，0 跳过）。
+  - `npm --prefix apps/company-service test`（`DAOCUT_COMPANY_TEST_ROOT` 指向 `.tmp/company-service-test`）：**47/47 全部通过**。
+- **`11.23` 真实豆包 2.0 + `deepseek-flash` V4.1 双品端到端（`.tmp/e2e-real-1123/`）**：
+  - **《全羊毛马甲》**（60 cues / 581 words / 42 候选）：V4.1 视觉分类 `closeup_showcase=11, host_up_facing=25, non_host_or_offscreen=1, head_down_reject=5`（拒绝 6 条）；Visual Payoff 延展 2 条，其中「你自己看这个型。」从 `01:10:21.68 -> 01:10:22.52` 实测延展至 `01:10:24.92`（`+2400ms`）；1 钩 3 变体 `postHookOverlap = 4.5% / 0.0% / 16.6%`（`<= 20%`）、第 2 刀至末尾 100% 严格递增；覆盖导出 3 条 `1.3x` `.mp4`（`17.4s` / `13.97s` / `14.53s`，`ffprobe` 均含 `h264 + aac` 完整音画流）及合并剪映草稿（`encodes=23`, `lastEncoder=h264_mf`）。
+  - **《双仓眼部精华》**（`volc.seedasr.auc`，146 cues / 1935 words / 81 候选）：豆包 2.0 分离主讲 `speaker="1"`（124 cues / `285240ms`）与 `03:40+` 助播 `speaker="2"`（22 cues / `41800ms`），硬拦截助播 10 条、声学失配标记 17 处；V4.1 视觉分类 `closeup_showcase=16, host_up_facing=57, head_down_reject=8`（拒绝 8 条含 `03:40:51` / `03:41:32` 低头镜头），Visual Payoff 延展 2 条（`03:35:44` 手背涂抹对比延至 `03:35:49.19` 与 `03:35:51.59`）；1 钩 3 变体 `postHookOverlap = 10.2% / 6.9% / 0.0%`（`<= 20%`）、第 2 刀至末尾（含 `03:40:58.92` 结尾逼单）100% 严格递增；覆盖导出 3 条 `1.3x` `.mp4`（`21.97s` / `20.40s` / `22.37s`）。
+
+---
+
 ## 2026-11-26 开箱默认豆包 ASR 2.0 满血增强与「共享第 1 刀钩子、钩子后主体物理互斥」收口（`feat/whole-live-pipeline-0.2.91`，基线 `78f8889`，包版本保持 `0.2.94`）
 
 - **改动范围与约束遵守**：未构建 Windows NSIS `.exe`、未修改版本号（`packages/daocut/package.json` 与 `apps/desktop/package.json` 仍为 `0.2.94`）、未推送、未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`G:\直播片段\` / `G:\DaocutRecovery\` 原文件及 `.fix286` / `.fix278` / `.p29`。

@@ -7,7 +7,7 @@ import {
   buildSiblingExclusionPool,
   validateSiblingVariantExclusion,
 } from './structure-composition.mjs';
-import { isHeadlessNumericQuote, isPriceComparisonText, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
+import { hasDanglingTrailingConjunction, isHeadlessNumericQuote, isPriceComparisonText, MAX_CUT_DURATION_MS, MAX_VISUAL_PAYOFF_CUT_MS, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
 import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
 
 export { computePostHookOverlap, buildSiblingExclusionPool, validateSiblingVariantExclusion };
@@ -35,6 +35,22 @@ const tagFor = { hook: '钩子', story: '故事', pain: '痛点', core: '卖点'
 const genericNotes = new Set(['仅依据 ASR；画面、声音和句级边界待核实', '未检查原音及画面']);
 const notesFor = item => (item.details?.review ?? []).filter(note => nonempty(note) && !genericNotes.has(note));
 
+const TAIL_CTA_OPENING_RE = /(?:对[，,]*)?(?:刷新|直接)去拍|^(?:赶紧|快|马上)?去拍|不要占订单|下一个了|在小黄车.*?(?:拍|链接)/u;
+
+/**
+ * Disqualify tail-end CTA wrap-ups and explicit "刷新去拍/直接去拍/不要占订单" directives from opening hooks
+ * regardless of assigned role or whether the product lecture is shorter than 120s.
+ */
+export function isDisqualifiedTailOpening(item, scope) {
+  const text = String(item?.text ?? '').trim();
+  if (TAIL_CTA_OPENING_RE.test(text)) return true;
+  const scopeDur = Number.isFinite(scope?.startMs) && Number.isFinite(scope?.endMs) ? Math.max(0, scope.endMs - scope.startMs) : 0;
+  const isTailZone = scopeDur >= 40_000 && Number.isFinite(item?.startMs) && ((item.startMs - scope.startMs) / scopeDur >= 0.85);
+  if (!isTailZone) return false;
+  const roles = item?.review?.roles ?? [];
+  return roles.includes('purchase') || /(?:去拍|小黄车|一号链接|赶紧抢|下单)/u.test(text);
+}
+
 export function inspectAiOrderInput(engineInput) {
   const inspected = inspectAiCompositionInput(engineInput);
   const issues = inspected.issues.filter(issue => !issue.code.startsWith('MISSING_'));
@@ -51,7 +67,26 @@ export function inspectAiOrderInput(engineInput) {
     };
     if (counts.get(item.candidateId) !== 1) add('AI_ORDER_DUPLICATE_ID', '话术编号重复，不能确认取用的是哪一段。');
     if (item.review?.speakerRole === 'offscreen_assistant') add('AI_ORDER_OFFSCREEN_SPEAKER', '助播/场控插话（offscreen_assistant），不能作为主讲述话术或开头进入成片。');
+    const vt = candidate?.details?.visualTag ?? engineInput.localVisualTags?.[item.candidateId];
+    if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) {
+      add('AI_ORDER_VISUAL_REJECT', `画面审片未通过（${vt.vlmLabel || 'visual_reject'}：${vt.visualReason || '助播出镜/场外画外音或全程低头废镜头'}），已一票否决剔除。`);
+    }
+    if (engineInput.editorGradeRules && (item.review?.danglingClause === true || hasDanglingTrailingConjunction(item.text))) {
+      add('AI_ORDER_DANGLING_CLAUSE', '句尾残留悬空连词（如“因为/所以/但是”），不能作为独立片段进入成片。');
+    }
     if (engineInput.editorGradeRules && (item.endMs - item.startMs) < MIN_CUT_DURATION_MS) add('AI_ORDER_CLIP_TOO_SHORT', `片段不足 ${MIN_CUT_DURATION_MS}ms（原速），存在闪帧碎刀风险，不能进入主成片。`);
+    const maxCutMs = candidate?.details?.granularity?.visualPayoff ? MAX_VISUAL_PAYOFF_CUT_MS : MAX_CUT_DURATION_MS;
+    const hasWordTokens = Array.isArray(engineInput.words) && engineInput.words.length > 0;
+    const spanWords = hasWordTokens
+      ? engineInput.words.filter(w => Number.isFinite(w?.startMs) && Number.isFinite(w?.endMs) && w.endMs > item.startMs && w.startMs < item.endMs)
+      : [];
+    const isSyntheticCueAsWord = spanWords.length === 1
+      && spanWords[0].startMs === item.startMs
+      && spanWords[0].endMs === item.endMs
+      && (item.endMs - item.startMs) > maxCutMs;
+    if (engineInput.editorGradeRules && !isSyntheticCueAsWord && ((hasWordTokens && spanWords.length > 0) || Boolean(candidate?.details?.granularity?.physicalCut)) && (item.endMs - item.startMs) > maxCutMs) {
+      add('AI_ORDER_CLIP_TOO_LONG', `片段时长超出 ${maxCutMs}ms（原速）快节奏上限，不能未经拆分直接进入成片。`);
+    }
     const range = candidate?.cueRange;
     const first = Array.isArray(range) ? indices.indexOf(range[0]) : -1;
     const last = Array.isArray(range) ? indices.indexOf(range[1]) : -1;
@@ -61,8 +96,9 @@ export function inspectAiOrderInput(engineInput) {
     }
   }
   const eligible = reviewItems.filter(item => !item.issues.length);
+  const scope = engineInput.scope;
   const openingIds = eligible.filter(item => item.review.roles.length
-    && (!engineInput.editorGradeRules || !isHeadlessNumericQuote(item.text))
+    && (!engineInput.editorGradeRules || (!isHeadlessNumericQuote(item.text) && !isDisqualifiedTailOpening(item, scope)))
     && (!item.review.roles.includes('purchase') || (engineInput.editorGradeRules && item.review.roles.includes('price') && isPriceComparisonText(item.text, item.review.roles)))
     && !item.review.requires.length).map(item => item.candidateId);
   if (!openingIds.length) issues.push({ code: 'AI_ORDER_OPENING_REQUIRED', message: '没有已确认且无需前置话术的非逼单开头。' });
@@ -290,21 +326,16 @@ function checkedSequences(input, sequences, inspected) {
       chosen.push(item);
     }
     if (engine.editorGradeRules) {
-      const openingEndIdx = clips.length > 1 && clips[0].roles.includes('price') && clips[1].roles.includes('purchase') ? 2 : 1;
-      const closingStartIdx = clips.length > openingEndIdx && clips.at(-1).roles.includes('purchase') ? clips.length - 1 : clips.length;
-      const isPriceOrOfferOrPurchase = clip => clip.roles.some(r => ['price', 'offer', 'purchase'].includes(r))
-        || Boolean(engine.flexibleClosing && byId.get(clip.candidateId)?.tags?.includes('价格机制'));
-      const midNarrativeBody = clips.slice(openingEndIdx, closingStartIdx).filter(clip => clip.roles.includes('core') || !isPriceOrOfferOrPurchase(clip));
-      for (let idx = 1; idx < midNarrativeBody.length; idx++) {
-        if (midNarrativeBody[idx].sourceId === midNarrativeBody[idx - 1].sourceId && midNarrativeBody[idx].startMs <= midNarrativeBody[idx - 1].startMs) {
-          reject('AI_BODY_CHRONOLOGY_VIOLATION', `中段主体片段必须严格按原片时间升序拼接（${midNarrativeBody[idx - 1].candidateId}@${midNarrativeBody[idx - 1].startMs}ms -> ${midNarrativeBody[idx].candidateId}@${midNarrativeBody[idx].startMs}ms 发生时间倒退跳切）。`, idx, midNarrativeBody[idx].candidateId);
-          return;
-        }
-      }
-      const nonOpeningCores = clips.slice(openingEndIdx, closingStartIdx).filter(clip => clip.roles.includes('core'));
-      for (let idx = 1; idx < nonOpeningCores.length; idx++) {
-        if (nonOpeningCores[idx].sourceId === nonOpeningCores[idx - 1].sourceId && nonOpeningCores[idx].startMs <= nonOpeningCores[idx - 1].startMs) {
-          reject('AI_BODY_CHRONOLOGY_VIOLATION', `中段卖点必须严格按原片时间升序拼接（${nonOpeningCores[idx - 1].candidateId}@${nonOpeningCores[idx - 1].startMs}ms -> ${nonOpeningCores[idx].candidateId}@${nonOpeningCores[idx].startMs}ms 发生倒序跳切）。`);
+      for (let idx = 2; idx < clips.length; idx++) {
+        const prev = clips[idx - 1];
+        const cur = clips[idx];
+        if (cur.sourceId === prev.sourceId && cur.startMs < prev.endMs) {
+          reject(
+            'AI_BODY_CHRONOLOGY_VIOLATION',
+            `第 2 刀至结尾所有片段（含结尾逼单）必须严格按原片时间单调递增（第 ${idx} 刀 ${prev.candidateId}@${prev.startMs}-${prev.endMs}ms -> 第 ${idx + 1} 刀 ${cur.candidateId}@${cur.startMs}ms 发生时间倒退）。`,
+            idx,
+            cur.candidateId,
+          );
           return;
         }
       }

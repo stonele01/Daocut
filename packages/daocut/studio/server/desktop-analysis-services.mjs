@@ -4,6 +4,7 @@ import { transcribeProductSource } from './product-transcription.mjs';
 import doubao, { DOUBAO_FLASH_ENDPOINT, DOUBAO_STANDARD_QUERY_ENDPOINT, DOUBAO_STANDARD_SUBMIT_ENDPOINT, resolveDoubaoAsrConfig } from './providers/doubao.mjs';
 import { DEEPSEEK_TEXT_POLICY, DEEPSEEK_COMPOSITION_POLICY } from './text-structure.mjs';
 export { createDeepSeekTextClient } from './text-structure.mjs';
+export { createDeepSeekVisionClient } from './deepseek-vision-client.mjs';
 
 const defaultInfo = (config) => ({ provider: 'doubao', name: '豆包录音转写', endpoint: config.endpoint, model: config.model, mode: config.mode });
 
@@ -66,11 +67,19 @@ export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSetting
       },
     });
   };
+  const isDeepSeekVisual = cfg => Boolean(cfg && (/deepseek/i.test(String(cfg.model ?? '')) || /deepseek\.com/i.test(String(cfg.baseUrl ?? '')) || cfg.provider === 'deepseek'));
+  const defaultVisualReview = typeof textBridge === 'function' ? {
+    visionClient: async ({ system, input, images }) => {
+      const expectedConfig = await textBridge({ operation: 'public-visual-config' }).catch(() => null);
+      if (!isDeepSeekVisual(expectedConfig)) {
+        throw Object.assign(new Error('未配置 DeepSeek 视觉模型，已切换本地视觉兜底'), { code: 'VISUAL_MODEL_UNAVAILABLE' });
+      }
+      return textBridge({ operation: 'execute-deepseek-vision', system, input, images, expectedConfig });
+    },
+  } : undefined;
   return {
     sharedAnalysis: { coordinate: (action, body) => textBridge({ operation: 'shared-coordinate', action, body }) },
-    // Product analysis no longer starts a separate image-model request. Saved
-    // visual evidence remains readable; an injected adapter is for legacy callers.
-    liveAnalysis: { transcribe, modelClient, mediaReview, ...(visualReview ? { visualReview } : {}) }, productDiscovery: { modelClient }, requireAnalysisPlan: true,
+    liveAnalysis: { transcribe, modelClient, mediaReview, ...(visualReview ?? defaultVisualReview ? { visualReview: visualReview ?? defaultVisualReview } : {}) }, productDiscovery: { modelClient }, requireAnalysisPlan: true,
     analysisServices: async () => {
       const [audio, text] = await Promise.all([audioConfig().catch(() => ({ info: { ...defaultInfo(resolveDoubaoAsrConfig()), enabled: false, error: '转写设置无法读取' } })), publicText()]);
       return { transcription: audio.info, text: text ? { ...identity(text), name: 'DeepSeek 文字分析', enabled: true, configId: text.id, ...(text.pricing ? { pricing: text.pricing } : {}) } : { provider: 'deepseek', name: 'DeepSeek 文字分析', enabled: false, error: '请在模型设置中选择一个直播文字分析模型（多个模型时需明确选择）' } };

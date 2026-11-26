@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { ANALYZE_SPEECH_PROMPT, PREVIOUS_V4_ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
-import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasExplicitPriceSignal, isFillerText, isHeadlessNumericQuote, isPriceComparisonText, isPriceQuestionOrAnchorText, isStandaloneBackchannelClause, MIN_CUT_DURATION_MS, refineCandidateWithWords, trimFillerBoundaryCues } from './speech-granularity.mjs';
+import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasDanglingTrailingConjunction, hasExplicitPriceSignal, hasExplicitPurchaseSignal, isFillerText, isHeadlessNumericQuote, isOffscreenAssistantCue, isPriceComparisonText, isPriceQuestionOrAnchorText, isStandaloneBackchannelClause, MAX_CUT_DURATION_MS, MIN_CUT_DURATION_MS, refineCandidateWithWords, trimFillerBoundaryCues } from './speech-granularity.mjs';
 
 export const PREVIOUS_V4_TEXT_STRUCTURE_PROMPT = PREVIOUS_V4_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT = PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT;
@@ -464,7 +464,7 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
   const openingPolicy = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt) ? TEXT_OPENING_POLICY : undefined;
   const subjectRequired = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt);
   const windowContext = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT].includes(prompt) ? { count: cues.length, offset: cueIndexOffset } : null;
-  const isAssistantCue = cue => Boolean(cue && ((speakerStats?.enabled && speakerStats.offscreenSpeakers?.has(String(cue.speaker ?? cue.additions?.speaker ?? '').trim()))));
+  const isAssistantCue = cue => isOffscreenAssistantCue(cue, speakerStats);
   const rawCandidates = response.candidates.flatMap((item, candidateIndex) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
     let { firstCue, lastCue } = item;
@@ -503,8 +503,10 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
     }
 
     const rawDur = Math.max(...lines.map(c => c.endMs)) - Math.min(...lines.map(c => c.startMs));
-    const isShortAction = detectVisualActionCue(joinCueText(lines)).actionProtected && rawDur <= 5000;
-    const refined = refineCandidateWithWords(lines, words, { isActionProtected: isShortAction });
+    const hasWordTimings = Array.isArray(words) && words.length > 0;
+    const effectiveMaxCutMs = hasWordTimings || lines.some(isAssistantCue) ? MAX_CUT_DURATION_MS : Number.MAX_SAFE_INTEGER;
+    const isShortAction = detectVisualActionCue(joinCueText(lines)).actionProtected && rawDur <= MAX_CUT_DURATION_MS;
+    const refined = refineCandidateWithWords(lines, words, { maxCutMs: effectiveMaxCutMs, isActionProtected: isShortAction, speakerStats });
     if (!refined.length) return [];
 
     return refined.flatMap((seg) => {
@@ -517,8 +519,8 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
       let effectiveSeg = seg;
       if (subFirstCue > firstCue || subLastCue < lastCue) {
         const subDur = rawSubEnd - rawSubStart;
-        const subAction = detectVisualActionCue(rawSubText).actionProtected && subDur <= 5000;
-        const subRefined = refineCandidateWithWords(subLines, words, { isActionProtected: subAction });
+        const subAction = detectVisualActionCue(rawSubText).actionProtected && subDur <= MAX_CUT_DURATION_MS;
+        const subRefined = refineCandidateWithWords(subLines, words, { maxCutMs: effectiveMaxCutMs, isActionProtected: subAction, speakerStats });
         const byOverlap = subRefined
           .map(s => ({
             s,
@@ -540,10 +542,18 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
         mappedSubPriceEvidence.length > 0
         || (subFirstCue === subLastCue && subFirstCue === firstCue && lastCue === firstCue)
       ));
-      const subTags = (!hasPriceSignal || (origPrice && !keepPriceForSub))
+      const subTagsNoPrice = (!hasPriceSignal || (origPrice && !keepPriceForSub))
         ? baseTags.filter(t => !['价格机制', '价格锚点'].includes(t))
         : baseTags;
-      const effectiveTags = subTags.length ? subTags : (baseTags.length ? (baseTags.includes('逼单') || baseTags.includes('行动指令') ? ['行动指令'] : ['卖点']) : []);
+      const stripSpuriousPurchase = refined.length > 1 && !hasExplicitPurchaseSignal(effectiveSeg.text);
+      const subTags = stripSpuriousPurchase
+        ? subTagsNoPrice.filter(t => !['行动指令', '逼单'].includes(t))
+        : subTagsNoPrice;
+      const effectiveTags = subTags.length
+        ? subTags
+        : (baseTags.length
+          ? (stripSpuriousPurchase ? ['卖点'] : (baseTags.includes('逼单') || baseTags.includes('行动指令') ? ['行动指令'] : ['卖点']))
+          : []);
       const subPrice = keepPriceForSub && effectiveTags.includes('价格机制')
         ? { ...origPrice, evidence: mappedSubPriceEvidence.length ? mappedSubPriceEvidence : [subFirstCue] }
         : undefined;
@@ -640,7 +650,7 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
       const mergedDur = cand.endMs - anchorCue.startMs;
       const spanLines = cues.slice(anchorIdx, candLastLocal + 1);
       const hasCrewInside = spanLines.some(isAssistantCue);
-      if (!skippedFillerOrCrew && !hasCrewInside && mergedDur <= 5000 && !cand.details?.granularity?.physicalCut) {
+      if (!skippedFillerOrCrew && !hasCrewInside && mergedDur <= MAX_CUT_DURATION_MS && !cand.details?.granularity?.physicalCut) {
         const prevComp = cand.details?.composition;
         const prevNonGenericReview = (cand.details?.review ?? []).filter(r => r !== '仅依据 ASR；画面、声音和句级边界待核实');
         const shiftOffset = candFirstLocal - anchorIdx;
@@ -751,7 +761,7 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
           && JSON.stringify(prevComp?.conditions ?? {}) === JSON.stringify(candComp?.conditions ?? {})
           && cand.startMs >= prev.endMs
           && (cand.startMs - prev.endMs) <= 600
-          && (cand.endMs - prev.startMs) <= 5000
+          && (cand.endMs - prev.startMs) <= MAX_CUT_DURATION_MS
           && prev.cueRange[1] + 1 === cand.cueRange[0]
           && prevComp?.subject?.kind === candComp?.subject?.kind;
         let merged = false;
@@ -802,6 +812,39 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
         }
       }
       candidates = kept;
+    }
+
+    // Post-pass C: close or block any surviving dangling trailing conjunction (e.g. "……，因为。") when word timestamps were unavailable
+    for (const cand of candidates) {
+      const comp = cand.details?.composition;
+      if (!comp || comp.speakerRole === 'offscreen_assistant') continue;
+      if (!hasDanglingTrailingConjunction(cand.text)) continue;
+      const nextCueLocal = (cand.cueRange?.[1] ?? -1) - cueIndexOffset + 1;
+      const nextCue = nextCueLocal >= 0 && nextCueLocal < cues.length ? cues[nextCueLocal] : null;
+      const canMergeNext = !cand.details?.granularity?.physicalCut
+        && nextCue
+        && !isAssistantCue(nextCue)
+        && !hasDanglingTrailingConjunction(nextCue.text)
+        && nextCue.startMs >= cand.endMs
+        && (nextCue.startMs - cand.endMs) <= 600
+        && (nextCue.endMs - cand.startMs) <= MAX_CUT_DURATION_MS
+        && !candidates.some(other => other !== cand && other.cueRange[0] <= nextCueLocal + cueIndexOffset && other.cueRange[1] >= nextCueLocal + cueIndexOffset);
+      if (canMergeNext) {
+        const firstLocal = cand.cueRange[0] - cueIndexOffset;
+        const mLines = cues.slice(firstLocal, nextCueLocal + 1);
+        const mText = joinCueText(mLines);
+        cand.endMs = Math.max(...mLines.map(c => c.endMs));
+        cand.text = mText;
+        cand.cueRange = [cand.cueRange[0], nextCueLocal + cueIndexOffset];
+        if (comp.roles?.includes('core')) {
+          const mId = createHash('sha256').update(JSON.stringify([cand.startMs, cand.endMs, mText])).digest('hex').slice(0, 24);
+          comp.coreIds = [`speech-${mId}`];
+        }
+      } else {
+        comp.danglingClause = true;
+        comp.status = 'pending';
+        cand.details.review = [...new Set([...(cand.details.review ?? []), '句尾残留悬空连词（因为/所以/但是等），已拦截避免半截断句'])];
+      }
     }
   }
   const compactOutput = completeSpeech || candidates.some(candidate => candidate.details?.composition?.contract === COMPLETE_SPEECH_SCHEMA);

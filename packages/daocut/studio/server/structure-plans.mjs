@@ -612,7 +612,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     const hasLightVisual = Boolean(lightVisualTags && Object.keys(lightVisualTags).length);
     return { source, scope, context, ...mediaFields, ...visualFields, ...(hasLightVisual ? { lightVisualTags } : {}), visibility, analysisVersion: baseline.result.sha256, semanticVersion, baselineDescriptor: baseline.descriptor,
       compositionEvidence: { mediaReview: snapshot.payload.mediaReview, visualReview: snapshot.payload.visualReview },
-      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates, cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags) } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
+      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates, cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
       localCandidateIds: Object.fromEntries(candidates.map(c => [candidateMap.get(c.id), c.id])), issues: [] };
   };
 }

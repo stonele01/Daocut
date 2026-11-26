@@ -9,8 +9,9 @@ import { productSourcePath, readProductTranscript } from './product-transcriptio
 import { productTranscriptRange } from './product-transcript-range.mjs';
 import { mediaReviewCandidatesHash, validateProductMediaReview } from './product-media-review.mjs';
 import { validateProductVisualReview, visualReviewCandidatesHash } from './product-visual-review.mjs';
-import { extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
-import { analyzeSpeakers, isVerifiedPhysicalCut } from './speech-granularity.mjs';
+import { analyzeAudioSpeakers } from './audio-speaker-anchor.mjs';
+import { applyVisualPayoffExtensions, extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
+import { analyzeSpeakers, isVerifiedPhysicalCut, MAX_CUT_DURATION_MS } from './speech-granularity.mjs';
 import { analyzeTextStructure, combineTextStructureWindows, recoverDeepSeekTextResponse, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
 const idle = () => ({ transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } });
@@ -25,7 +26,7 @@ const restorePhysicalCuts = (candidates, savedCandidates, cues, cueIndices, word
     const s0 = cueIndices.indexOf(candidate.cueRange?.[0]);
     const s1 = cueIndices.indexOf(candidate.cueRange?.[1]);
     const spanLines = s0 >= 0 && s1 >= s0 ? cues.slice(s0, s1 + 1) : [];
-    if (spanLines.length && isVerifiedPhysicalCut(restored, spanLines, words).valid) {
+    if (spanLines.length && isVerifiedPhysicalCut(restored, spanLines, words, { maxDurationMs: MAX_CUT_DURATION_MS }).valid) {
       candidate.startMs = restored.startMs;
       candidate.endMs = restored.endMs;
       candidate.text = restored.text;
@@ -462,8 +463,13 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
           const productId = selected.productId;
           const intervalId = selected.id;
           const baseArgs = { sourceId: id, productId, intervalId, cues, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, prompt: execution.prompt, cueEncoding: execution.cueEncoding, version: structureVersion };
-          const rangeSpeakerStats = analyzeSpeakers(cues);
-          const windows = textStructureWindows({ ...baseArgs, ...windowPolicy });
+          const sourceVideoPath = source?.assetPath ? await productSourcePath(root, source.assetPath).catch(() => null) : null;
+          const acousticCheck = sourceVideoPath
+            ? await analyzeAudioSpeakers(sourceVideoPath, cues).catch(() => null)
+            : null;
+          const acousticCues = acousticCheck?.cues ?? cues;
+          const rangeSpeakerStats = analyzeSpeakers(acousticCues);
+          const windows = textStructureWindows({ ...baseArgs, cues: acousticCues, ...windowPolicy });
           const attempt = resumedVersion ? previousAttempt : {
             id: randomUUID(), cacheIdentity, prompt: execution.prompt, cueEncoding: execution.cueEncoding, createdAt: new Date().toISOString(), elapsedMs: 0,
             windows: windows.map(({ index, firstCue, lastCue, bytes }) => ({ index, firstCue, lastCue, bytes, status: 'idle', requests: 0 })),
@@ -509,9 +515,9 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
               // Nonempty normalized candidates use the legacy revalidation path
               // so their stored conditions/review survive. Empty output needs
               // its explicit contract marker because there is no candidate.
-              const output = withSourceIndices(await analyzeTextStructure({ ...args, speakerStats: rangeSpeakerStats, baselineCues: cues, client: async () => ({ ...(!entry.output.candidates.length && entry.output.schema ? { schema: entry.output.schema } : {}), candidates: entry.output.candidates.map(candidate => ({ firstCue: windowCueIndices.indexOf(candidate.cueRange[0]), lastCue: windowCueIndices.indexOf(candidate.cueRange[1]), tags: candidate.tags, details: candidate.details })), issues: entry.output.issues }) }));
+              const output = withSourceIndices(await analyzeTextStructure({ ...args, cues: window.cues, speakerStats: rangeSpeakerStats, baselineCues: acousticCues, client: async () => ({ ...(!entry.output.candidates.length && entry.output.schema ? { schema: entry.output.schema } : {}), candidates: entry.output.candidates.map(candidate => ({ firstCue: windowCueIndices.indexOf(candidate.cueRange[0]), lastCue: windowCueIndices.indexOf(candidate.cueRange[1]), tags: candidate.tags, details: candidate.details })), issues: entry.output.issues }) }));
               output.candidates.forEach((candidate, index) => { if (entry.output.candidates[index]?.id) candidate.id = entry.output.candidates[index].id; });
-              restorePhysicalCuts(output.candidates, entry.output.candidates, args.cues, windowCueIndices, transcript.words);
+              restorePhysicalCuts(output.candidates, entry.output.candidates, window.cues, windowCueIndices, transcript.words);
               outputs.push(output);
               continue;
             }
@@ -524,7 +530,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             await saveProgress();
             const startedAt = Date.now();
             try {
-              const output = withSourceIndices(await analyzeTextStructure({ ...args, words: transcript.words, speakerStats: rangeSpeakerStats, baselineCues: cues, client: async request => {
+              const output = withSourceIndices(await analyzeTextStructure({ ...args, cues: window.cues, words: transcript.words, speakerStats: rangeSpeakerStats, baselineCues: acousticCues, client: async request => {
                 const recovered = replaceInvalidReply ? undefined : recoverDeepSeekTextResponse(entry.receipt, request);
                 if (recovered !== undefined) { entry.recoveredFromResponse = true; return recovered; }
                 if (expected?.recoverOnly) throw Object.assign(new Error('本窗口没有可离线恢复的完整响应；已恢复窗口已保存，未发送模型请求'), { code: 'MODEL_RESPONSE_REQUIRED' });
@@ -549,8 +555,19 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
               await saveProgress();
             }
           }
-          const output = combineTextStructureWindows({ outputs, sourceId: id, intervalId, cues, version: structureVersion });
-          const lightVisual = await extractLightweightVisualTags(root, source, output.candidates).catch(() => ({ status: 'unavailable', tags: {} }));
+          const output = combineTextStructureWindows({ outputs, sourceId: id, intervalId, cues: acousticCues, version: structureVersion });
+          const visionFn = typeof visualReview?.visionClient === 'function' ? visualReview.visionClient : undefined;
+          const lightVisual = await extractLightweightVisualTags(root, source, output.candidates, {
+            ...(visionFn ? { visionClient: visionFn } : {}),
+            enableLocalRgbFallback: true,
+          }).catch(() => ({ status: 'unavailable', tags: {} }));
+          await applyVisualPayoffExtensions(root, source, output.candidates, {
+            cues: acousticCues,
+            speakerStats: rangeSpeakerStats,
+            lightVisualTags: lightVisual.tags,
+            scopeEndMs: selected.endMs,
+            ...(visionFn ? { visionClient: visionFn } : {}),
+          }).catch(() => ({ extensions: [] }));
           const mediaScope = { sourceId: id, productId, intervalId, productName: current.products.find(item => item.id === productId)?.name ?? '', startMs: selected.startMs, endMs: selected.endMs };
           const checkedMedia = typeof mediaReview === 'function' ? await inspectMedia(root, source, mediaScope, output.candidates) : undefined;
           await assertInputCurrent();

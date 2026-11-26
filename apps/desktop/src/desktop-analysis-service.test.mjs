@@ -79,6 +79,16 @@ test('visual configuration uses existing first image-capable conversation model 
   f.roster.disconnect('byok'); assert.equal(await service({ operation: 'public-visual-config' }), null);
 });
 
+test('visualModel falls back to configured deepseek-flash when no separate non-liveAnalysis visual model exists', async t => {
+  const f = fixture(t);
+  await f.roster.saveOwnModel(config);
+  const service = createDesktopTextService({ roster: () => f.roster, fetch: () => assert.fail('public inspection cannot request') });
+  const result = await service({ operation: 'public-visual-config' });
+  assert.equal(result.model, 'deepseek-flash');
+  assert.equal(result.api, 'openai-responses');
+  assert.ok(!JSON.stringify(result).includes('synthetic-secret'));
+});
+
 test('visual bridge executes only matching confirmed configuration and returns raw output with receipt', async t => {
   const f = fixture(t); await f.roster.saveOwnModel({ format: 'chat', baseUrl: 'https://mock.invalid/v1', model: 'mock-vision', key: 'synthetic-visual-secret' });
   let calls = 0;
@@ -90,4 +100,31 @@ test('visual bridge executes only matching confirmed configuration and returns r
   const message = { operation: 'execute-visual', system: 'mock system', input: 'mock input', images: [{ type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }], expectedConfig };
   const value = await service(message); assert.equal(value.value, '{"observations":[]}'); assert.equal(value.receipt.requestId, 'visual-receipt'); assert.equal(calls, 1);
   await assert.rejects(service({ ...message, expectedConfig: { ...expectedConfig, model: 'changed' } }), { code: 'MODEL_INPUT_CHANGED' }); assert.equal(calls, 1);
+});
+
+test('deepseek-flash visual bridge and createDesktopAnalysisServices default visualReview work end-to-end without leaking keys', async t => {
+  const { createDesktopAnalysisServices } = await import('daocut/analysis-services');
+  const f = fixture(t);
+  await f.roster.saveOwnModel({ format: 'responses', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', liveAnalysis: true, key: 'synthetic-ds-vision-secret' });
+  const service = createDesktopTextService({
+    roster: () => f.roster,
+    fetch: async (url, init) => {
+      assert.equal(url, 'https://api.deepseek.com/responses');
+      const body = JSON.parse(init.body);
+      assert.equal(body.model, 'deepseek-flash');
+      assert.equal(body.input[1].content[1].type, 'input_image');
+      return new Response(JSON.stringify({
+        status: 'completed',
+        output: [{ content: [{ type: 'output_text', text: JSON.stringify({ results: [{ row: 1, label: 'closeup_showcase', reason: '手背涂抹特写' }] }) }] }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const services = createDesktopAnalysisServices({ textBridge: service });
+  const visOut = await services.liveAnalysis.visualReview.visionClient({
+    system: 'visual sys',
+    input: 'visual items',
+    images: [{ type: 'image', mimeType: 'image/jpeg', data: 'aGVsbG8=' }],
+  });
+  assert.equal(visOut.results[0].label, 'closeup_showcase');
+  assert.ok(!JSON.stringify(visOut).includes('synthetic-ds-vision-secret'));
 });

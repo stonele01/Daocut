@@ -463,10 +463,12 @@ export function createRoster(deps) {
       return apiKey ? { ...publicModel, apiKey } : null;
     },
 
-    /** The first existing conversation model, excluding the explicitly text-only live-analysis entry. */
+    /** The first existing conversation model, falling back to a configured DeepSeek-V4.1-Flash (`deepseek-flash`) entry if no separate visual model exists. */
     visualModel(withKey = false) {
       if (choices.disconnected.includes('byok')) return null;
-      const model = (choices.byok?.models ?? []).find(model => model.liveAnalysis !== true);
+      const models = choices.byok?.models ?? [];
+      const model = models.find(m => m.liveAnalysis !== true)
+        ?? models.find(m => m.model === 'deepseek-flash' && liveCompatible(m));
       if (!model) return null;
       const publicModel = { id: model.id, name: model.name, api: PI_APIS[model.format], baseUrl: model.baseUrl, model: model.model,
         levels: [...model.levels], effort: model.effort, ...ownContext(model.context), ...ownOutput(model.maxOutputTokens), ...ownPricing(model.pricing) };

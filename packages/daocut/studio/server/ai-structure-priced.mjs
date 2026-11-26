@@ -82,6 +82,7 @@ export function createAiPricedRequest(input, options = {}) {
       optionalIntro: true,
       editorGradeRules: true,
       bodyChronologicalCoreOrder: true,
+      strictPostHookChronology: true,
       preferPricePushSequence: true,
       fissionRatio: { primaryPlusSecondary: 2, secondaryMulti: 1 },
       minDurationMs: 20000,
@@ -107,7 +108,15 @@ export function createAiPricedRequest(input, options = {}) {
       ...(coreTiers?.has(unit.id) ? { coreTier: coreTiers.get(unit.id) } : {}),
       ...(input.engineInput.editorGradeRules && candidate?.details?.composition?.emotionHook ? { emotionHook: true } : {}),
       ...(input.engineInput.editorGradeRules && (candidate?.details?.composition?.priceComparison || isPriceComparisonText(unit.text, unit.roles)) ? { priceComparison: true } : {}),
-      ...(input.engineInput.editorGradeRules && vt ? { visualTag: { shotScale: vt.shotScale, actionDemo: vt.actionDemo, productCloseup: vt.productCloseup } } : {}),
+      ...(input.engineInput.editorGradeRules && vt ? {
+        visualTag: {
+          shotScale: vt.shotScale,
+          actionDemo: vt.actionDemo,
+          productCloseup: vt.productCloseup,
+          ...(vt.vlmLabel ? { vlmLabel: vt.vlmLabel } : {}),
+          ...(vt.visualPayoffExtended ? { visualPayoffExtended: true } : {}),
+        },
+      } : {}),
       ...(auditTaggedPrice ? { roles: [...unit.roles, 'price'] } : {}),
       cueRange: candidate.cueRange,
     };

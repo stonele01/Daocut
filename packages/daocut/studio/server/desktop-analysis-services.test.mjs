@@ -9,7 +9,7 @@ test('normal desktop wires existing local media tools without inspecting files o
   const bridge = async () => { requests++; throw Error('no model configuration should be read'); };
   const normal = createDesktopAnalysisServices({ textBridge: bridge });
   assert.equal(normal.liveAnalysis.mediaReview, undefined, 'text results must not wait for whole-video media inspection');
-  assert.equal(normal.liveAnalysis.visualReview, undefined, 'normal product analysis must not schedule a separate image request');
+  assert.equal(typeof normal.liveAnalysis.visualReview?.visionClient, 'function', 'normal desktop wires lazy deepseek-flash visualReview adapter');
   const fake = async (...args) => { checks++; return { args }; };
   const injected = createDesktopAnalysisServices({ textBridge: bridge, mediaReview: fake });
   assert.equal(injected.liveAnalysis.mediaReview, fake);

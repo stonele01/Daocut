@@ -5,10 +5,16 @@ const STRIP_PUNCT = /^[\s，,。！？!?；;：:、“”"'‘’（）()~～…
 const ALL_PUNCT_RE = /[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu;
 
 export const MIN_CUT_DURATION_MS = 650;
-export const MAX_CUT_DURATION_MS = 5000;
-export const TARGET_CUT_MAX_MS = 4500;
+export const TARGET_CUT_MIN_MS = 1000;
+export const TARGET_CUT_MAX_MS = 3800;
+export const MAX_CUT_DURATION_MS = 4200;
+export const MAX_VISUAL_PAYOFF_CUT_MS = 5500;
 export const HEAD_BREATH_PAD_MS = 50;
 export const TAIL_BREATH_PAD_MS = 60;
+
+export const TRAILING_DANGLING_CONJ_RE = /^(?:因为|所以|而且|但是|但|可是|如果|要是|虽然|不过|然后|并且|或者|以及)$/u;
+export const DANGLING_CLAUSE_TAIL_RE = /(?:^|[，,。！？!?；;、\s]|就是|这是)(?:因为|所以|而且|但是|但|可是|如果|要是|虽然|不过|然后|并且|或者|以及)[，,。！？!?；;、\s"'”’）)]*$/u;
+export const VISUAL_PAYOFF_RE = /(?:看上身|上身效果|看这个型|看版型|看区别|看效果|给你们试|给你试|摸一下|摸摸|看细节|拉近看|自己看(?:这个|一下)?(?:型|版型|上身|效果|区别|细节|颜色))/u;
 
 const FILLER_EXACT_RE = /^(?:(?:老铁们?|家人们|姐妹们|兄弟们|朋友们|宝宝们|老粉们?|新粉们?|大家|你们|咱们)(?:啊|呀|哈|呢|哇|看|听我说|你看|注意看)?|(?:所以|就是说?|那个|那什么|然后|对吧|行吧|好吧|是不是|真的|其实)(?:呢|呀|啊|哈|哦)?|我(?:跟你|跟你们|给你|给你们|问|就问|先)说(?:一下|哈|啊)?|你看(?:呀|啊|哈)?|给我(?:拿个|拿一下|上一?下)?(?:样板|样品|链接)?|换好电池了|扣个[1一]|打个[1一]|上\d+单(?:然后上衣服)?|好的|是的|嗯+|啊+|哦+|哈+|对+|行+|来+|来了)$/u;
 
@@ -64,13 +70,15 @@ export function analyzeAcousticIntensity(cues = [], baselineCues = []) {
 /**
  * Analyze Seed-ASR 2.0 speaker diarization statistics across a product range or recording.
  * Returns `enabled: false` safely when fewer than 2 distinct speakers exist.
- * @param {Array<{ startMs?: number, endMs?: number, speaker?: string, additions?: { speaker?: string } }>} [cues]
+ * Locks `primarySpeaker` to the dominant speaker and marks 100% of non-primary speakers as offscreen assistants.
+ * @param {Array<{ startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }>} [cues]
  */
 export function analyzeSpeakers(cues = []) {
   /** @type {Map<string, { durationMs: number, cueCount: number, firstStartMs: number }>} */
   const stats = new Map();
   let totalLabeledMs = 0;
   for (const cue of cues) {
+    if (cue?.acousticMismatch) continue;
     const raw = cue?.speaker ?? cue?.additions?.speaker;
     const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
     if (!speaker) continue;
@@ -95,44 +103,54 @@ export function analyzeSpeakers(cues = []) {
   }
   const ranked = [...stats.entries()].sort((a, b) => b[1].durationMs - a[1].durationMs || a[1].firstStartMs - b[1].firstStartMs);
   const primarySpeaker = ranked[0][0];
-  const offscreenSpeakers = new Set(
-    ranked
-      .slice(1)
-      .filter(([, info]) => info.durationMs / totalLabeledMs <= 0.35)
-      .map(([id]) => id),
-  );
+  const offscreenSpeakers = new Set(ranked.slice(1).map(([id]) => id));
   const speakerDurations = Object.fromEntries(ranked.map(([id, info]) => [id, info.durationMs]));
   return { enabled: true, primarySpeaker, speakerDurations, totalLabeledMs, offscreenSpeakers };
 }
 
 /**
- * Determine whether an individual cue is a brief offscreen assistant/crew interjection.
- * @param {{ text?: string, startMs?: number, endMs?: number, speaker?: string, additions?: { speaker?: string } }} cue
+ * Determine whether an individual cue belongs to a non-primary speaker or acoustically mismatched voice.
+ * 100% hard-blocks every non-primary speaker cue regardless of utterance duration or text length.
+ * @param {{ text?: string, startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }} cue
  * @param {ReturnType<typeof analyzeSpeakers> | null} [speakerStats]
  */
 export function isOffscreenAssistantCue(cue, speakerStats = null) {
-  if (!speakerStats?.enabled || !cue) return false;
+  if (!cue) return false;
+  if (cue.acousticMismatch === true) return true;
+  if (!speakerStats?.enabled) return false;
   const raw = cue.speaker ?? cue.additions?.speaker;
   const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
-  if (!speaker || !speakerStats.offscreenSpeakers.has(speaker)) return false;
-  const dur = Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) ? Math.max(0, Number(cue.endMs) - Number(cue.startMs)) : 0;
-  const clean = cleanSpan(cue.text);
-  return OFFSCREEN_ASSISTANT_RE.test(clean) || isFillerText(clean) || clean.length <= 18 || dur <= 6000;
+  return Boolean(speaker && speaker !== speakerStats.primarySpeaker);
 }
 
 /**
- * Classify a candidate segment's dominant speaker (`host`, `cohost`, or `offscreen_assistant`).
- * @param {Array<{ text?: string, startMs?: number, endMs?: number, speaker?: string, additions?: { speaker?: string } }>} lines
+ * Classify a candidate segment's dominant speaker (`host` or `offscreen_assistant`).
+ * Any candidate dominated by a non-primary speaker or >=35% non-primary/mismatched audio is blocked as `offscreen_assistant`.
+ * @param {Array<{ text?: string, startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }>} lines
  * @param {ReturnType<typeof analyzeSpeakers> | null} [speakerStats]
  */
 export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
-  if (!speakerStats?.enabled || !Array.isArray(lines) || !lines.length) return null;
+  if (!Array.isArray(lines) || !lines.length) return null;
+  let totalDuration = 0;
+  let acousticMismatchDuration = 0;
+  for (const cue of lines) {
+    const dur = Number.isFinite(cue?.startMs) && Number.isFinite(cue?.endMs) ? Math.max(250, Number(cue.endMs) - Number(cue.startMs)) : 250;
+    totalDuration += dur;
+    if (cue?.acousticMismatch === true) acousticMismatchDuration += dur;
+  }
+  if (totalDuration > 0 && acousticMismatchDuration / totalDuration >= 0.35) {
+    return {
+      speaker: speakerStats?.primarySpeaker ? `${speakerStats.primarySpeaker}_acoustic_mismatch` : 'acoustic_mismatch',
+      isPrimarySpeaker: false,
+      isOffscreenAssistant: true,
+      speakerRole: /** @type {const} */ ('offscreen_assistant'),
+    };
+  }
+  if (!speakerStats?.enabled) return null;
   /** @type {Map<string, number>} */
   const perSpeaker = new Map();
   let labeledDuration = 0;
-  let offscreenAssistantDuration = 0;
-  /** @type {typeof lines} */
-  const offscreenLines = [];
+  let nonPrimaryDuration = 0;
   for (const cue of lines) {
     const raw = cue?.speaker ?? cue?.additions?.speaker;
     const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
@@ -140,19 +158,13 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
     const dur = Number.isFinite(cue?.startMs) && Number.isFinite(cue?.endMs) ? Math.max(250, Number(cue.endMs) - Number(cue.startMs)) : 250;
     labeledDuration += dur;
     perSpeaker.set(speaker, (perSpeaker.get(speaker) ?? 0) + dur);
-    if (speakerStats.offscreenSpeakers.has(speaker)) {
-      offscreenAssistantDuration += dur;
-      offscreenLines.push(cue);
+    if (speaker !== speakerStats.primarySpeaker) {
+      nonPrimaryDuration += dur;
     }
   }
   if (!labeledDuration || !perSpeaker.size) return null;
   const dominantSpeaker = [...perSpeaker.entries()].sort((a, b) => b[1] - a[1])[0][0];
-  const dominantText = offscreenLines.map((c) => cleanSpan(c.text)).join('');
-  const allOffscreenBrief = offscreenLines.length > 0 && (
-    offscreenLines.every((cue) => isOffscreenAssistantCue(cue, speakerStats))
-    || OFFSCREEN_ASSISTANT_RE.test(dominantText)
-  );
-  if (offscreenAssistantDuration / labeledDuration >= 0.75 && allOffscreenBrief) {
+  if (dominantSpeaker !== speakerStats.primarySpeaker || nonPrimaryDuration / labeledDuration >= 0.35) {
     return {
       speaker: dominantSpeaker,
       isPrimarySpeaker: false,
@@ -160,12 +172,11 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
       speakerRole: /** @type {const} */ ('offscreen_assistant'),
     };
   }
-  const isPrimarySpeaker = dominantSpeaker === speakerStats.primarySpeaker;
   return {
     speaker: dominantSpeaker,
-    isPrimarySpeaker,
+    isPrimarySpeaker: true,
     isOffscreenAssistant: false,
-    speakerRole: /** @type {'host' | 'cohost'} */ (isPrimarySpeaker ? 'host' : 'cohost'),
+    speakerRole: /** @type {const} */ ('host'),
   };
 }
 
@@ -265,6 +276,29 @@ export function detectVisualActionCue(text, visualTag = null) {
       : visualMatched ? { reason: 'visual-action-closeup' }
       : {}),
   };
+}
+
+/**
+ * Detect visual payoff promise phrases (e.g. "看上身", "看这个型", "看版型") that require post-utterance visual display verification.
+ * @param {string} text
+ */
+export function detectVisualPayoffTrigger(text) {
+  const sourceText = String(text ?? '');
+  const match = VISUAL_PAYOFF_RE.exec(sourceText);
+  return {
+    hasVisualPayoffTrigger: Boolean(match),
+    matchedPhrase: match ? match[0] : null,
+  };
+}
+
+/**
+ * Return true when text ends with a dangling conjunction/connector such as "……，因为。".
+ * @param {string} text
+ */
+export function hasDanglingTrailingConjunction(text) {
+  const sourceText = String(text ?? '').trim();
+  if (!sourceText) return false;
+  return DANGLING_CLAUSE_TAIL_RE.test(sourceText);
 }
 
 /**
@@ -426,7 +460,7 @@ function stripLeadingTrailingWordTokens(keptWords, allowEdgeFillerOnShout = true
       const maxSpan = Math.min(8, tail - head);
       for (let len = maxSpan; len >= 1; len--) {
         const joined = keptWords.slice(tail - len + 1, tail + 1).map((w) => w.text).join('').replace(ALL_PUNCT_RE, '');
-        if (joined && TRAILING_FILLER_TOKEN_RE.test(joined)) {
+        if (joined && (TRAILING_FILLER_TOKEN_RE.test(joined) || TRAILING_DANGLING_CONJ_RE.test(joined))) {
           strippedTrailing.unshift(joined);
           tail -= len;
           retreated = true;
@@ -611,9 +645,9 @@ function alignClausesToWords(lines, allWords) {
  * excise intra-sentence crowd-control chatter & speakerless short backchannels,
  * strip boundary filler words with breath padding, and guarantee non-overlapping timestamps.
  *
- * @param {Array<{ startMs: number, endMs: number, text: string, emotion?: string, events?: string[], additions?: { emotion?: string, events?: string[] } }>} lines
+ * @param {Array<{ startMs: number, endMs: number, text: string, emotion?: string, events?: string[], speaker?: string, acousticMismatch?: boolean, additions?: { emotion?: string, events?: string[], speaker?: string } }>} lines
  * @param {Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }>} [words]
- * @param {{ maxCutMs?: number, targetCutMs?: number, headPadMs?: number, tailPadMs?: number, isActionProtected?: boolean }} [options]
+ * @param {{ maxCutMs?: number, targetCutMs?: number, headPadMs?: number, tailPadMs?: number, isActionProtected?: boolean, speakerStats?: ReturnType<typeof analyzeSpeakers> | null }} [options]
  */
 export function refineCandidateWithWords(lines, words = [], {
   maxCutMs = MAX_CUT_DURATION_MS,
@@ -621,6 +655,7 @@ export function refineCandidateWithWords(lines, words = [], {
   headPadMs = HEAD_BREATH_PAD_MS,
   tailPadMs = TAIL_BREATH_PAD_MS,
   isActionProtected = false,
+  speakerStats = null,
 } = {}) {
   if (!Array.isArray(lines) || !lines.length) return [];
   const rawStart = Math.min(...lines.map((c) => c.startMs));
@@ -637,20 +672,25 @@ export function refineCandidateWithWords(lines, words = [], {
   /** @type {string[]} */
   const strippedInternal = [];
 
-  // 1) Classify clauses & strip edge fillers per clause
+  // 1) Classify clauses & strip edge fillers / dangling conjunctions per clause
   /** @type {ClauseSpan[]} */
   const atomic = [];
   for (let idx = 0; idx < aligned.length; idx++) {
     const clause = aligned[idx];
     const dur = clause.endMs - clause.startMs;
-    const isFillerOrControl = !isActionProtected && (
+    const cue = lines[clause.cueOffset];
+    const isAssistant = isOffscreenAssistantCue(cue, speakerStats);
+    const isDanglingOnly = TRAILING_DANGLING_CONJ_RE.test(cleanSpan(clause.text));
+    const isFillerOrControl = isAssistant || isDanglingOnly || (!isActionProtected && (
       isIntraControlOrFillerClause(clause.text)
       || isStandaloneBackchannelClause(clause.text, dur)
-    );
+    ));
     if (isFillerOrControl) {
-      if (idx === 0) strippedLeading.push(clause.text);
-      else if (idx === aligned.length - 1) strippedTrailing.push(clause.text);
-      else strippedInternal.push(clause.text);
+      if (!isAssistant) {
+        if (idx === 0) strippedLeading.push(clause.text);
+        else if (idx === aligned.length - 1) strippedTrailing.push(clause.text);
+        else strippedInternal.push(clause.text);
+      }
       atomic.push({ ...clause, excised: true });
       continue;
     }
@@ -685,7 +725,29 @@ export function refineCandidateWithWords(lines, words = [], {
     }
     if ((workClause.endMs - workClause.startMs) > maxCutMs) {
       const subParts = splitClauseWithPause(workClause, maxCutMs);
-      for (const sp of subParts) atomic.push(sp);
+      for (const sp of subParts) {
+        if (sp.words.length >= 2) {
+          const subTrim = stripLeadingTrailingWordTokens(sp.words, true);
+          if (subTrim.strippedLeading.length || subTrim.strippedTrailing.length) {
+            const subClean = subTrim.words.map((w) => w.text).join('').trim();
+            if (cleanSpan(subClean).replace(ALL_PUNCT_RE, '').length >= 2) {
+              if (subTrim.strippedLeading.length) strippedInternal.push(...subTrim.strippedLeading.filter((t) => t.replace(ALL_PUNCT_RE, '').length > 0));
+              if (subTrim.strippedTrailing.length) (idx === aligned.length - 1 ? strippedTrailing : strippedInternal).push(...subTrim.strippedTrailing.filter((t) => t.replace(ALL_PUNCT_RE, '').length > 0));
+              atomic.push({
+                ...sp,
+                words: subTrim.words,
+                text: subClean,
+                startMs: subTrim.words[0].startMs,
+                endMs: subTrim.words[subTrim.words.length - 1].endMs,
+                trimmedLead: sp.trimmedLead || subTrim.strippedLeading.length > 0,
+                trimmedTrail: sp.trimmedTrail || subTrim.strippedTrailing.length > 0,
+              });
+              continue;
+            }
+          }
+        }
+        atomic.push(sp);
+      }
     } else {
       atomic.push(workClause);
     }
@@ -714,12 +776,14 @@ export function refineCandidateWithWords(lines, words = [], {
       continue;
     }
     const prev = current.items[current.items.length - 1];
+    const curDur = current.endMs - current.startMs;
     const gapBetween = cl.startMs - prev.endMs;
     const combinedSpan = cl.endMs - current.startMs;
     const wouldExceedMax = combinedSpan > maxCutMs;
-    const wouldExceedTargetAfterSentence = prev.hasTerminalPunct && combinedSpan > targetCutMs;
+    const wouldExceedTarget = hasWords && !isActionProtected && combinedSpan > targetCutMs && curDur >= TARGET_CUT_MIN_MS;
+    const wouldExceedTargetAfterSentence = hasWords && prev.hasTerminalPunct && combinedSpan > targetCutMs;
     const largePause = gapBetween >= 1100;
-    if (wouldExceedMax || wouldExceedTargetAfterSentence || largePause) {
+    if (wouldExceedMax || wouldExceedTarget || wouldExceedTargetAfterSentence || largePause) {
       flush();
       current = { items: [cl], startMs: cl.startMs, endMs: cl.endMs };
     } else {
@@ -729,6 +793,18 @@ export function refineCandidateWithWords(lines, words = [], {
   }
   flush();
   if (!groups.length) return [];
+
+  // Post-pack guard: ensure no group ends with a dangling conjunction clause
+  for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+    const g = groups[gIdx];
+    while (g.items.length > 1 && TRAILING_DANGLING_CONJ_RE.test(cleanSpan(g.items[g.items.length - 1].text))) {
+      const tailCl = g.items.pop();
+      if (!tailCl) break;
+      g.endMs = Math.max(...g.items.map((x) => x.endMs));
+      if (gIdx === groups.length - 1) strippedTrailing.unshift(tailCl.text);
+      else strippedInternal.push(tailCl.text);
+    }
+  }
 
   // If no modifications occurred at all and original span <= maxCutMs, return unmodified verbatim single segment
   const totalRemoved = strippedLeading.length + strippedTrailing.length + strippedInternal.length;
@@ -804,11 +880,19 @@ export function hasExplicitPriceSignal(text) {
     || /\d{2,}/u.test(stripped);
 }
 
+/**
+ * Detect explicit order/CTA cues so split non-CTA sub-cuts do not spuriously inherit `purchase`.
+ * @param {string} text
+ */
+export function hasExplicitPurchaseSignal(text) {
+  return /(?:去拍|直接拍|赶紧拍|快拍|抢|下单|锁单|占订单|小黄车|一号链接|二号链接|链接|上车|手速|调到最快|准备|321|拍下|买它|买黑|冲|带走|刷新去拍|付款|只留前)/u.test(String(text ?? ''));
+}
+
 const PHYSICAL_CUT_MODES = new Set(['word-trimmed', 'split-long-sentence', 'split-and-excised']);
 const VALID_STRIPPED_EDGE = (/** @type {string} */ s, /** @type {boolean} */ leading) => {
   const clean = cleanSpan(s).replace(ALL_PUNCT_RE, '');
   if (!clean) return false;
-  return (leading ? LEADING_FILLER_TOKEN_RE.test(clean) : TRAILING_FILLER_TOKEN_RE.test(clean))
+  return (leading ? LEADING_FILLER_TOKEN_RE.test(clean) : (TRAILING_FILLER_TOKEN_RE.test(clean) || TRAILING_DANGLING_CONJ_RE.test(clean)))
     || INTRA_CONTROL_FILLER_RE.test(clean)
     || STANDALONE_BACKCHANNEL_RE.test(clean)
     || FILLER_EXACT_RE.test(clean);
@@ -816,19 +900,50 @@ const VALID_STRIPPED_EDGE = (/** @type {string} */ s, /** @type {boolean} */ lea
 
 /**
  * Verify a candidate's timestamps & text against its underlying subtitle cues, accepting
- * either exact cue boundaries/text or an audited `details.granularity.physicalCut` record
- * whose mode, stripped filler tokens, contiguous text spans, and (for splits/when supplied)
- * authoritative word timestamps match the underlying cues.
+ * exact cue boundaries/text, audited `details.granularity.physicalCut` records, or audited
+ * `details.granularity.visualPayoff` extensions (where `endMs` extends 500–2500ms past `baseEndMs`
+ * up to `MAX_VISUAL_PAYOFF_CUT_MS` for visual demonstration fulfillment).
  * @param {{ startMs?: number, endMs?: number, text?: string, details?: any }} candidate
  * @param {Array<{ startMs: number, endMs: number, text: string }>} lines
  * @param {Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }> | null} [words]
+ * @param {{ maxDurationMs?: number | null }} [options]
  * @returns {{ valid: boolean, reason?: 'BOUNDARY_UNVERIFIED' | 'QUOTE_MISMATCH' }}
  */
-export function isVerifiedPhysicalCut(candidate, lines, words = undefined) {
+export function isVerifiedPhysicalCut(candidate, lines, words = undefined, options = {}) {
   if (!candidate || !Array.isArray(lines) || !lines.length) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+  const maxDurationMs = Number.isFinite(options?.maxDurationMs) ? Number(options.maxDurationMs) : null;
+  const vp = candidate.details?.granularity?.visualPayoff;
+  if (vp !== undefined) {
+    if (
+      !vp || typeof vp !== 'object' || Array.isArray(vp)
+      || !VISUAL_PAYOFF_RE.test(String(candidate.text ?? ''))
+      || !Number.isSafeInteger(vp.baseEndMs)
+      || !Number.isSafeInteger(vp.extendedEndMs)
+      || !Number.isSafeInteger(vp.extensionMs)
+      || candidate.endMs !== vp.extendedEndMs
+      || vp.extensionMs !== vp.extendedEndMs - vp.baseEndMs
+      || vp.extensionMs < 500 || vp.extensionMs > 2500
+      || !Number.isSafeInteger(candidate.startMs)
+      || Number(vp.baseEndMs) <= Number(candidate.startMs)
+      || (Number(candidate.endMs) - Number(candidate.startMs)) > MAX_VISUAL_PAYOFF_CUT_MS
+    ) {
+      return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+    }
+    const nextGranularity = { ...(candidate.details?.granularity ?? {}) };
+    delete nextGranularity.visualPayoff;
+    const nextDetails = { ...(candidate.details ?? {}) };
+    if (Object.keys(nextGranularity).length) nextDetails.granularity = nextGranularity;
+    else delete nextDetails.granularity;
+    return isVerifiedPhysicalCut({ ...candidate, endMs: vp.baseEndMs, details: nextDetails }, lines, words, options);
+  }
   const rawStart = Math.min(...lines.map((c) => c.startMs));
   const rawEnd = Math.max(...lines.map((c) => c.endMs));
   const rawText = lines.reduce((text, line) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(line.text) ? ' ' : '') + line.text, '');
+  if (maxDurationMs !== null && typeof candidate.startMs === 'number' && typeof candidate.endMs === 'number'
+    && Number.isFinite(candidate.startMs) && Number.isFinite(candidate.endMs)
+    && (candidate.endMs - candidate.startMs) > maxDurationMs) {
+    return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+  }
   if (candidate.startMs === rawStart && candidate.endMs === rawEnd && candidate.text === rawText) {
     return { valid: true };
   }

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import doubao, {
@@ -22,23 +23,37 @@ import {
   computeWordLevelTrim,
   detectEmotionHook,
   detectVisualActionCue,
+  detectVisualPayoffTrigger,
+  hasDanglingTrailingConjunction,
   isFillerText,
   isHeadlessNumericQuote,
+  isOffscreenAssistantCue,
   isPriceComparisonText,
   isPriceQuestionOrAnchorText,
   isRoutineParameterText,
   isVerifiedPhysicalCut,
   MIN_CUT_DURATION_MS,
   MAX_CUT_DURATION_MS,
+  MAX_VISUAL_PAYOFF_CUT_MS,
   refineCandidateWithWords,
   trimFillerBoundaryCues,
 } from './speech-granularity.mjs';
+import {
+  alignSpeakersAcrossSegments,
+  measureCueAcousticProfile,
+  verifyAcousticSpeakerConsistency,
+} from './audio-speaker-anchor.mjs';
+import { createDeepSeekVisionClient } from './deepseek-vision-client.mjs';
 import { inspectCompositionInput } from './structure-composition.mjs';
 import { analyzeTextStructure } from './text-structure.mjs';
 import {
+  applyVisualPayoffExtensions,
+  classifyLocalRgbVisual,
   computeFrameFeatures,
   extractLightweightVisualTags,
   LIGHTWEIGHT_VISUAL_TAGS_VERSION,
+  RGB_FRAME_H,
+  RGB_FRAME_W,
   scorePlanVisualContinuity,
   scoreVisualTransition,
   signatureSimilarity,
@@ -474,13 +489,20 @@ test('v12 editor-grade rules enforce price+push hooks, optional intro, 2+1 fissi
   assert.equal(outOfOrderBody.plans.length, 0);
   assert.ok(outOfOrderBody.issues.some((i) => i.code === 'AI_BODY_CHRONOLOGY_VIOLATION'));
 
-  // 5) v11 backward compatibility: intro-free is NOT accepted in v11, and out-of-order mid-body was allowed in v11
+  // 5) v11 backward compatibility: intro-free is NOT accepted in v11, and out-of-order mid-body remains allowed in v11
   const v11NoIntro = validateAiStructureResponse(input, {
     schema: 'ai-structure-plans-v11',
     prices: editorPrices,
     plans: [['c8', 'c5', 'c3', 'c9']],
   });
   assert.ok(v11NoIntro.issues.some((i) => i.code === 'AI_REQUIRED_CONTENT'));
+  assert.equal(v11NoIntro.issues.some((i) => i.code === 'AI_BODY_CHRONOLOGY_VIOLATION'), false);
+  const v11ReversedValid = validateAiStructureResponse(input, {
+    schema: 'ai-structure-plans-v11',
+    prices: editorPrices,
+    plans: [['c8', 'c2', 'c5', 'c3', 'c9']],
+  });
+  assert.equal(v11ReversedValid.plans.length, 1, `v11 reversed mid-body with intro must stay accepted: ${JSON.stringify(v11ReversedValid.issues)}`);
 });
 
 test('Codex audit regressions: additions across sliced transcript ranges, partial visual tag caching, ASR-emotion wordTrim, strict 2+1 structure, shared hash isolation, and mixed core+purchase chronology', async (t) => {
@@ -626,35 +648,48 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
   const localHashB = inspectAiPricedInput(flexibleInput({ ...sharedBase, engineInput: { ...sharedBase.engineInput, localVisualHash: 'bbb' } }, AI_STRUCTURE_VERSION).engineInput).inputHash;
   assert.notEqual(localHashA, localHashB);
 
-  // 6) Mixed core+purchase opening followup (at openingEndIdx) and closing CTA both avoid false AI_BODY_CHRONOLOGY_VIOLATION
-  const mixedClosingInput = makeEditorGradeFixture();
-  mixedClosingInput.engineInput.candidates[9].details.composition.roles = ['core', 'purchase'];
-  mixedClosingInput.engineInput.candidates[9].details.composition.coreTier = 'secondary';
-  mixedClosingInput.engineInput.candidates[9].startMs = 40000;
-  mixedClosingInput.engineInput.candidates[9].endMs = 46500;
-  mixedClosingInput.engineInput.cues[9].startMs = 40000;
-  mixedClosingInput.engineInput.cues[9].endMs = 46500;
-  const mixedClosingOk = validateAiStructureResponse(mixedClosingInput, {
+  // 6) Strict Cut #2 -> final purchase monotonicity: backward closing CTA or backward post-hook follow-up MUST fail with AI_BODY_CHRONOLOGY_VIOLATION
+  const backwardClosingInput = makeEditorGradeFixture();
+  backwardClosingInput.engineInput.candidates[9].details.composition.roles = ['core', 'purchase'];
+  backwardClosingInput.engineInput.candidates[9].details.composition.coreTier = 'secondary';
+  backwardClosingInput.engineInput.candidates[9].startMs = 40000;
+  backwardClosingInput.engineInput.candidates[9].endMs = 46500;
+  backwardClosingInput.engineInput.cues[9].startMs = 40000;
+  backwardClosingInput.engineInput.cues[9].endMs = 46500;
+  const backwardClosingRejected = validateAiStructureResponse(backwardClosingInput, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c2', 'c3', 'c6', 'c9']], // c6(47-56s) -> c9(40-46.5s) goes backward!
+  });
+  assert.equal(backwardClosingRejected.plans.length, 0);
+  assert.ok(backwardClosingRejected.issues.some((i) => i.code === 'AI_BODY_CHRONOLOGY_VIOLATION'), 'backward closing purchase must be rejected');
+
+  // Monotonic forward closing (c9@57s >= c6@56s) passes cleanly
+  backwardClosingInput.engineInput.candidates[9].startMs = 57000;
+  backwardClosingInput.engineInput.candidates[9].endMs = 64000;
+  backwardClosingInput.engineInput.cues[9].startMs = 57000;
+  backwardClosingInput.engineInput.cues[9].endMs = 64000;
+  const forwardClosingOk = validateAiStructureResponse(backwardClosingInput, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
     plans: [['c0', 'c2', 'c3', 'c6', 'c9']],
   });
-  assert.equal(mixedClosingOk.plans.length, 1, `mixed core+purchase closing must not trigger chronology violation: ${JSON.stringify(mixedClosingOk.issues)}`);
+  assert.equal(forwardClosingOk.plans.length, 1, `monotonic closing must pass: ${JSON.stringify(forwardClosingOk.issues)}`);
 
-  const mixedFollowupInput = makeEditorGradeFixture();
-  // Opening price (c0) -> immediate core+purchase jump-cut follow-up (c1 at 75000ms) -> mid-body c3 (22000ms) -> c5 (39000ms)
-  mixedFollowupInput.engineInput.candidates[1].details.composition.roles = ['core', 'purchase'];
-  mixedFollowupInput.engineInput.candidates[1].details.composition.coreTier = 'secondary';
-  mixedFollowupInput.engineInput.candidates[1].startMs = 75000;
-  mixedFollowupInput.engineInput.candidates[1].endMs = 83000;
-  mixedFollowupInput.engineInput.cues[1].startMs = 75000;
-  mixedFollowupInput.engineInput.cues[1].endMs = 83000;
-  const mixedFollowupOk = validateAiStructureResponse(mixedFollowupInput, {
+  const backwardFollowupInput = makeEditorGradeFixture();
+  backwardFollowupInput.engineInput.candidates[1].details.composition.roles = ['core', 'purchase'];
+  backwardFollowupInput.engineInput.candidates[1].details.composition.coreTier = 'secondary';
+  backwardFollowupInput.engineInput.candidates[1].startMs = 75000;
+  backwardFollowupInput.engineInput.candidates[1].endMs = 83000;
+  backwardFollowupInput.engineInput.cues[1].startMs = 75000;
+  backwardFollowupInput.engineInput.cues[1].endMs = 83000;
+  const backwardFollowupRejected = validateAiStructureResponse(backwardFollowupInput, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
-    plans: [['c0', 'c1', 'c3', 'c5']],
+    plans: [['c0', 'c1', 'c3', 'c5']], // Cut #2 c1(75-83s) -> Cut #3 c3(22-31s) goes backward!
   });
-  assert.equal(mixedFollowupOk.plans.length, 1, `mixed core+purchase opening followup must not trigger chronology violation: ${JSON.stringify(mixedFollowupOk.issues)}`);
+  assert.equal(backwardFollowupRejected.plans.length, 0);
+  assert.ok(backwardFollowupRejected.issues.some((i) => i.code === 'AI_BODY_CHRONOLOGY_VIOLATION'));
 });
 
 test('Doubao 2.0 ASR enhanced parameters: speech_rate, volume, speaker diarization, enable_ddc: false, project product hotwords, graceful fallback, and acoustic/assistant ranking', async (t) => {
@@ -1785,11 +1820,11 @@ test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% post
   assert.equal(dupClosing.plans.length, 0);
   assert.ok(dupClosing.issues.some((i) => i.code === 'AI_VARIANT_CLOSING_DUPLICATE'));
 
-  // 5) Independent AI_VARIANT_SIBLING_POOL_CONFLICT gate: reuse cooled body unit u12 (8s) with <=20% overlap (8/40 = 20.0%) and distinct closing purchase u15
+  // 5) Independent AI_VARIANT_SIBLING_POOL_CONFLICT gate: reuse cooled body unit u12 (8s) with <=20% overlap (8/42 = 19.0%) and distinct closing purchase u21
   const siblingPoolConflict = validateAiStructureResponse(input22, {
     schema: AI_STRUCTURE_VERSION,
     prices: prices22,
-    plans: [['u0', 'u7', 'u12', 'u18', 'u19', 'u15']], // u7(10)+u12(8)+u18(9)+u19(9)+u15(6)=42s; u12(8s)/40s = 20.0% <= 20% -> isolated Hard Gate D!
+    plans: [['u0', 'u7', 'u12', 'u18', 'u19', 'u21']], // u7(10)+u12(8)+u18(9)+u19(9)+u21(6)=42s; u12(8s)/42s = 19.0% <= 20% -> isolated Hard Gate D!
   }, { previous: [['u0', 'u4', 'u6', 'u10', 'u12', 'u14']] }); // post dur 9+9+9+8+6 = 41s (8/41 = 19.5%)
   assert.equal(siblingPoolConflict.plans.length, 0);
   assert.ok(siblingPoolConflict.issues.some((i) => i.code === 'AI_VARIANT_SIBLING_POOL_CONFLICT'));
@@ -1983,5 +2018,523 @@ test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% post
   });
   const replayedB = await svcB.status(sharedB, { sourceId: sharedInput.scope.sourceId, productId: sharedInput.scope.productId, intervalId: sharedInput.scope.intervalId });
   assert.equal(replayedB.plans.length, 3, `Peer B must deterministically import all 3 shared plans: ${JSON.stringify(replayedB.issues)}`);
+});
+
+test('0.2.94 four fixes: 100% non-primary speaker hard lock + F0/centroid anchoring, deepseek-flash collage & visual payoff, strict chronology & dangling conjunction', async (t) => {
+  // 1) 100% Non-primary speaker hard lock (even >35% share and 5s+ assistant sentences)
+  const twoSpeakerCues = [
+    { startMs: 0, endMs: 6000, text: '主讲主播讲解核心面料', speaker: 'spk_1' },
+    { startMs: 6000, endMs: 12000, text: '主讲主播讲解价格对比', speaker: 'spk_1' },
+    { startMs: 12000, endMs: 20000, text: '助播代讲八秒钟完整长句也要百分百拦截', speaker: 'spk_2' },
+  ];
+  const spkLock = analyzeSpeakers(twoSpeakerCues);
+  assert.equal(spkLock.enabled, true);
+  assert.equal(spkLock.primarySpeaker, 'spk_1');
+  assert.ok(spkLock.offscreenSpeakers.has('spk_2'), 'all non-primary speakers must be blocked regardless of duration share');
+  assert.equal(isOffscreenAssistantCue(twoSpeakerCues[2], spkLock), true);
+  assert.equal(classifyCandidateSpeaker([twoSpeakerCues[2]], spkLock)?.speakerRole, 'offscreen_assistant');
+
+  // Acoustic F0 & spectral centroid anchoring on synthetic PCM (16kHz sine tones)
+  const sr = 16000;
+  const totalSec = 10;
+  const pcm = new Int16Array(sr * totalSec);
+  const fillSine = (startSec, endSec, f0, amp) => {
+    const i0 = Math.floor(startSec * sr);
+    const i1 = Math.min(pcm.length, Math.floor(endSec * sr));
+    for (let i = i0; i < i1; i++) {
+      const t = i / sr;
+      pcm[i] = Math.round(amp * 32767 * (0.75 * Math.sin(2 * Math.PI * f0 * t) + 0.25 * Math.sin(2 * Math.PI * 2 * f0 * t)));
+    }
+  };
+  // 0..8s: host at ~230Hz, amp 0.45; 8..10s: male/off-mic assistant at ~105Hz, amp 0.08
+  fillSine(0, 8, 230, 0.45);
+  fillSine(8, 10, 105, 0.08);
+  const synCues = [
+    { startMs: 0, endMs: 1800, text: '第一句主讲', speaker: 'spk_1', segmentId: 0 },
+    { startMs: 2000, endMs: 3800, text: '第二句主讲', speaker: 'spk_1', segmentId: 0 },
+    { startMs: 4000, endMs: 5800, text: '第三句主讲', speaker: 'spk_2', segmentId: 1 }, // drifted speaker ID in segment 1, same 230Hz voice!
+    { startMs: 6000, endMs: 7800, text: '第四句主讲', speaker: 'spk_2', segmentId: 1 },
+    { startMs: 8000, endMs: 9900, text: '低沉助播串麦', speaker: 'spk_1', segmentId: 0 }, // same label spk_1, but 105Hz & -15dB!
+  ];
+  const profiles = synCues.map((c) => measureCueAcousticProfile(pcm, sr, c.startMs, c.endMs));
+  assert.ok(profiles[0].f0Hz && Math.abs(profiles[0].f0Hz - 230) < 25, `expected ~230Hz F0, got ${profiles[0].f0Hz}`);
+  assert.ok(profiles[4].f0Hz && Math.abs(profiles[4].f0Hz - 105) < 20, `expected ~105Hz F0, got ${profiles[4].f0Hz}`);
+  const aligned = alignSpeakersAcrossSegments(synCues, profiles);
+  assert.ok(aligned.alignedCount >= 2, 'drifted segment 1 spk_2 aligned back to spk_1');
+  assert.equal(aligned.cues[2].speaker, 'spk_1');
+  const verified = verifyAcousticSpeakerConsistency(aligned.cues, profiles, analyzeSpeakers(aligned.cues));
+  assert.ok(verified.mismatchIndices.includes(4), 'low-pitched quiet off-mic voice flagged as acousticMismatch');
+  assert.equal(verified.mismatchIndices.includes(0), false);
+  assert.equal(isOffscreenAssistantCue(verified.cues[4], analyzeSpeakers(verified.cues)), true);
+
+  // Octave-jump immunity: 2x harmonic (440Hz vs 220Hz) at normal volume & similar spectral centroid must NOT be flagged
+  const octCues = [
+    { startMs: 0, endMs: 1800, text: '主讲一', speaker: 'spk_1' },
+    { startMs: 2000, endMs: 3800, text: '主讲二', speaker: 'spk_1' },
+    { startMs: 4000, endMs: 5800, text: '主讲三', speaker: 'spk_1' },
+    { startMs: 6000, endMs: 7800, text: '主讲四', speaker: 'spk_1' },
+    { startMs: 8000, endMs: 9900, text: '直接去拍小黄车一号链接', speaker: 'spk_1' },
+  ];
+  const octProfiles = [
+    { rmsDb: -12, f0Hz: 220, centroidHz: 950, highFreqRatio: 0.25, voicedFrames: 12 },
+    { rmsDb: -12, f0Hz: 222, centroidHz: 960, highFreqRatio: 0.25, voicedFrames: 12 },
+    { rmsDb: -11.5, f0Hz: 218, centroidHz: 940, highFreqRatio: 0.25, voicedFrames: 12 },
+    { rmsDb: -12, f0Hz: 220, centroidHz: 955, highFreqRatio: 0.25, voicedFrames: 12 },
+    { rmsDb: -11.8, f0Hz: 440, centroidHz: 1020, highFreqRatio: 0.26, voicedFrames: 12 },
+  ];
+  const octVerified = verifyAcousticSpeakerConsistency(octCues, octProfiles, analyzeSpeakers(octCues));
+  assert.equal(octVerified.mismatchIndices.includes(4), false, 'pure octave harmonic at normal volume must not trigger acousticMismatch');
+
+  // Split ['卖点', '行动指令'] strips spurious purchase from non-CTA sub-cuts while keeping CTA sub-cut
+  const splitCtaCues = [
+    { startMs: 0, endMs: 2200, text: '怪不得这么轻便，' },
+    { startMs: 2300, endMs: 5500, text: '小黄车一号链接直接去拍。' },
+  ];
+  const splitCtaWords = splitCtaCues.flatMap((c) => {
+    const chars = [...c.text.replace(/[\s，,。！？!?]/gu, '')];
+    const step = (c.endMs - c.startMs) / chars.length;
+    return chars.map((ch, idx) => ({ text: ch, startMs: Math.round(c.startMs + idx * step), endMs: Math.round(c.startMs + (idx + 1) * step) }));
+  });
+  const splitCtaRes = await analyzeTextStructure({
+    sourceId: 's-cta',
+    productId: 'p-cta',
+    intervalId: 'i-cta',
+    cues: splitCtaCues,
+    rangeStartMs: 0,
+    rangeEndMs: 6000,
+    words: splitCtaWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 1, tags: ['卖点', '行动指令'], subject: { kind: 'self', evidence: [0] } }],
+      issues: [],
+    }),
+  });
+  const nonCtaSub = splitCtaRes.candidates.find((c) => /轻便/.test(c.text));
+  const ctaSub = splitCtaRes.candidates.find((c) => /一号链接/.test(c.text));
+  assert.ok(nonCtaSub && ctaSub);
+  assert.equal(nonCtaSub.details.composition.roles.includes('purchase'), false, 'non-CTA sub-cut must not inherit purchase');
+  assert.equal(ctaSub.details.composition.roles.includes('purchase'), true, 'explicit CTA sub-cut must retain purchase');
+
+  // 2) Dangling trailing conjunction elimination + <= 4.2s pure speech cut cap
+  const makeCharWords = (cues) => cues.flatMap((c) => {
+    const chars = [...c.text.replace(/[\s，,。！？!?]/gu, '')];
+    const step = (c.endMs - c.startMs) / Math.max(1, chars.length);
+    return chars.map((ch, idx) => ({
+      text: ch,
+      startMs: Math.round(c.startMs + idx * step),
+      endMs: Math.round(c.startMs + (idx + 1) * step),
+    }));
+  });
+  assert.equal(hasDanglingTrailingConjunction('你自己看评论，你不用听我怎么说，因为。'), true);
+  assert.equal(hasDanglingTrailingConjunction('你自己看评论，你不用听我怎么说。'), false);
+  const danglingCues = [
+    { startMs: 0, endMs: 3200, text: '你自己看评论，你不用听我怎么说，因为。' },
+    { startMs: 3500, endMs: 8500, text: '我们只卖了一次，而且全部都是真实反馈，今天给你们直接按成本价上车。' },
+  ];
+  const danglingWords = makeCharWords(danglingCues);
+  const danglingRes = await analyzeTextStructure({
+    sourceId: 's-dang',
+    productId: 'p-dang',
+    intervalId: 'i-dang',
+    cues: danglingCues,
+    rangeStartMs: 0,
+    rangeEndMs: 9000,
+    words: danglingWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 0, lastCue: 0, tags: ['信任背书'], subject: { kind: 'self', evidence: [0] } },
+        { firstCue: 1, lastCue: 1, tags: ['卖点'], subject: { kind: 'self', evidence: [1] } },
+      ],
+      issues: [],
+    }),
+  });
+  const fixedTrust = danglingRes.candidates.find((c) => /不用听我怎么说/.test(c.text));
+  assert.ok(fixedTrust);
+  assert.equal(hasDanglingTrailingConjunction(fixedTrust.text), false, `dangling '因为' must be stripped, got: ${fixedTrust.text}`);
+  assert.equal(isVerifiedPhysicalCut(fixedTrust, [danglingCues[0]], danglingWords).valid, true);
+  for (const c of danglingRes.candidates) {
+    assert.ok((c.endMs - c.startMs) <= MAX_CUT_DURATION_MS, `pure speech cut <= 4.2s, got ${c.endMs - c.startMs}ms: ${c.text}`);
+  }
+
+  // Fallback without words blocks unclosed dangling clause via AI_ORDER_DANGLING_CLAUSE
+  const noWordRes = await analyzeTextStructure({
+    sourceId: 's-nw',
+    productId: 'p-nw',
+    intervalId: 'i-nw',
+    cues: [{ startMs: 0, endMs: 3000, text: '你自己看评论，因为。' }],
+    rangeStartMs: 0,
+    rangeEndMs: 3500,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 0, tags: ['信任背书'], subject: { kind: 'self', evidence: [0] } }],
+      issues: [],
+    }),
+  });
+  assert.equal(noWordRes.candidates[0].details.composition.danglingClause, true);
+  const orderDangling = inspectAiOrderInput({
+    scope: { sourceId: 's-nw', productId: 'p-nw', intervalId: 'i-nw', startMs: 0, endMs: 3500 },
+    cues: [{ startMs: 0, endMs: 3000, text: '你自己看评论，因为。' }],
+    cueIndices: [0],
+    candidates: noWordRes.candidates,
+    editorGradeRules: true,
+    flexibleClosing: true,
+  });
+  assert.ok(orderDangling.issues.some((i) => i.code === 'AI_ORDER_DANGLING_CLAUSE'));
+
+  // 3) DeepSeek vision client (Chat Completions + Responses auto fallback + secret redaction)
+  let visionCalls = 0;
+  const dsVision = createDeepSeekVisionClient({
+    allowCustomEndpoint: true,
+    getConfig: async () => ({ apiKey: 'ds-secret-test-key', baseUrl: 'https://mock-ds.local', model: 'deepseek-flash' }),
+    fetch: async (url, init) => {
+      visionCalls += 1;
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith('/chat/completions')) {
+        assert.equal(body.messages[1].content[1].type, 'image_url');
+        assert.ok(body.messages[1].content[1].image_url.url.startsWith('data:image/jpeg;base64,'));
+        return new Response(JSON.stringify({ error: { message: 'use responses' } }), { status: 404 });
+      }
+      assert.ok(String(url).endsWith('/responses'));
+      assert.equal(body.input[1].content[1].type, 'input_image');
+      assert.ok(body.input[1].content[1].image_url.startsWith('data:image/jpeg;base64,'));
+      return new Response(JSON.stringify({
+        id: 'resp-vision-1',
+        output: [{ content: [{ type: 'output_text', text: '{"results":[{"row":1,"label":"closeup_showcase","reason":"手背涂抹特写"}]}' }] }],
+      }), { status: 200 });
+    },
+  });
+  const visionReply = await dsVision({
+    system: 'sys',
+    input: 'inp',
+    images: [{ type: 'image', mimeType: 'image/jpeg', data: '/9j/4AAQ' }],
+  });
+  assert.equal(visionCalls, 2);
+  assert.equal(visionReply.results[0].label, 'closeup_showcase');
+
+  // 4) Visual review collage + head_down_reject / non_host_or_offscreen rejection + local RGB fallback + Visual Payoff Lock
+  await mkdir(verifyTmpRoot, { recursive: true });
+  const visDir = await mkdtemp(join(verifyTmpRoot, 'vlm-payoff-'));
+  t.after(() => rm(visDir, { recursive: true, force: true }));
+  await mkdir(join(visDir, 'assets'), { recursive: true });
+  await writeFile(join(visDir, 'assets', 'v.mp4'), 'synthetic-video');
+  const makeSolidRgb = (r, g, b) => {
+    const buf = Buffer.alloc(RGB_FRAME_W * RGB_FRAME_H * 3);
+    for (let i = 0; i < buf.length; i += 3) { buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; }
+    return buf;
+  };
+  const vCands = [
+    { id: 'vc1', sourceId: 'sv', productId: 'pv', intervalId: 'iv', startMs: 0, endMs: 3200, text: '这个我可以留一件，你自己看这个型。', cueRange: [0, 0] },
+    { id: 'vc2', sourceId: 'sv', productId: 'pv', intervalId: 'iv', startMs: 5600, endMs: 8200, text: '看这低头玩手机助播', cueRange: [1, 1] },
+    { id: 'vc3', sourceId: 'sv', productId: 'pv', intervalId: 'iv', startMs: 9000, endMs: 11800, text: '这是涂了的手，看区别', cueRange: [2, 2] },
+    { id: 'vc4', sourceId: 'sv', productId: 'pv', intervalId: 'iv', startMs: 12000, endMs: 14800, text: '助播闭嘴中景画外音', cueRange: [3, 3] },
+  ];
+  const vlmTagged = await extractLightweightVisualTags(visDir, { id: 'sv', assetPath: 'assets/v.mp4', durationMs: 20000 }, vCands, {
+    extractRgbFrame: async () => makeSolidRgb(140, 120, 110),
+    encodeCollage: async () => Buffer.from('fake-jpeg'),
+    visionClient: async () => ({
+      results: [
+        { row: 1, label: 'host_up_facing', reason: '主讲抬头看镜头' },
+        { row: 2, label: 'head_down_reject', reason: '全程低头看手机' },
+        { row: 3, label: 'closeup_showcase', reason: '手背涂抹特写' },
+        { row: 4, label: 'non_host_or_offscreen', reason: '中景闭嘴非主讲' },
+      ],
+    }),
+  });
+  assert.equal(vlmTagged.tags.vc1.visualReject, false);
+  assert.equal(vlmTagged.tags.vc2.visualReject, true);
+  assert.equal(vlmTagged.tags.vc3.vlmLabel, 'closeup_showcase');
+  assert.equal(vlmTagged.tags.vc3.productCloseup, true);
+  assert.equal(vlmTagged.tags.vc4.visualReject, true);
+
+  // Local 256x456 RGB fallback detects head-down (zero top face skin) vs closeup
+  const darkHeadDown = makeSolidRgb(20, 20, 30);
+  const localFbReject = classifyLocalRgbVisual([darkHeadDown, darkHeadDown, darkHeadDown], { shotScale: 'medium', productCloseup: false });
+  assert.equal(localFbReject.vlmLabel, 'head_down_reject');
+  assert.equal(localFbReject.visualReject, true);
+
+  // AI_ORDER_VISUAL_REJECT blocks vc2 & vc4, and tail CTA opening is blocked from openingIds
+  const vCues = [
+    { startMs: 0, endMs: 3200, text: '这个我可以留一件，你自己看这个型。' },
+    { startMs: 5600, endMs: 8200, text: '看这低头玩手机助播' },
+    { startMs: 9000, endMs: 11800, text: '这是涂了的手，看区别' },
+    { startMs: 12000, endMs: 14800, text: '助播闭嘴中景画外音' },
+    { startMs: 185000, endMs: 189000, text: '刷新去拍就可以了，现在是59块9到手两瓶' },
+  ];
+  const tailCands = [
+    ...vCands.map((c) => ({
+      ...c,
+      tags: ['卖点'],
+      details: {
+        visualTag: vlmTagged.tags[c.id],
+        composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], requires: [], excludes: [], conditions: {}, openingPolicy: 'curated-openings-v1', opening: { group: c.id, followup: '接' } },
+      },
+    })),
+    {
+      id: 'vc_tail',
+      sourceId: 'sv',
+      productId: 'pv',
+      intervalId: 'iv',
+      startMs: 185000,
+      endMs: 189000,
+      text: '刷新去拍就可以了，现在是59块9到手两瓶',
+      cueRange: [4, 4],
+      tags: ['价格机制', '行动指令'],
+      details: {
+        composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['price', 'purchase'], price: { kind: 'current', evidence: [4] }, requires: [], excludes: [], conditions: {} },
+      },
+    },
+  ];
+  const orderVisCheck = inspectAiOrderInput({
+    scope: { sourceId: 'sv', productId: 'pv', intervalId: 'iv', startMs: 0, endMs: 200000 },
+    cues: vCues,
+    cueIndices: [0, 1, 2, 3, 4],
+    candidates: tailCands,
+    editorGradeRules: true,
+    flexibleClosing: true,
+  });
+  assert.ok(orderVisCheck.reviewItems.find((i) => i.candidateId === 'vc2')?.issues.some((x) => x.code === 'AI_ORDER_VISUAL_REJECT'));
+  assert.equal(orderVisCheck.reviewItems.find((i) => i.candidateId === 'vc4')?.issues.some((x) => x.code === 'AI_ORDER_VISUAL_REJECT'), true);
+  assert.equal(orderVisCheck.openingIds.includes('vc_tail'), false, 'tail wrap-up CTA must not enter openingIds');
+
+  // Same opening.group keeps higher-scoring price-comparison hook instead of shorter generic trailing clause
+  const groupedOpeningCheck = inspectAiCuratedInput({
+    scope: { sourceId: 'sg', productId: 'pg', intervalId: 'ig', startMs: 0, endMs: 20000 },
+    cues: [
+      { startMs: 0, endMs: 3200, text: '卖269的东西，几百的，' },
+      { startMs: 3200, endMs: 4300, text: '你自己看有多好。' },
+      { startMs: 5000, endMs: 8000, text: '全羊毛面料保暖。' },
+      { startMs: 9000, endMs: 12000, text: '直接去拍。' },
+    ],
+    cueIndices: [0, 1, 2, 3],
+    candidates: [
+      {
+        id: 'op-price',
+        sourceId: 'sg', productId: 'pg', intervalId: 'ig',
+        startMs: 0, endMs: 3200, text: '卖269的东西，几百的，', cueRange: [0, 0], tags: ['价格机制', '钩子'],
+        details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['price', 'hook'], price: { kind: 'reference', evidence: [0] }, requires: [], excludes: [], conditions: {}, openingPolicy: 'curated-openings-v1', opening: { group: '269好几百品质', followup: '接卖点' } } },
+      },
+      {
+        id: 'op-short',
+        sourceId: 'sg', productId: 'pg', intervalId: 'ig',
+        startMs: 3200, endMs: 4300, text: '你自己看有多好。', cueRange: [1, 1], tags: ['钩子'],
+        details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['hook'], requires: [], excludes: [], conditions: {}, openingPolicy: 'curated-openings-v1', opening: { group: '269好几百品质', followup: '接卖点' } } },
+      },
+      {
+        id: 'op-core',
+        sourceId: 'sg', productId: 'pg', intervalId: 'ig',
+        startMs: 5000, endMs: 8000, text: '全羊毛面料保暖。', cueRange: [2, 2], tags: ['卖点'],
+        details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'primary', requires: [], excludes: [], conditions: {} } },
+      },
+      {
+        id: 'op-buy',
+        sourceId: 'sg', productId: 'pg', intervalId: 'ig',
+        startMs: 9000, endMs: 12000, text: '直接去拍。', cueRange: [3, 3], tags: ['行动指令'],
+        details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['purchase'], requires: [], excludes: [], conditions: {} } },
+      },
+    ],
+    editorGradeRules: true,
+    flexibleClosing: true,
+  });
+  assert.equal(groupedOpeningCheck.openingIds[0], 'op-price', 'same opening.group must prefer price-comparison hook over shorter generic phrase');
+
+  // Visual Payoff Lock extends "你自己看这个型" by 1.2s-2.5s (up to 5.5s) and passes isVerifiedPhysicalCut
+  assert.equal(detectVisualPayoffTrigger('这个我可以留一件，你自己看这个型。').hasVisualPayoffTrigger, true);
+  const payoffCand = structuredClone(tailCands[0]);
+  const payoffRes = await applyVisualPayoffExtensions(visDir, { id: 'sv', assetPath: 'assets/v.mp4', durationMs: 20000 }, [payoffCand], {
+    cues: vCues,
+    lightVisualTags: vlmTagged.tags,
+    scopeEndMs: 20000,
+    extractRgbFrame: async () => makeSolidRgb(160, 130, 120),
+    encodeCollage: async () => Buffer.from('fake-jpeg'),
+    visionClient: async () => ({ payoffValid: true, recommendedExtendMs: 2000, shotType: 'upper_body_showcase', reason: '主播展示上身版型' }),
+  });
+  assert.equal(payoffRes.extensions.length, 1);
+  assert.equal(payoffCand.endMs, 5200);
+  assert.ok((payoffCand.endMs - payoffCand.startMs) <= MAX_VISUAL_PAYOFF_CUT_MS);
+  assert.equal(payoffCand.details.granularity.visualPayoff.extensionMs, 2000);
+  assert.equal(isVerifiedPhysicalCut(payoffCand, [vCues[0]]).valid, true);
+  // Tampering with visualPayoff is rejected
+  assert.equal(isVerifiedPhysicalCut({ ...payoffCand, endMs: 5201 }, [vCues[0]]).valid, false);
+});
+
+test('identical-interval role-split twins deduplicate VLM calls and inherit visualReject', async (t) => {
+  const { extractLightweightVisualTags, propagateIdenticalIntervalVisualVerdicts } = await import('./lightweight-visual-tags.mjs');
+  const tmpDir = await mkdtemp(join(tmpdir(), 'daocut-twin-visual-'));
+  t.after(async () => { await rm(tmpDir, { recursive: true, force: true }); });
+  await mkdir(join(tmpDir, 'assets'), { recursive: true });
+  await writeFile(join(tmpDir, 'assets', 'clip.mp4'), Buffer.from('stub-video-bytes'));
+
+  const makeRgb = (r, g, b) => {
+    const buf = Buffer.alloc(256 * 456 * 3);
+    for (let i = 0; i < buf.length; i += 3) {
+      buf[i] = r; buf[i + 1] = g; buf[i + 2] = b;
+    }
+    return buf;
+  };
+  const twinA = { id: 'twin-a', startMs: 113100, endMs: 115500, text: '不要占订单' };
+  const twinB = { id: 'twin-b', startMs: 113120, endMs: 115520, text: '不要占订单' };
+  const normal = { id: 'host-ok', startMs: 5000, endMs: 7000, text: '看面料细节' };
+
+  let vlmCallItemsCount = 0;
+  const res = await extractLightweightVisualTags(
+    tmpDir,
+    { id: 'src-twin', assetPath: 'assets/clip.mp4' },
+    [normal, twinA, twinB],
+    {
+      extractRgbFrame: async (_p, timeSec) => (timeSec >= 110 ? makeRgb(30, 30, 30) : makeRgb(210, 190, 170)),
+      encodeCollage: async () => Buffer.from('jpeg-stub'),
+      visionClient: async (req) => {
+        const parsed = JSON.parse(req.input);
+        vlmCallItemsCount += parsed.items.length;
+        return {
+          results: parsed.items.map((it) => ({
+            row: it.row,
+            label: /不要占订单/.test(it.text) ? 'head_down_reject' : 'host_up_facing',
+            reason: /不要占订单/.test(it.text) ? '低头看手机' : '抬头讲解',
+          })),
+        };
+      },
+    },
+  );
+  assert.equal(vlmCallItemsCount, 2, 'twins within 150ms must only send one representative to VLM');
+  assert.equal(res.tags['twin-a']?.visualReject, true);
+  assert.equal(res.tags['twin-b']?.visualReject, true);
+  assert.equal(res.tags['twin-b']?.vlmLabel, 'head_down_reject');
+
+  // Direct propagation safeguard when disparate labels exist on identical intervals
+  const manualTags = {
+    'twin-a': { vlmLabel: 'head_down_reject', visualReject: true, visualReason: '低头废镜头' },
+    'twin-b': { vlmLabel: 'host_up_facing', visualReject: false },
+  };
+  propagateIdenticalIntervalVisualVerdicts([twinA, twinB], manualTags);
+  assert.equal(manualTags['twin-b'].visualReject, true);
+  assert.equal(manualTags['twin-b'].vlmLabel, 'head_down_reject');
+});
+
+test('Codex audit hardening: twin cooldown, octave+centroid alignment, exact >4200ms cap, CTA-only split fallback, offline payoff & tail CTA', async (t) => {
+  // 1) buildSiblingExclusionPool cools overlapping role-split twin candidates & twin closing purchases
+  const fillerItems = Array.from({ length: 30 }, (_, idx) => ({
+    candidateId: `filler-${idx}`,
+    sourceId: 's',
+    startMs: 50000 + idx * 3000,
+    endMs: 52500 + idx * 3000,
+    review: { roles: ['core'] },
+  }));
+  const eligibleItems = [
+    { candidateId: 'h0', sourceId: 's', startMs: 0, endMs: 3000, review: { roles: ['hook'] } },
+    { candidateId: 'core-a', sourceId: 's', startMs: 10000, endMs: 13000, review: { roles: ['core'] } },
+    { candidateId: 'twin-trust', sourceId: 's', startMs: 10020, endMs: 13000, review: { roles: ['trust'] } },
+    { candidateId: 'core-b', sourceId: 's', startMs: 20000, endMs: 23000, review: { roles: ['core'] } },
+    { candidateId: 'p1', sourceId: 's', startMs: 30000, endMs: 32500, review: { roles: ['purchase'] } },
+    { candidateId: 'p1-twin', sourceId: 's', startMs: 30000, endMs: 32500, review: { roles: ['purchase'] } },
+    { candidateId: 'p2', sourceId: 's', startMs: 40000, endMs: 42000, review: { roles: ['purchase'] } },
+    ...fillerItems,
+  ];
+  const candMap = new Map(eligibleItems.map((x) => [x.candidateId, x]));
+  const pool = buildSiblingExclusionPool({
+    openingId: 'h0',
+    previousSequences: [['h0', 'core-a', 'p1']],
+    eligibleItems,
+    candidatesById: candMap,
+  });
+  assert.ok(pool.excludedIds.includes('core-a'));
+  assert.ok(pool.excludedIds.includes('twin-trust'), 'overlapping role-split twin must also enter sibling cooldown');
+  assert.ok(pool.usedClosingPurchaseIds.includes('p1-twin'), 'overlapping twin closing purchase must be marked used');
+  assert.deepEqual(pool.unusedPurchaseIds, ['p2']);
+
+  // 2) alignSpeakersAcrossSegments enforces centroid match even when F0 matches & supports octave jumps when centroid matches
+  const { alignSpeakersAcrossSegments } = await import('./audio-speaker-anchor.mjs');
+  const alignCues = [
+    { startMs: 0, endMs: 2000, text: 'ref1', speaker: '1', segmentId: 'w0' },
+    { startMs: 2000, endMs: 4000, text: 'ref2', speaker: '1', segmentId: 'w0' },
+    { startMs: 4000, endMs: 5000, text: 'ref-other', speaker: '2', segmentId: 'w0' },
+    // Segment w1: label '1' has same F0 (190Hz) as ref1, but bright centroid (2900 vs 1100); label '2' is octave-doubled host (380Hz, centroid 1120)
+    { startMs: 5000, endMs: 7000, text: 'other-person', speaker: '1', segmentId: 'w1' },
+    { startMs: 7000, endMs: 9000, text: 'host-oct', speaker: '2', segmentId: 'w1' },
+  ];
+  const alignProfiles = [
+    { f0Hz: 190, centroidHz: 1100, rmsDb: -16, highFreqRatio: 0.2, voicedFrames: 8 },
+    { f0Hz: 192, centroidHz: 1110, rmsDb: -16, highFreqRatio: 0.2, voicedFrames: 8 },
+    { f0Hz: 260, centroidHz: 2400, rmsDb: -16, highFreqRatio: 0.4, voicedFrames: 8 },
+    { f0Hz: 190, centroidHz: 2900, rmsDb: -16, highFreqRatio: 0.45, voicedFrames: 8 },
+    { f0Hz: 380, centroidHz: 1120, rmsDb: -15, highFreqRatio: 0.22, voicedFrames: 8 },
+  ];
+  const aligned = alignSpeakersAcrossSegments(alignCues, alignProfiles);
+  assert.notEqual(aligned.cues[3].speaker, '1', 'label 1 with incompatible centroid must be remapped away');
+  assert.equal(aligned.cues[4].speaker, '1', 'octave-shifted host with matching centroid must align to primary speaker 1');
+
+  // 3) CTA-only split fallback does not reintroduce 行动指令 on non-CTA half
+  const ctaOnlyRes = await analyzeTextStructure({
+    sourceId: 's-cta', productId: 'p-cta', intervalId: 'i-cta',
+    rangeStartMs: 0, rangeEndMs: 6000,
+    cues: [
+      { startMs: 0, endMs: 2200, text: '怪不得这么轻便，' },
+      { startMs: 2300, endMs: 5500, text: '直接去拍。' },
+    ],
+    words: [
+      { startMs: 0, endMs: 1000, text: '怪不得' }, { startMs: 1000, endMs: 2200, text: '这么轻便' },
+      { startMs: 2300, endMs: 3800, text: '直接' }, { startMs: 3800, endMs: 5500, text: '去拍' },
+    ],
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{
+        firstCue: 0, lastCue: 1, tags: ['行动指令'],
+        subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [],
+      }],
+      issues: [],
+    }),
+  });
+  const nonCtaClause = ctaOnlyRes.candidates.find((c) => /轻便/.test(c.text));
+  assert.ok(nonCtaClause && !nonCtaClause.tags.includes('行动指令') && nonCtaClause.tags.includes('卖点'));
+
+  // 4) Exact >4200ms candidate is rejected under editorGradeRules with words AND by isVerifiedPhysicalCut when maxDurationMs set
+  const longCue = { startMs: 0, endMs: 5800, text: '这是一段超过四点二秒的纯口播测试句子' };
+  const longCand = { id: 'long1', sourceId: 'sl', productId: 'pl', intervalId: 'il', startMs: 0, endMs: 5800, text: longCue.text, cueRange: [0, 0], tags: ['卖点'], details: { composition: { status: 'confirmed', roles: ['core'], subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } };
+  assert.equal(isVerifiedPhysicalCut(longCand, [longCue], null, { maxDurationMs: MAX_CUT_DURATION_MS }).valid, false);
+  const longOrder = inspectAiOrderInput({
+    scope: { sourceId: 'sl', productId: 'pl', intervalId: 'il', startMs: 0, endMs: 20000 },
+    cues: [longCue],
+    words: [
+      { startMs: 0, endMs: 2800, text: '这是一段超过四点二秒的' },
+      { startMs: 2800, endMs: 5800, text: '纯口播测试句子' },
+    ],
+    candidates: [longCand], editorGradeRules: true, flexibleClosing: true,
+  });
+  assert.ok(longOrder.issues.some((i) => i.code === 'AI_ORDER_CLIP_TOO_LONG'));
+
+  // 5) Offline visual payoff fallback rejects static host_up_facing without closeup_showcase
+  const { applyVisualPayoffExtensions } = await import('./lightweight-visual-tags.mjs');
+  const tmpPay = await mkdtemp(join(tmpdir(), 'daocut-payoff-fb-'));
+  t.after(async () => { await rm(tmpPay, { recursive: true, force: true }); });
+  await mkdir(join(tmpPay, 'assets'), { recursive: true });
+  await writeFile(join(tmpPay, 'assets', 'p.mp4'), Buffer.from('stub'));
+  const skinRgb = Buffer.alloc(256 * 456 * 3);
+  for (let i = 0; i < skinRgb.length; i += 3) { skinRgb[i] = 220; skinRgb[i + 1] = 175; skinRgb[i + 2] = 145; }
+  const offlinePay = await applyVisualPayoffExtensions(
+    tmpPay, { id: 'sp', assetPath: 'assets/p.mp4', durationMs: 20000 },
+    [{ id: 'pc1', startMs: 1000, endMs: 3200, text: '你自己看这个型', details: {} }],
+    { extractRgbFrame: async () => skinRgb },
+  );
+  assert.equal(offlinePay.extensions.length, 0, 'offline local fallback must not extend static host_up_facing');
+
+  // 6) Tail CTA disqualification catches unpunctuated "你们现在刷新去拍两瓶", short scopes (>=40s), & curated openings
+  const tailCues = [
+    { startMs: 0, endMs: 3000, text: '平时专柜卖269' },
+    { startMs: 12000, endMs: 15000, text: '你们现在刷新去拍两瓶' },
+    { startMs: 52000, endMs: 55000, text: '是的，刷新去拍两瓶' },
+    { startMs: 56000, endMs: 58500, text: '最后十单赶紧抢' },
+  ];
+  const tailCands = [
+    { id: 't0', sourceId: 'st', productId: 'pt', intervalId: 'it', startMs: 0, endMs: 3000, text: tailCues[0].text, cueRange: [0, 0], tags: ['价格机制'], details: { composition: { status: 'confirmed', openingPolicy: 'curated-openings-v1', opening: { group: 'p', followup: 'next' }, roles: ['price'], subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'tMid', sourceId: 'st', productId: 'pt', intervalId: 'it', startMs: 12000, endMs: 15000, text: tailCues[1].text, cueRange: [1, 1], tags: ['钩子'], details: { composition: { status: 'confirmed', openingPolicy: 'curated-openings-v1', opening: { group: 'm', followup: 'next' }, roles: ['hook'], subject: { kind: 'self', evidence: [1] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 't1', sourceId: 'st', productId: 'pt', intervalId: 'it', startMs: 52000, endMs: 55000, text: tailCues[2].text, cueRange: [2, 2], tags: ['钩子'], details: { composition: { status: 'confirmed', openingPolicy: 'curated-openings-v1', opening: { group: 'q', followup: 'next' }, roles: ['hook'], subject: { kind: 'self', evidence: [2] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 't2', sourceId: 'st', productId: 'pt', intervalId: 'it', startMs: 56000, endMs: 58500, text: tailCues[3].text, cueRange: [3, 3], tags: ['钩子'], details: { composition: { status: 'confirmed', openingPolicy: 'curated-openings-v1', opening: { group: 'r', followup: 'next' }, roles: ['hook'], subject: { kind: 'self', evidence: [3] }, conditions: {}, requires: [], excludes: [] } } },
+  ];
+  const tailCurated = inspectAiCuratedInput({
+    scope: { sourceId: 'st', productId: 'pt', intervalId: 'it', startMs: 0, endMs: 60000 },
+    cues: tailCues, candidates: tailCands, editorGradeRules: true, flexibleClosing: true,
+  });
+  assert.deepEqual(tailCurated.openingIds, ['t0']);
 });
 
