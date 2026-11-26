@@ -442,11 +442,11 @@ test('v12 editor-grade rules enforce price+push hooks, optional intro, 2+1 fissi
   assert.equal(reqBody.units.find((u) => u.id === 'c3')?.coreTier, 'primary');
   assert.equal(reqBody.units.find((u) => u.id === 'c5')?.coreTier, 'secondary');
 
-  // 1) Valid 2+1 fission plans for hook c0 (disjoint bodies + distinct closing purchases):
-  // Plan A: intro-free, price(c0) -> immediate purchase(c1) -> primary(c3) -> secondary(c5) (32s sourceMs >= 26s)
+  // 1) Valid 2+1 fission plans for hook c0 (disjoint bodies + closing purchases on all routes):
+  // Plan A: intro-free, price(c0) -> primary(c3) -> secondary(c5) -> close purchase(c9) (32s sourceMs >= 26s)
   // Plan B: with intro(c2), c0 -> intro(c2) -> offer(c10) -> primary(c11) -> secondary(c12) -> close purchase(c14)
   // Plan C: multi-secondary route (no primary!), c0 -> c4(pain) -> c6(sec) -> c7(sec) -> c13(sec) -> close purchase(c15)
-  const planA = ['c0', 'c1', 'c3', 'c5'];
+  const planA = ['c0', 'c3', 'c5', 'c9'];
   const planB = ['c0', 'c2', 'c10', 'c11', 'c12', 'c14'];
   const planC = ['c0', 'c4', 'c6', 'c7', 'c13', 'c15'];
   const okRes = validateAiStructureResponse(input, {
@@ -455,15 +455,13 @@ test('v12 editor-grade rules enforce price+push hooks, optional intro, 2+1 fissi
     plans: [planA, planB, planC],
   });
   assert.equal(okRes.plans.length, 3, `expected all 3 2+1 fission plans accepted; issues=${JSON.stringify(okRes.issues)}`);
-  assert.ok(okRes.plans.some((p) => p.hasIntro === false && p.pricePushMatched === true && p.priceEarly === true));
+  assert.ok(okRes.plans.some((p) => p.hasIntro === false && p.priceEarly === true));
   assert.ok(okRes.plans.some((p) => p.hasIntro === true && p.fissionRole === 'primary-plus-secondary'));
   assert.ok(okRes.plans.some((p) => p.fissionRole === 'secondary-multi'));
-  // Price comparison + immediate purchase hook plan ranks at top
-  assert.equal(okRes.plans[0].pricePushMatched, true);
 
   // 2) Violation: 3rd primary-plus-secondary plan violates 2+1 quota -> AI_FISSION_QUOTA_MISMATCH
-  //    Choose chronological non-overlapping c2@15s -> c3@22s -> c6@47s -> c15@143s (~30% overlap on <20 fixture, passes chronology & exclusion)
-  const thirdPrimary = ['c0', 'c2', 'c3', 'c6', 'c15'];
+  //    Choose chronological non-overlapping c2@15s -> c3@22s -> c6@47s -> c9@100s (~30% overlap on <20 fixture, passes chronology & exclusion)
+  const thirdPrimary = ['c0', 'c2', 'c3', 'c6', 'c9'];
   const quotaViolation = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
@@ -601,7 +599,7 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
     plans: [
-      ['c0', 'c1', 'c2', 'c3', 'c4', 'c10'], // primary c3 only (no secondary!) -> must fail when multi-tier active
+      ['c0', 'c2', 'c3', 'c4', 'c9'], // primary c3 only (no secondary!) -> must fail when multi-tier active
       ['c0', 'c2', 'c3', 'c6', 'c10', 'c9'],
     ],
   });
@@ -612,7 +610,7 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
     plans: [
-      ['c0', 'c1', 'c2', 'c4', 'c5', 'c9'], // only 1 secondary core (c5) -> must fail (>=2 required for secondary-multi)
+      ['c0', 'c2', 'c4', 'c5', 'c9'], // only 1 secondary core (c5) -> must fail (>=2 required for secondary-multi)
       ['c0', 'c2', 'c3', 'c6', 'c10', 'c9'],
     ],
   });
@@ -679,6 +677,8 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
   const backwardFollowupInput = makeEditorGradeFixture();
   backwardFollowupInput.engineInput.candidates[1].details.composition.roles = ['core', 'purchase'];
   backwardFollowupInput.engineInput.candidates[1].details.composition.coreTier = 'secondary';
+  backwardFollowupInput.engineInput.candidates[1].text = '采用双层全羊毛锁温不透风，喜欢的姐妹趁今天优惠带走。';
+  backwardFollowupInput.engineInput.cues[1].text = '采用双层全羊毛锁温不透风，喜欢的姐妹趁今天优惠带走。';
   backwardFollowupInput.engineInput.candidates[1].startMs = 75000;
   backwardFollowupInput.engineInput.candidates[1].endMs = 83000;
   backwardFollowupInput.engineInput.cues[1].startMs = 75000;
@@ -2536,5 +2536,248 @@ test('Codex audit hardening: twin cooldown, octave+centroid alignment, exact >42
     cues: tailCues, candidates: tailCands, editorGradeRules: true, flexibleClosing: true,
   });
   assert.deepEqual(tailCurated.openingIds, ['t0']);
+});
+
+test('0.2.94 editorial hardening: closing purchase & no premature CTA, scarce closing/numeric-price exemption, 4.6s hook, & stutter-tail trim', async () => {
+  const { hasNumericPriceDigit, hasTrailingStutterClause, MAX_OPENING_HOOK_CUT_MS } = await import('./speech-granularity.mjs');
+  const { validateSiblingVariantExclusion } = await import('./structure-composition.mjs');
+  assert.equal(hasNumericPriceDigit('卖269的东西，几百的，你自己看有多好。'), true);
+  assert.equal(hasNumericPriceDigit('70。70。'), true);
+  assert.equal(hasNumericPriceDigit('才卖的今天那个59的价格，'), true);
+  assert.equal(hasNumericPriceDigit('这是清货清来的，才做的这么便宜'), false);
+  assert.equal(hasNumericPriceDigit('我今天请你用，我只收包装钱。'), false);
+  assert.equal(hasNumericPriceDigit('再贴300单，上500件，321一号链接'), false);
+  assert.equal(hasTrailingStutterClause('你现在买那个价格就收了你一个包装钱，而且今天是发。'), true);
+  assert.equal(hasTrailingStutterClause('你现在买那个价格就收了你一个包装钱。'), false);
+
+  // 1) Stutter tail "而且今天是发。" stripped cleanly by wordTrim & validated by isVerifiedPhysicalCut
+  const stutterCues = [
+    { startMs: 292400, endMs: 296560, text: '是的，你现在买那个价格就收了你一个包装钱，而且今天是发。' },
+  ];
+  const stutterWords = [
+    { startMs: 292400, endMs: 292480, text: '是' }, { startMs: 292480, endMs: 292680, text: '的' },
+    { startMs: 292880, endMs: 293080, text: '你' }, { startMs: 293080, endMs: 293200, text: '现' },
+    { startMs: 293200, endMs: 293280, text: '在' }, { startMs: 293280, endMs: 293440, text: '买' },
+    { startMs: 293440, endMs: 293560, text: '那' }, { startMs: 293560, endMs: 293640, text: '个' },
+    { startMs: 293640, endMs: 293720, text: '价' }, { startMs: 293720, endMs: 293800, text: '格' },
+    { startMs: 293800, endMs: 293960, text: '就' }, { startMs: 293960, endMs: 294080, text: '收' },
+    { startMs: 294080, endMs: 294200, text: '了' }, { startMs: 294200, endMs: 294280, text: '你' },
+    { startMs: 294280, endMs: 294400, text: '一' }, { startMs: 294400, endMs: 294520, text: '个' },
+    { startMs: 294520, endMs: 294720, text: '包' }, { startMs: 294720, endMs: 294880, text: '装' },
+    { startMs: 294920, endMs: 295160, text: '钱' }, { startMs: 295400, endMs: 295600, text: '而' },
+    { startMs: 295600, endMs: 295760, text: '且' }, { startMs: 295760, endMs: 295960, text: '今' },
+    { startMs: 295960, endMs: 296080, text: '天' }, { startMs: 296080, endMs: 296320, text: '是' },
+    { startMs: 296320, endMs: 296560, text: '发' },
+  ];
+  const stutterRes = await analyzeTextStructure({
+    sourceId: 's-st', productId: 'p-st', intervalId: 'i-st',
+    rangeStartMs: 292000, rangeEndMs: 297000,
+    cues: stutterCues, words: stutterWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 0, tags: ['价格机制', '福利机制'], subject: { kind: 'self', evidence: [0] }, price: { kind: 'current', evidence: [0] }, conditions: {}, requires: [], excludes: [] }],
+      issues: [],
+    }),
+  });
+  assert.equal(stutterRes.candidates.length, 1);
+  assert.equal(hasTrailingStutterClause(stutterRes.candidates[0].text), false);
+  assert.ok(stutterRes.candidates[0].text.endsWith('包装钱'));
+  assert.equal(isVerifiedPhysicalCut(stutterRes.candidates[0], stutterCues, stutterWords).valid, true);
+
+  // 2) Full 4.36s opening hook survives unsplit up to MAX_OPENING_HOOK_CUT_MS (4600ms) while body pure-speech still splits > 4200ms
+  const hookCues = [{ startMs: 2560, endMs: 6920, text: '卖269的东西，好几百的，你自己看有多好。' }];
+  const hookWords = [
+    { startMs: 2560, endMs: 3200, text: '卖269' }, { startMs: 3200, endMs: 4200, text: '的东西，' },
+    { startMs: 4200, endMs: 5600, text: '好几百的，' }, { startMs: 5600, endMs: 6920, text: '你自己看有多好。' },
+  ];
+  const hookRes = await analyzeTextStructure({
+    sourceId: 's-hk', productId: 'p-hk', intervalId: 'i-hk',
+    rangeStartMs: 2000, rangeEndMs: 7500, cues: hookCues, words: hookWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 0, tags: ['价格机制', '钩子'], subject: { kind: 'self', evidence: [0] }, price: { kind: 'reference', evidence: [0] }, opening: { group: '高反差', followup: '卖点' }, conditions: {}, requires: [], excludes: [] }],
+      issues: [],
+    }),
+  });
+  assert.equal(hookRes.candidates.length, 1);
+  assert.equal(hookRes.candidates[0].endMs - hookRes.candidates[0].startMs, 4360);
+  assert.ok((hookRes.candidates[0].endMs - hookRes.candidates[0].startMs) <= MAX_OPENING_HOOK_CUT_MS);
+
+  // 3) Codex regressions: valid negative verbs must NOT be stripped ("这个颜色今天不卖。"), non-price numbers stay ignored,
+  //    genuine core+purchase with CTA text is allowed mid-body, and zero tail purchases yields null closing exemption.
+  assert.equal(hasNumericPriceDigit('2026新款今天首发'), false);
+  assert.equal(hasNumericPriceDigit('直播间已经来了269人'), false);
+  assert.equal(hasNumericPriceDigit('衣长70胸围100'), false);
+  assert.equal(hasNumericPriceDigit('9.9'), true);
+  assert.equal(hasNumericPriceDigit('9.9上车'), true);
+  assert.equal(hasNumericPriceDigit('原来9.9'), true);
+  assert.equal(hasTrailingStutterClause('这个颜色今天不卖。'), false);
+  const negVerbRes = await analyzeTextStructure({
+    sourceId: 's-neg', productId: 'p-neg', intervalId: 'i-neg',
+    rangeStartMs: 0, rangeEndMs: 3000,
+    cues: [{ startMs: 0, endMs: 2400, text: '这个颜色今天不卖。' }],
+    words: [
+      { startMs: 0, endMs: 500, text: '这个' }, { startMs: 500, endMs: 1000, text: '颜色' },
+      { startMs: 1000, endMs: 1500, text: '今天' }, { startMs: 1500, endMs: 1900, text: '不' },
+      { startMs: 1900, endMs: 2400, text: '卖' },
+    ],
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 0, tags: ['卖点'], subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] }],
+      issues: [],
+    }),
+  });
+  assert.equal(negVerbRes.candidates[0].text, '这个颜色今天不卖。');
+
+  // 4) AI_MISSING_CLOSING_PURCHASE, AI_PREMATURE_PURCHASE_CTA (vs genuine core+purchase), AI_MISSING_NUMERIC_CURRENT_PRICE, and zero tail purchase
+  const f = makeEditorGradeFixture();
+  const noClose = validateAiStructureResponse(f, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c2', 'c3', 'c5', 'c6']],
+  });
+  assert.ok(noClose.issues.some((i) => i.code === 'AI_MISSING_CLOSING_PURCHASE'));
+
+  // Premature pure CTA c1 at part 1 before body cores -> AI_PREMATURE_PURCHASE_CTA
+  const premature = validateAiStructureResponse(f, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c1', 'c3', 'c5', 'c9']],
+  });
+  assert.ok(premature.issues.some((i) => i.code === 'AI_PREMATURE_PURCHASE_CTA'));
+
+  // Genuine core+purchase containing CTA phrases without product keyword whitelisting (e.g. "真皮大容量，买完了告诉我") is allowed mid-body,
+  // while a mid-body pure CTA between cores (hook -> core -> 上300 -> core2 -> purchase) is rejected.
+  const genuineCoreCta = makeEditorGradeFixture();
+  genuineCoreCta.engineInput.candidates[3].text = '真皮大容量，买完了告诉我';
+  genuineCoreCta.engineInput.cues[3].text = '真皮大容量，买完了告诉我';
+  genuineCoreCta.engineInput.candidates[3].details.composition.roles = ['core', 'purchase'];
+  genuineCoreCta.engineInput.candidates[3].details.composition.coreTier = 'primary';
+  const genuineCoreCtaOk = validateAiStructureResponse(genuineCoreCta, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c3', 'c5', 'c9']],
+  });
+  assert.equal(genuineCoreCtaOk.plans.length, 1, `genuine core+purchase should pass: ${JSON.stringify(genuineCoreCtaOk.issues)}`);
+
+  const midPureCtaFixture = makeEditorGradeFixture();
+  midPureCtaFixture.engineInput.candidates[3].startMs = 22000;
+  midPureCtaFixture.engineInput.candidates[3].endMs = 31000;
+  midPureCtaFixture.engineInput.candidates[4].text = '上300上300';
+  midPureCtaFixture.engineInput.cues[4].text = '上300上300';
+  midPureCtaFixture.engineInput.candidates[4].details.composition.roles = ['purchase'];
+  const midPureCtaRejected = validateAiStructureResponse(midPureCtaFixture, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c3', 'c4', 'c5', 'c9']],
+  });
+  assert.ok(midPureCtaRejected.issues.some((i) => i.code === 'AI_PREMATURE_PURCHASE_CTA'));
+
+  // Hook with reference numeric price ("129") lacking numeric current price ("59") -> AI_MISSING_NUMERIC_CURRENT_PRICE; with numeric current ("59") -> passes;
+  // Non-price numeric hook (e.g. "2026新款今天首发") without audited non-current price kind -> NOT flagged.
+  const numFixture = makeEditorGradeFixture();
+  numFixture.engineInput.candidates[14].startMs = 159500;
+  numFixture.engineInput.candidates[14].endMs = 164500;
+  numFixture.engineInput.cues[14].startMs = 159500;
+  numFixture.engineInput.cues[14].endMs = 164500;
+  const cIdx0 = numFixture.engineInput.cues.length;
+  numFixture.engineInput.cues.push(
+    { startMs: 145000, endMs: 148000, text: '明天卖一百二十九，' },
+    { startMs: 154500, endMs: 157000, text: '我今天只收包装钱。' },
+    { startMs: 157500, endMs: 159500, text: '才卖今天那个59的价格，' },
+    { startMs: 148000, endMs: 150500, text: '2026新款今天首发，闭眼入' },
+  );
+  if (Array.isArray(numFixture.engineInput.cueIndices)) {
+    numFixture.engineInput.cueIndices.push(cIdx0, cIdx0 + 1, cIdx0 + 2, cIdx0 + 3);
+  }
+  numFixture.engineInput.candidates.push(
+    {
+      id: 'pRefHook', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294',
+      startMs: 145000, endMs: 148000, text: '明天卖一百二十九，', cueRange: [cIdx0, cIdx0], tags: ['钩子', '价格机制'],
+      details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', openingPolicy: 'curated-openings-v1', opening: { group: '原价悬念', followup: '卖点' }, roles: ['price', 'hook'], price: { kind: 'reference', evidence: [0] }, subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } },
+    },
+    {
+      id: 'pVagueCur', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294',
+      startMs: 154500, endMs: 157000, text: '我今天只收包装钱。', cueRange: [cIdx0 + 1, cIdx0 + 1], tags: ['价格机制'],
+      details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['price'], price: { kind: 'current', evidence: [0] }, subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } },
+    },
+    {
+      id: 'pNumCur', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294',
+      startMs: 157500, endMs: 159500, text: '才卖今天那个59的价格，', cueRange: [cIdx0 + 2, cIdx0 + 2], tags: ['价格机制'],
+      details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['price'], price: { kind: 'current', evidence: [0] }, subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } },
+    },
+    {
+      id: 'pNonPriceHook', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294',
+      startMs: 148000, endMs: 150500, text: '2026新款今天首发，闭眼入', cueRange: [cIdx0 + 3, cIdx0 + 3], tags: ['钩子'],
+      details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', openingPolicy: 'curated-openings-v1', opening: { group: '新款', followup: '卖点' }, roles: ['hook'], subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } },
+    },
+  );
+  const numPrices = [
+    ...editorPrices,
+    { id: 'pRefHook', kind: 'reference', evidence: [cIdx0] },
+    { id: 'pVagueCur', kind: 'current', evidence: [cIdx0 + 1] },
+    { id: 'pNumCur', kind: 'current', evidence: [cIdx0 + 2] },
+  ];
+  const missingNumPrice = validateAiStructureResponse(numFixture, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: numPrices,
+    plans: [['pRefHook', 'c2', 'c3', 'c5', 'pVagueCur', 'c14']],
+  });
+  assert.ok(missingNumPrice.issues.some((i) => i.code === 'AI_MISSING_NUMERIC_CURRENT_PRICE'));
+
+  const withNumPrice = validateAiStructureResponse(numFixture, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: numPrices,
+    plans: [['pRefHook', 'c2', 'c3', 'c5', 'pNumCur', 'c14']],
+  });
+  assert.equal(withNumPrice.plans.length, 1, `plan with numeric current price must pass: ${JSON.stringify(withNumPrice.issues)}`);
+
+  const nonPriceHookOk = validateAiStructureResponse(numFixture, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: numPrices,
+    plans: [['pNonPriceHook', 'c2', 'c3', 'c5', 'pVagueCur', 'c14']],
+  });
+  assert.equal(nonPriceHookOk.plans.length, 1, `non-price numeric hook must not require numeric price: ${JSON.stringify(nonPriceHookOk.issues)}`);
+
+  // Test scarce closing purchase, scarce numeric price anchor, & zero-tail purchase no-fallback
+  const scarceItems = Array.from({ length: 36 }, (_, idx) => ({
+    candidateId: `sc-${idx}`, sourceId: 's', startMs: idx * 3000, endMs: idx * 3000 + 2000,
+    text: `卖点片段${idx}`,
+    review: { roles: idx === 0 ? ['hook'] : ['core'] },
+  }));
+  // Add ONE numeric current price + ONE vague current price + ONE single tail closing purchase (2.3s)
+  scarceItems.push(
+    { candidateId: 'price-vague', sourceId: 's', startMs: 120000, endMs: 122200, text: '只收包装钱', review: { roles: ['price'], price: { kind: 'current' } } },
+    { candidateId: 'price-59', sourceId: 's', startMs: 125000, endMs: 126800, text: '才卖今天59的价格', review: { roles: ['price'], price: { kind: 'current' } } },
+    { candidateId: 'close-tail', sourceId: 's', startMs: 140000, endMs: 142300, text: '再贴300单以后没有了', review: { roles: ['purchase'] } },
+  );
+  const scarceById = new Map(scarceItems.map((x) => [x.candidateId, x]));
+  const sPool = buildSiblingExclusionPool({
+    openingId: 'sc-0',
+    previousSequences: [['sc-0', 'sc-1', 'sc-2', 'sc-3', 'sc-4', 'price-59', 'close-tail']],
+    eligibleItems: scarceItems,
+    candidatesById: scarceById,
+  });
+  assert.equal(sPool.exemptPriceAnchorId, 'price-59', 'only numeric current price anchor must be exempted when scarce');
+  assert.equal(sPool.exemptClosingPurchaseId, 'close-tail', 'sole tail host closing purchase (<=2.6s) must be exempted when tail purchases < 3');
+  const sibOk = validateSiblingVariantExclusion({
+    sequence: ['sc-0', 'sc-10', 'sc-11', 'sc-12', 'sc-13', 'price-59', 'close-tail'],
+    priorSiblings: [['sc-0', 'sc-1', 'sc-2', 'sc-3', 'sc-4', 'price-59', 'close-tail']],
+    eligibleItems: scarceItems,
+    candidatesById: scarceById,
+  });
+  assert.equal(sibOk.ok, true, `scarce exempt anchors must allow sibling completion: ${JSON.stringify(sibOk)}`);
+
+  // Zero tail purchases (only early purchase before medianCoreEndMs) -> must NOT exempt early purchase
+  const earlyOnlyPool = buildSiblingExclusionPool({
+    openingId: 'sc-0',
+    previousSequences: [['sc-0', 'sc-1']],
+    eligibleItems: [
+      ...scarceItems.slice(0, 10),
+      { candidateId: 'early-cta', sourceId: 's', startMs: 1000, endMs: 2500, text: '准备321', review: { roles: ['purchase'] } },
+    ],
+    candidatesById: scarceById,
+  });
+  assert.equal(earlyOnlyPool.exemptClosingPurchaseId, null, 'early purchase must not become exemptClosingPurchaseId when zero tail purchases exist');
 });
 

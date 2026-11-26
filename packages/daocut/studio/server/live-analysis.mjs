@@ -11,7 +11,7 @@ import { mediaReviewCandidatesHash, validateProductMediaReview } from './product
 import { validateProductVisualReview, visualReviewCandidatesHash } from './product-visual-review.mjs';
 import { analyzeAudioSpeakers } from './audio-speaker-anchor.mjs';
 import { applyVisualPayoffExtensions, extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
-import { analyzeSpeakers, isVerifiedPhysicalCut, MAX_CUT_DURATION_MS } from './speech-granularity.mjs';
+import { analyzeSpeakers, isVerifiedPhysicalCut, MAX_CUT_DURATION_MS, MAX_OPENING_HOOK_CUT_MS } from './speech-granularity.mjs';
 import { analyzeTextStructure, combineTextStructureWindows, recoverDeepSeekTextResponse, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
 const idle = () => ({ transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } });
@@ -26,7 +26,8 @@ const restorePhysicalCuts = (candidates, savedCandidates, cues, cueIndices, word
     const s0 = cueIndices.indexOf(candidate.cueRange?.[0]);
     const s1 = cueIndices.indexOf(candidate.cueRange?.[1]);
     const spanLines = s0 >= 0 && s1 >= s0 ? cues.slice(s0, s1 + 1) : [];
-    if (spanLines.length && isVerifiedPhysicalCut(restored, spanLines, words, { maxDurationMs: MAX_CUT_DURATION_MS }).valid) {
+    const maxRestoreMs = saved?.details?.composition?.opening ? MAX_OPENING_HOOK_CUT_MS : MAX_CUT_DURATION_MS;
+    if (spanLines.length && isVerifiedPhysicalCut(restored, spanLines, words, { maxDurationMs: maxRestoreMs }).valid) {
       candidate.startMs = restored.startMs;
       candidate.endMs = restored.endMs;
       candidate.text = restored.text;

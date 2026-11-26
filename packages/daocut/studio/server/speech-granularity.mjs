@@ -8,12 +8,16 @@ export const MIN_CUT_DURATION_MS = 650;
 export const TARGET_CUT_MIN_MS = 1000;
 export const TARGET_CUT_MAX_MS = 3800;
 export const MAX_CUT_DURATION_MS = 4200;
+export const MAX_OPENING_HOOK_CUT_MS = 4600;
 export const MAX_VISUAL_PAYOFF_CUT_MS = 5500;
 export const HEAD_BREATH_PAD_MS = 50;
 export const TAIL_BREATH_PAD_MS = 60;
 
 export const TRAILING_DANGLING_CONJ_RE = /^(?:因为|所以|而且|但是|但|可是|如果|要是|虽然|不过|然后|并且|或者|以及)$/u;
 export const DANGLING_CLAUSE_TAIL_RE = /(?:^|[，,。！？!?；;、\s]|就是|这是)(?:因为|所以|而且|但是|但|可是|如果|要是|虽然|不过|然后|并且|或者|以及)[，,。！？!?；;、\s"'”’）)]*$/u;
+const STUTTER_CLAUSE_CORE = '(?:(?:而且|并且|另外|然后)(?:今天|现在|这里|咱)?(?:是|就是|就|还|要|都|给)?|(?:今天|现在|这里|咱)(?:是|就是|要))(?:发|送|给|卖)';
+export const TRAILING_STUTTER_CLAUSE_RE = new RegExp(`^${STUTTER_CLAUSE_CORE}$`, 'u');
+export const STUTTER_TAIL_FULL_RE = new RegExp(`(?:^|[，,。！？!?；;、\\s])${STUTTER_CLAUSE_CORE}[，,。！？!?；;、\\s"'”’）)]*$`, 'u');
 export const VISUAL_PAYOFF_RE = /(?:看上身|上身效果|看这个型|看版型|看区别|看效果|给你们试|给你试|摸一下|摸摸|看细节|拉近看|自己看(?:这个|一下)?(?:型|版型|上身|效果|区别|细节|颜色))/u;
 
 const FILLER_EXACT_RE = /^(?:(?:老铁们?|家人们|姐妹们|兄弟们|朋友们|宝宝们|老粉们?|新粉们?|大家|你们|咱们)(?:啊|呀|哈|呢|哇|看|听我说|你看|注意看)?|(?:所以|就是说?|那个|那什么|然后|对吧|行吧|好吧|是不是|真的|其实)(?:呢|呀|啊|哈|哦)?|我(?:跟你|跟你们|给你|给你们|问|就问|先)说(?:一下|哈|啊)?|你看(?:呀|啊|哈)?|给我(?:拿个|拿一下|上一?下)?(?:样板|样品|链接)?|换好电池了|扣个[1一]|打个[1一]|上\d+单(?:然后上衣服)?|好的|是的|嗯+|啊+|哦+|哈+|对+|行+|来+|来了)$/u;
@@ -302,6 +306,16 @@ export function hasDanglingTrailingConjunction(text) {
 }
 
 /**
+ * Return true when text ends with an objectless stutter/aborted offer clause such as "……，而且今天是发。".
+ * @param {string} text
+ */
+export function hasTrailingStutterClause(text) {
+  const sourceText = String(text ?? '').trim();
+  if (!sourceText) return false;
+  return STUTTER_TAIL_FULL_RE.test(sourceText);
+}
+
+/**
  * Trim pure conversational filler cues or offscreen assistant/crew interjections at the start/end of a multi-cue candidate without harming emotion hooks, visual demos, or cited evidence.
  * @param {{ firstCue: number, lastCue: number, price?: { evidence?: number[] }, subject?: { evidence?: number[] } }} item
  * @param {Array<{ text: string, startMs?: number, endMs?: number, emotion?: string, events?: string[], volume?: number, speechRate?: number, speaker?: string, additions?: { emotion?: string, events?: string[], volume?: number, speechRate?: number, speaker?: string } }>} cues
@@ -460,7 +474,7 @@ function stripLeadingTrailingWordTokens(keptWords, allowEdgeFillerOnShout = true
       const maxSpan = Math.min(8, tail - head);
       for (let len = maxSpan; len >= 1; len--) {
         const joined = keptWords.slice(tail - len + 1, tail + 1).map((w) => w.text).join('').replace(ALL_PUNCT_RE, '');
-        if (joined && (TRAILING_FILLER_TOKEN_RE.test(joined) || TRAILING_DANGLING_CONJ_RE.test(joined))) {
+        if (joined && (TRAILING_FILLER_TOKEN_RE.test(joined) || TRAILING_DANGLING_CONJ_RE.test(joined) || TRAILING_STUTTER_CLAUSE_RE.test(joined))) {
           strippedTrailing.unshift(joined);
           tail -= len;
           retreated = true;
@@ -680,7 +694,8 @@ export function refineCandidateWithWords(lines, words = [], {
     const dur = clause.endMs - clause.startMs;
     const cue = lines[clause.cueOffset];
     const isAssistant = isOffscreenAssistantCue(cue, speakerStats);
-    const isDanglingOnly = TRAILING_DANGLING_CONJ_RE.test(cleanSpan(clause.text));
+    const isDanglingOnly = TRAILING_DANGLING_CONJ_RE.test(cleanSpan(clause.text))
+      || (idx === aligned.length - 1 && TRAILING_STUTTER_CLAUSE_RE.test(cleanSpan(clause.text)));
     const isFillerOrControl = isAssistant || isDanglingOnly || (!isActionProtected && (
       isIntraControlOrFillerClause(clause.text)
       || isStandaloneBackchannelClause(clause.text, dur)
@@ -794,10 +809,12 @@ export function refineCandidateWithWords(lines, words = [], {
   flush();
   if (!groups.length) return [];
 
-  // Post-pack guard: ensure no group ends with a dangling conjunction clause
+  // Post-pack guard: ensure no group ends with a dangling conjunction or aborted stutter clause
   for (let gIdx = 0; gIdx < groups.length; gIdx++) {
     const g = groups[gIdx];
-    while (g.items.length > 1 && TRAILING_DANGLING_CONJ_RE.test(cleanSpan(g.items[g.items.length - 1].text))) {
+    while (g.items.length > 1) {
+      const tailText = cleanSpan(g.items[g.items.length - 1].text);
+      if (!TRAILING_DANGLING_CONJ_RE.test(tailText) && !TRAILING_STUTTER_CLAUSE_RE.test(tailText)) break;
       const tailCl = g.items.pop();
       if (!tailCl) break;
       g.endMs = Math.max(...g.items.map((x) => x.endMs));
@@ -838,12 +855,15 @@ export function refineCandidateWithWords(lines, words = [], {
       cutStart = Math.max(rawStart, g.startMs);
       cutEnd = Math.min(rawEnd, g.endMs);
     }
-    const text = g.items.map((item) => item.text).reduce((acc, s, idx) => {
+    let text = g.items.map((item) => item.text).reduce((acc, s, idx) => {
       if (!acc) return s;
       const sep = /[A-Za-z0-9]$/.test(acc) && /^[A-Za-z0-9]/.test(s) ? ' '
         : /[。！？!?；;，,]$/.test(acc) ? '' : '，';
       return acc + sep + s;
     }, '').trim();
+    if ((gIdx === groups.length - 1 && strippedTrailing.length > 0) || g.items[g.items.length - 1]?.trimmedTrail) {
+      text = text.replace(/[，,、]+$/u, '').trim();
+    }
     return {
       startMs: cutStart,
       endMs: Math.max(cutStart + 1, cutEnd),
@@ -881,6 +901,28 @@ export function hasExplicitPriceSignal(text) {
 }
 
 /**
+ * Detect whether text states a concrete numeric price digit (excluding order counts like "300单/500件" or vague "这么便宜/只收包装钱").
+ * @param {string} text
+ */
+export function hasNumericPriceDigit(text) {
+  const cleaned = String(text ?? '')
+    .replace(MEASUREMENT_UNIT_RE, ' ')
+    .replace(/\b20\d{2}\s*(?:年|款|新款|春季?|夏季?|秋季?|冬季?)/gu, ' ')
+    .replace(/(?:衣长|袖长|肩宽|胸围|腰围|臀围|裤长|裙长|身高|体重|尺码|码数)\s*\d+(?:\.\d+)?/gu, ' ')
+    .replace(/(?:[一两三四五六七八九十几]|\d+)\s*(?:号链接|号车|型|克|g|kg|ml|%|％|单|件|瓶|盒|袋|套|支|双|个|次|天|年|月|日|小时|分钟|秒|倍|岁|人|位|名|粉丝|款|色|斤|公斤|公分|厘米|mm|cm|m|码)/giu, ' ')
+    .replace(/(?:上|贴|加|拍|买|送|发|倒数)\s*\d+(?!\.\d)(?=\s*(?:单|件|瓶|盒|袋|套|支|双|个|号|车|[，,。！!\s]|$))/gu, ' ')
+    .replace(/来了\s*\d+/gu, ' ')
+    .replace(/\b321\b|321(?=[，,。！!\s]|$)/gu, ' ');
+  if (/(?:\d+(?:\.\d{1,2})?\s*(?:块钱?|元|米)|(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|降价|收你|都要?|得|值|亏)\s*(?:个|到|是|才)?\s*\d+(?:\.\d{1,2})?)/u.test(cleaned)) {
+    return true;
+  }
+  if (/(?:(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|得)\s*(?:个|到|是)?\s*(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二三四五六七八九]?十[一二三四五六七八九]?)|(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二三四五六七八九]?十[一二三四五六七八九]?)\s*(?:块钱?|元|米))/u.test(cleaned)) {
+    return true;
+  }
+  return /(?:^|[^\d.])(?:\d{1,4}\.\d{1,2}|\d{2,4})(?=$|[^\d.])/u.test(cleaned);
+}
+
+/**
  * Detect explicit order/CTA cues so split non-CTA sub-cuts do not spuriously inherit `purchase`.
  * @param {string} text
  */
@@ -892,7 +934,9 @@ const PHYSICAL_CUT_MODES = new Set(['word-trimmed', 'split-long-sentence', 'spli
 const VALID_STRIPPED_EDGE = (/** @type {string} */ s, /** @type {boolean} */ leading) => {
   const clean = cleanSpan(s).replace(ALL_PUNCT_RE, '');
   if (!clean) return false;
-  return (leading ? LEADING_FILLER_TOKEN_RE.test(clean) : (TRAILING_FILLER_TOKEN_RE.test(clean) || TRAILING_DANGLING_CONJ_RE.test(clean)))
+  return (leading
+    ? LEADING_FILLER_TOKEN_RE.test(clean)
+    : (TRAILING_FILLER_TOKEN_RE.test(clean) || TRAILING_DANGLING_CONJ_RE.test(clean) || TRAILING_STUTTER_CLAUSE_RE.test(clean)))
     || INTRA_CONTROL_FILLER_RE.test(clean)
     || STANDALONE_BACKCHANNEL_RE.test(clean)
     || FILLER_EXACT_RE.test(clean);

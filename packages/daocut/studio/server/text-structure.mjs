@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { ANALYZE_SPEECH_PROMPT, PREVIOUS_V4_ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
-import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasDanglingTrailingConjunction, hasExplicitPriceSignal, hasExplicitPurchaseSignal, isFillerText, isHeadlessNumericQuote, isOffscreenAssistantCue, isPriceComparisonText, isPriceQuestionOrAnchorText, isStandaloneBackchannelClause, MAX_CUT_DURATION_MS, MIN_CUT_DURATION_MS, refineCandidateWithWords, trimFillerBoundaryCues } from './speech-granularity.mjs';
+import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasDanglingTrailingConjunction, hasExplicitPriceSignal, hasExplicitPurchaseSignal, hasTrailingStutterClause, isFillerText, isHeadlessNumericQuote, isOffscreenAssistantCue, isPriceComparisonText, isPriceQuestionOrAnchorText, isStandaloneBackchannelClause, MAX_CUT_DURATION_MS, MAX_OPENING_HOOK_CUT_MS, MIN_CUT_DURATION_MS, refineCandidateWithWords, TARGET_CUT_MAX_MS, trimFillerBoundaryCues } from './speech-granularity.mjs';
 
 export const PREVIOUS_V4_TEXT_STRUCTURE_PROMPT = PREVIOUS_V4_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT = PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT;
@@ -504,9 +504,13 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
 
     const rawDur = Math.max(...lines.map(c => c.endMs)) - Math.min(...lines.map(c => c.startMs));
     const hasWordTimings = Array.isArray(words) && words.length > 0;
-    const effectiveMaxCutMs = hasWordTimings || lines.some(isAssistantCue) ? MAX_CUT_DURATION_MS : Number.MAX_SAFE_INTEGER;
+    const isOpeningHookCandidate = Boolean(normalizedItem.opening) || (baseTags.includes('钩子') && !baseTags.includes('行动指令') && !baseTags.includes('逼单'));
+    const effectiveMaxCutMs = hasWordTimings || lines.some(isAssistantCue)
+      ? (isOpeningHookCandidate ? MAX_OPENING_HOOK_CUT_MS : MAX_CUT_DURATION_MS)
+      : Number.MAX_SAFE_INTEGER;
+    const effectiveTargetCutMs = isOpeningHookCandidate ? MAX_OPENING_HOOK_CUT_MS : TARGET_CUT_MAX_MS;
     const isShortAction = detectVisualActionCue(joinCueText(lines)).actionProtected && rawDur <= MAX_CUT_DURATION_MS;
-    const refined = refineCandidateWithWords(lines, words, { maxCutMs: effectiveMaxCutMs, isActionProtected: isShortAction, speakerStats });
+    const refined = refineCandidateWithWords(lines, words, { maxCutMs: effectiveMaxCutMs, targetCutMs: effectiveTargetCutMs, isActionProtected: isShortAction, speakerStats });
     if (!refined.length) return [];
 
     return refined.flatMap((seg) => {
@@ -520,7 +524,7 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
       if (subFirstCue > firstCue || subLastCue < lastCue) {
         const subDur = rawSubEnd - rawSubStart;
         const subAction = detectVisualActionCue(rawSubText).actionProtected && subDur <= MAX_CUT_DURATION_MS;
-        const subRefined = refineCandidateWithWords(subLines, words, { maxCutMs: effectiveMaxCutMs, isActionProtected: subAction, speakerStats });
+        const subRefined = refineCandidateWithWords(subLines, words, { maxCutMs: effectiveMaxCutMs, targetCutMs: effectiveTargetCutMs, isActionProtected: subAction, speakerStats });
         const byOverlap = subRefined
           .map(s => ({
             s,
@@ -814,17 +818,18 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
       candidates = kept;
     }
 
-    // Post-pass C: close or block any surviving dangling trailing conjunction (e.g. "……，因为。") when word timestamps were unavailable
+    // Post-pass C: close or block any surviving dangling trailing conjunction (e.g. "……，因为。") or aborted stutter tail (e.g. "……，而且今天是发。") when word timestamps were unavailable
     for (const cand of candidates) {
       const comp = cand.details?.composition;
       if (!comp || comp.speakerRole === 'offscreen_assistant') continue;
-      if (!hasDanglingTrailingConjunction(cand.text)) continue;
+      if (!hasDanglingTrailingConjunction(cand.text) && !hasTrailingStutterClause(cand.text)) continue;
       const nextCueLocal = (cand.cueRange?.[1] ?? -1) - cueIndexOffset + 1;
       const nextCue = nextCueLocal >= 0 && nextCueLocal < cues.length ? cues[nextCueLocal] : null;
       const canMergeNext = !cand.details?.granularity?.physicalCut
         && nextCue
         && !isAssistantCue(nextCue)
         && !hasDanglingTrailingConjunction(nextCue.text)
+        && !hasTrailingStutterClause(nextCue.text)
         && nextCue.startMs >= cand.endMs
         && (nextCue.startMs - cand.endMs) <= 600
         && (nextCue.endMs - cand.startMs) <= MAX_CUT_DURATION_MS

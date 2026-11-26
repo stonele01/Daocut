@@ -7,7 +7,7 @@ import {
   buildSiblingExclusionPool,
   validateSiblingVariantExclusion,
 } from './structure-composition.mjs';
-import { hasDanglingTrailingConjunction, isHeadlessNumericQuote, isPriceComparisonText, MAX_CUT_DURATION_MS, MAX_VISUAL_PAYOFF_CUT_MS, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
+import { hasDanglingTrailingConjunction, hasTrailingStutterClause, isHeadlessNumericQuote, isPriceComparisonText, MAX_CUT_DURATION_MS, MAX_OPENING_HOOK_CUT_MS, MAX_VISUAL_PAYOFF_CUT_MS, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
 import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
 
 export { computePostHookOverlap, buildSiblingExclusionPool, validateSiblingVariantExclusion };
@@ -71,11 +71,14 @@ export function inspectAiOrderInput(engineInput) {
     if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) {
       add('AI_ORDER_VISUAL_REJECT', `画面审片未通过（${vt.vlmLabel || 'visual_reject'}：${vt.visualReason || '助播出镜/场外画外音或全程低头废镜头'}），已一票否决剔除。`);
     }
-    if (engineInput.editorGradeRules && (item.review?.danglingClause === true || hasDanglingTrailingConjunction(item.text))) {
-      add('AI_ORDER_DANGLING_CLAUSE', '句尾残留悬空连词（如“因为/所以/但是”），不能作为独立片段进入成片。');
+    if (engineInput.editorGradeRules && (item.review?.danglingClause === true || hasDanglingTrailingConjunction(item.text) || hasTrailingStutterClause(item.text))) {
+      add('AI_ORDER_DANGLING_CLAUSE', '句尾残留悬空连词或口误半截残词（如“因为/而且今天是发”），不能作为独立片段进入成片。');
     }
     if (engineInput.editorGradeRules && (item.endMs - item.startMs) < MIN_CUT_DURATION_MS) add('AI_ORDER_CLIP_TOO_SHORT', `片段不足 ${MIN_CUT_DURATION_MS}ms（原速），存在闪帧碎刀风险，不能进入主成片。`);
-    const maxCutMs = candidate?.details?.granularity?.visualPayoff ? MAX_VISUAL_PAYOFF_CUT_MS : MAX_CUT_DURATION_MS;
+    const isHookCapable = Boolean(item.review?.opening || (item.review?.roles?.includes('hook') && !item.review?.roles?.includes('purchase') && !item.review?.requires?.length));
+    const maxCutMs = candidate?.details?.granularity?.visualPayoff
+      ? MAX_VISUAL_PAYOFF_CUT_MS
+      : isHookCapable ? MAX_OPENING_HOOK_CUT_MS : MAX_CUT_DURATION_MS;
     const hasWordTokens = Array.isArray(engineInput.words) && engineInput.words.length > 0;
     const spanWords = hasWordTokens
       ? engineInput.words.filter(w => Number.isFinite(w?.startMs) && Number.isFinite(w?.endMs) && w.endMs > item.startMs && w.startMs < item.endMs)
@@ -285,10 +288,27 @@ function checkedSequences(input, sequences, inspected) {
         reject('AI_ORDER_UNIT', !candidate ? `话术编号 ${id} 不属于本次素材。` : notesFor(item ?? {}).join('；') || item?.issues.map(issue => issue.message).join('；') || '这条话术尚未核对完整。', entry.origPart, id); return;
       }
       if (!part && !inspected.openingIds.includes(id) && !(audioDeduped && inspected.openingIds.includes(sequence[0]))) { reject('AI_ORDER_OPENING', '开头必须是已确认、非购买逼单且无需前置话术的完整单元。', entry.origPart, id); return; }
-      const purchaseAfterPrice = Boolean(engine.editorGradeRules && review.roles.includes('purchase')
-        && ((part === 0 && review.roles.includes('price') && isPriceComparisonText(entry.text, review.roles))
-          || (part > 0 && activeEntries[part - 1]?.item?.review?.roles?.includes('price'))));
-      if (review.roles.includes('purchase') && part !== activeEntries.length - 1 && !purchaseAfterPrice) { reject('AI_ORDER_STRUCTURE', '购买逼单只能放在最后，或在价格对比/报价之后顺接。', entry.origPart, id); return; }
+      if (engine.editorGradeRules) {
+        if (part > 0 && candidate?.details?.granularity?.physicalCut && !candidate?.details?.granularity?.visualPayoff && (entry.endMs - entry.startMs) > MAX_CUT_DURATION_MS) {
+          reject('AI_ORDER_CLIP_TOO_LONG', `正文纯口播单刀超过 ${MAX_CUT_DURATION_MS}ms 上限（仅第 1 刀完整钩子可放宽至 ${MAX_OPENING_HOOK_CUT_MS}ms）。`, entry.origPart, id); return;
+        }
+        if (part > 0 && part < activeEntries.length - 1 && review.roles.includes('purchase')) {
+          const hasSubstantiveRole = review.roles.some(r => ['core', 'pain', 'intro', 'offer', 'story'].includes(r));
+          const residualBody = String(entry.text ?? '')
+            .replace(/[\s，,。！？!?；;、"'”’（）()]/gu, '')
+            .replace(/(?:上\s*\d+|再贴\s*\d*\s*单|买完了|在公屏|公屏上?|告诉我|刷新去拍|刷新|直接去拍|赶紧抢|手速|准备|倒数|321|一号链接|小黄车|链接|你?们?|大家|家人们?|姐妹们?|老铁们?|把|去|的|了|吧|吗|啊)/gu, '');
+          const isPureCtaControl = !hasSubstantiveRole || residualBody.length < 4;
+          // 2-cut closing zone (`part === length - 2` immediately followed by the final closing `purchase` after core selling points) is allowed.
+          const inTwoCutClosingZone = part === activeEntries.length - 2 && activeEntries.at(-1)?.item?.review?.roles?.includes('purchase');
+          const hasPriorCore = activeEntries.slice(0, part).some(prev => prev?.item?.review?.roles?.includes('core'));
+          if (isPureCtaControl && !(inTwoCutClosingZone && hasPriorCore)) {
+            reject('AI_PREMATURE_PURCHASE_CTA', '正片前中段（除最后 1~2 刀收尾区外）严禁插入纯促单/控场喊话（如“上300/买完了告诉我”），请把购买逼单统一放在结尾收尾。', entry.origPart, id); return;
+          }
+        }
+      } else {
+        const purchaseAfterPrice = false;
+        if (review.roles.includes('purchase') && part !== activeEntries.length - 1 && !purchaseAfterPrice) { reject('AI_ORDER_STRUCTURE', '购买逼单只能放在最后，避免买前就急着催单。', entry.origPart, id); return; }
+      }
       if (clips.some(clip => clip.sourceId === candidate.sourceId && overlaps(clip, entry))) { reject('AI_ORDER_OVERLAP', '同条方案选用了重叠原片范围。', entry.origPart, id); return; }
       if (review.requires.some(required => !chosen.some(previous => previous.candidateId === required))) { reject('AI_ORDER_CONTEXT', '所需前文必须以完整话术放在本段之前。', entry.origPart, id); return; }
       if (review.roles.includes('display') && !(visual?.status === 'complete' && visual.entries?.some(v => within(entry, v)
@@ -341,14 +361,18 @@ function checkedSequences(input, sequences, inspected) {
       }
     }
     const coreIds = unique(clips.flatMap(clip => clip.coreIds));
-    const needsPurchase = !engine.flexibleClosing || inspected.reviewItems.some(item => !item.issues.length && item.review.roles.includes('purchase'));
-    const hasValidPurchase = clips.at(-1)?.roles.includes('purchase')
-      || (engine.editorGradeRules && clips.some((clip, idx) => clip.roles.includes('purchase') && ((idx === 0 && clip.roles.includes('price')) || (idx > 0 && clips[idx - 1]?.roles.includes('price')))));
+    const hasEligiblePurchase = inspected.reviewItems.some(item => !item.issues.length && item.review.roles.includes('purchase'));
+    const needsPurchase = !engine.flexibleClosing || hasEligiblePurchase;
+    const endsWithPurchase = Boolean(clips.at(-1)?.roles.includes('purchase'));
+    if (engine.editorGradeRules && needsPurchase && !endsWithPurchase) {
+      reject('AI_MISSING_CLOSING_PURCHASE', '每条成片的最后 1 刀必须用购买逼单（purchase）收尾，严禁停在卖点或好评上直接结束。', clips.length - 1, clips.at(-1)?.candidateId); return;
+    }
+    const hasValidPurchase = endsWithPurchase;
     const exceedsCoreLimit = !engine.allowAdditionalCores && coreIds.length > 2 && !input[reviewedCoreSequences]?.has(JSON.stringify(sequence));
     if ((needsPurchase && !hasValidPurchase) || coreIds.length < 1 || exceedsCoreLimit
       || chosen.some(item => !item.review.roles.length && !chosen.some(other => other.review.requires.includes(item.candidateId)))) {
       const message = engine.allowAdditionalCores
-        ? '至少需要一个完整卖点；有购买逼单时须放在最后或紧接在价格之后，无作用的上下文只能供有明确依赖的后文使用。'
+        ? '至少需要一个完整卖点；有购买逼单时须放在最后收尾，无作用的上下文只能供有明确依赖的后文使用。'
         : '需要1～2个完整卖点及最后的购买逼单；无作用的上下文只能供有明确依赖的后文使用。';
       reject('AI_ORDER_STRUCTURE', message); return;
     }

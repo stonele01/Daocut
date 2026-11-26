@@ -10,7 +10,7 @@ import {
   SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL,
   SIBLING_MAX_POST_HOOK_OVERLAP_SHORT,
 } from './structure-composition.mjs';
-import { classifyCoreTiers, isPriceComparisonText } from './speech-granularity.mjs';
+import { classifyCoreTiers, hasNumericPriceDigit, isPriceComparisonText } from './speech-granularity.mjs';
 
 export const AI_STRUCTURE_PRICED_VERSION = 'ai-structure-plans-v8';
 export const AI_STRUCTURE_PRICED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v8.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
@@ -165,6 +165,7 @@ export function createAiPricedRequest(input, options = {}) {
         excludedIds: [...pool.excludedIds, ...pool.dependentExcludedIds],
         usedClosingPurchaseIds: pool.usedClosingPurchaseIds,
         exemptPriceAnchorId: pool.exemptPriceAnchorId,
+        exemptClosingPurchaseId: pool.exemptClosingPurchaseId,
         maxPostHookOverlap: pool.maxPostHookOverlap,
         physicallyFiltered,
       };
@@ -356,6 +357,7 @@ export function validateAiPricedResponse(input, value, options = {}) {
   const enforceFissionRatio = editorGrade && primaryCoresCount >= 1 && secondaryCoresCount >= 2;
   const hasExplicitCoreTiers = editorGrade && input.engineInput.candidates.some(c => ['primary', 'secondary'].includes(c?.details?.composition?.coreTier));
   const coreIdSet = new Set(eligibleCores.map(item => item.candidateId));
+  const hasNumericCurrentPricePool = editorGrade && [...prices.entries()].some(([id, dec]) => dec.kind === 'current' && hasNumericPriceDigit(units.get(id)?.text));
   const hasMultiCorePlan = editorGrade && [...(options.previous ?? []), ...checked.sequences].some(seq => Array.isArray(seq) && seq.filter(id => coreIdSet.has(id)).length >= 2);
   const enforceSecondaryCap = enforceFissionRatio && (hasExplicitCoreTiers || hasMultiCorePlan);
   const fissionCounts = new Map();
@@ -401,6 +403,14 @@ export function validateAiPricedResponse(input, value, options = {}) {
     if (count >= MAX_OPENING_VARIANTS) { reject('AI_OPENING_VARIANT_LIMIT', '同一个开头累计最多保留3条有实质区别的方案。'); continue; }
     let editorMeta = {};
     if (editorGrade) {
+      const hookPriceKind = prices.get(sequence[0])?.kind;
+      const hookIsAuditedNonCurrentPrice = ['reference', 'future', 'superseded'].includes(hookPriceKind);
+      const hookHasNumericPrice = hasNumericPriceDigit(units.get(sequence[0])?.text);
+      const sequenceHasNumericCurrent = sequence.some((id) => prices.get(id)?.kind === 'current' && hasNumericPriceDigit(units.get(id)?.text));
+      if (hasNumericCurrentPricePool && hookIsAuditedNonCurrentPrice && hookHasNumericPrice && !sequenceHasNumericCurrent) {
+        reject('AI_MISSING_NUMERIC_CURRENT_PRICE', '第 1 刀钩子抛出了原价/对比高价数字，但方案正片与结尾缺少明确数字的今日成交实价（如 70 / 59），请在方案中补充今日成交数字实价锚点。');
+        continue;
+      }
       const primaryCoreIds = [...new Set(sequence.filter(id => coreIdSet.has(id) && coreTiers.get(id) === 'primary'))];
       const secondaryCoreIds = [...new Set(sequence.filter(id => coreIdSet.has(id) && coreTiers.get(id) === 'secondary'))];
       const hasPrimary = primaryCoreIds.length > 0;

@@ -1,5 +1,31 @@
 # Daocut 当前交接
 
+## 2026-11-26 拼结构收口硬化：结尾逼单防早泄、数字实价闭环、4.6s 完整钩子与口误残尾裁切（`feat/whole-live-pipeline-0.2.91`，基于 `9dec777`，包版本保持 `0.2.94`）
+
+- **约束遵守**：未打包 Windows NSIS `.exe`、未改动版本号（`packages/daocut/package.json` 与 `apps/desktop/package.json` 仍为 `0.2.94`）、未推送、未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`G:\` 原目录及 `.fix286` / `.fix278` / `.p29`；双品端到端直接复用 `.tmp/e2e-real-1123/` 已有豆包 2.0 ASR 与 `deepseek-flash` V4.1 视觉缓存。
+- **三项结构收口与粒度硬化清单**：
+  1. **结尾强制 `purchase` 收口 + 前中段禁插纯控场促单 + 尾部稀缺安全豁免**（`packages/daocut/studio/server/ai-structure-order.mjs`、`structure-composition.mjs`、`ai-structure-priced.mjs`、`prompts/03-compose-structure-v12.txt`）：
+     - `editorGradeRules`（`v12`）下强制最后 1 刀具备 `purchase` 属性（否则报 `AI_MISSING_CLOSING_PURCHASE`）；正片前中段（除第 1 刀钩子与有前置卖点支撑的最后 `1~2` 刀收尾区外）禁止插入纯控场/促单喊话（通过剥离标点与促单控场词后残余实词 `< 4` 字判定，避免误伤含实词的 `core+purchase` 复合句，否则报 `AI_PREMATURE_PURCHASE_CTA`）。
+     - `buildSiblingExclusionPool` 统计 `>= medianCoreEndMs` 的尾部非双胞胎 `purchase` 簇（不回落到早段促单），当合法尾部主讲 `purchase` 不足 3 条时，自动豁免最短且 `<= 2.6s` 的尾部压轴主讲 `purchase`（`exemptClosingPurchaseId`），同步纳入 `scarceExemptIds` 以防 `AI_VARIANT_CLOSING_DUPLICATE` 与重叠率死锁。
+  2. **原价悬念钩子 → 今日成交数字实价闭环**（`packages/daocut/studio/server/speech-granularity.mjs`、`structure-composition.mjs`、`ai-structure-priced.mjs`、`prompts/03-compose-structure-v12.txt`）：
+     - 新增 `hasNumericPriceDigit`（识别 `70`、`59`、`9.9`、`9.9上车`、`原来9.9` 等数字实价，排除 `300单/500件/1号链接/321/2026新款/269人/衣长70胸围100` 及模糊价“只收包装钱/这么便宜”）。
+     - 当第 1 刀经报价审计为 `reference / future / superseded` 且含数字高价、且整场存在数字成交价候选时，每条方案正片或收尾必须落地至少 1 个数字 `current` 实价锚点（否则报 `AI_MISSING_NUMERIC_CURRENT_PRICE`）；当数字现价锚点唯一或被前序变体用尽时，动态豁免最短 `<= 2.6s`（回退 `<= 3.0s`）的数字现价锚点及其 `requires` 链。
+  3. **第 1 刀 `4.6s` 完整钩子保护与句尾口误残尾物理裁切**（`packages/daocut/studio/server/speech-granularity.mjs`、`text-structure.mjs`、`live-analysis.mjs`、`ai-structure-order.mjs`）：
+     - 新增 `MAX_OPENING_HOOK_CUT_MS = 4600` 保护第 1 刀完整语义钩子（纯正片口播仍严控 `4200ms`，含 `visualPayoff` 展示延展仍为 `5500ms`）。
+     - 新增 `TRAILING_STUTTER_CLAUSE_RE` / `STUTTER_TAIL_FULL_RE` / `hasTrailingStutterClause`（要求明确口误上下文，绝不误裁“这个颜色今天不卖。”等合法否定句），物理剥离“，而且今天是发。”等残尾及残余末尾逗号并保持 `isVerifiedPhysicalCut` 校验通过。
+- **Codex MCP 独立只读审查（`cwd: D:\CodexWork\Daocut\.feat-0291`，`model: "gpt-5.6-sol"`，`sandbox: "read-only"`）**：
+  - 经过 3 轮审查：第 1 轮指出 1 High（单字动词误裁“今天不卖”）+ 3 Medium（非价格数字钩子误触发、关键词白名单误伤 `core+purchase`、零尾部促单误回退早段）+ 1 Low（空置回归断言）；第 2 轮进一步收紧残余实词判定、两刀收尾区说明与 `9.9/原来9.9` 小数价识别；第 3 轮复审明确返回 **`PASS`**（0 项遗留问题）。
+- **隔离实测结果（`.tmp/`，`OPENFILM_*` 与 `DAOCUT_COMPANY_*` 已清理）**：
+  - `git diff --check`、`npx pnpm@9.15.9 typecheck`、`npx pnpm@9.15.9 build`（`daocut` + `@daocut/desktop`）全部通过（exit 0）。
+  - 核心服务端与桌面端 16 个测试套件（`upgrade-0294`、`acceptance-1123`、`text-structure`、`structure-composition`、`structure-plans`、`ai-structure-order`、`ai-structure-priced`、`ai-structure-plans`、`ai-structure-curated`、`ai-structure-variants`、`live-analysis-windows`、`providers/doubao`、`providers/doubao-standard`、`desktop-analysis-services`、`apps/desktop/src/desktop-analysis-service`、`apps/desktop/src/product-vision-client`）：**254/254 全部通过**（0 失败，0 跳过）；另注：历史旧版 `ai-structure-required.test.mjs`（v5）存在早于本轮的既有基线失败（未纳入 16 套件）。
+  - `npm --prefix apps/company-service test`（`DAOCUT_COMPANY_TEST_ROOT` 指向 `.tmp/company-test`）：**47/47 全部通过**。
+- **`11.23` 复用缓存重跑与通用 `libx264` 6 条预览 MP4（`.tmp/e2e-real-1123/preview-videos/`）**：
+  - 全部 6 条均以通用 `libx264`（`High@L4.1`, `yuv420p`, `30fps`, `aac`, `+faststart`）导出并通过 `ffprobe` 与 `ffmpeg -v error -i ... -f null -` 零错误解码核验：
+    - **《全羊毛马甲》**（钩子 `ebcfee4d` 完整保留 `4.36s`「卖269的东西，好几百的，你自己看有多好。」）：3 条方案全部落地 `70。70。` 现价闭环、全部以 `purchase` 收尾、0 助播、0 低头、`postHookOverlap` = `0.0% / 4.0% / 0.0%`（`<= 20%`），导出 `19.30s` / `21.43s` / `20.93s`（`38.28MB` / `41.89MB` / `38.43MB`）。
+    - **《双仓眼部精华》**（钩子 `7b197995`「鱼尾纹，眼睛像倒三角眼了，」）：方案 1 收尾 `上300上300。`，方案 2/3 均落地 `59` 现价、已裁净口误残尾（「你现在买那个价格就收了你一个包装钱」）并通过稀缺豁免安全复用尾部主讲逼单 `再贴300单，以后不会再有这个价格了`（`2.34s`），0 助播、0 低头、0 早泄纯促单、全程第 2 刀至末刀 100% 严格递增、`postHookOverlap` = `0.0% / 0.0% / 12.3%`（`<= 20%`），导出 `16.10s` / `20.70s` / `23.60s`（`40.07MB` / `43.60MB` / `48.93MB`）。
+
+---
+
 ## 2026-11-26 音画双锁、Visual Payoff 延展、全程严格时间单调与 11.23 豆包 2.0 + DeepSeek-V4.1 真实重跑（`feat/whole-live-pipeline-0.2.91`，基于 `07fe01b`，包版本保持 `0.2.94`）
 
 - **约束遵守**：未打包 Windows NSIS `.exe`、未改动版本号（`0.2.94`）、未推送、未修改 `D:\Daocut\`、`D:\OpenFilm\`、`G:\` 原目录及 `.fix286`/`.fix278`/`.p29`。

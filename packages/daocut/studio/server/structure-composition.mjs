@@ -1,6 +1,6 @@
 /** Pure composition of verified source ranges. No provider, filesystem or media operations. */
 import { createHash } from 'node:crypto';
-import { isVerifiedPhysicalCut } from './speech-granularity.mjs';
+import { hasNumericPriceDigit, isVerifiedPhysicalCut } from './speech-granularity.mjs';
 
 export const STRUCTURE_COMPOSITION_VERSION = 'structure-composition-v1';
 export const STRUCTURE_COMPOSITION_ROLES = Object.freeze(['hook', 'core', 'purchase', 'pain', 'offer', 'price', 'trust', 'story', 'intro', 'display']);
@@ -460,20 +460,64 @@ export function buildSiblingExclusionPool({
     if (prices instanceof Map) return prices.get(item.candidateId)?.kind === 'current';
     return item?.review?.price?.kind === 'current';
   });
-  const soleAnchor = currentPriceAnchors.length === 1 ? currentPriceAnchors[0] : null;
-  const exemptPriceAnchorId = soleAnchor && (soleAnchor.endMs - soleAnchor.startMs) <= SIBLING_EXEMPT_PRICE_ANCHOR_MAX_MS
-    ? soleAnchor.candidateId
+  const numericCurrentPriceAnchors = currentPriceAnchors.filter(item => hasNumericPriceDigit(item.text));
+  const usedInSiblings = new Set(siblings.flatMap(s => s.slice(1)));
+  const unusedNumericAnchors = numericCurrentPriceAnchors.filter(item => !usedInSiblings.has(item.candidateId));
+  const numericPoolForExempt = numericCurrentPriceAnchors.length ? numericCurrentPriceAnchors : (currentPriceAnchors.length === 1 ? currentPriceAnchors : []);
+  const priceAnchorScarce = numericPoolForExempt.length === 1 || (siblings.length > 0 && numericCurrentPriceAnchors.length > 0 && unusedNumericAnchors.length === 0);
+  const priceCandidatesSorted = numericPoolForExempt.slice().sort((a, b) => (a.endMs - a.startMs) - (b.endMs - b.startMs));
+  const chosenPriceAnchor = priceAnchorScarce
+    ? (priceCandidatesSorted.find(item => (item.endMs - item.startMs) <= 2600)
+      ?? priceCandidatesSorted.find(item => (item.endMs - item.startMs) <= SIBLING_EXEMPT_PRICE_ANCHOR_MAX_MS)
+      ?? null)
     : null;
+  const exemptPriceAnchorId = chosenPriceAnchor ? chosenPriceAnchor.candidateId : null;
+
+  // Tail closing purchase scarcity check: count distinct non-twin tail `purchase` clusters
+  // occurring at or after median core endMs. Only when fewer than 3 exist, exempt 1 short (<=2.6s)
+  // host closing purchase anchor so every variant still closes with a crisp CTA.
+  const allEligiblePurchases = (eligibleItems ?? []).filter(item => item && item.candidateId !== openingId && item?.review?.roles?.includes('purchase'));
+  const coreEndList = (eligibleItems ?? [])
+    .filter(item => item?.review?.roles?.includes('core') && Number.isFinite(item.endMs))
+    .map(item => item.endMs)
+    .sort((a, b) => a - b);
+  const medianCoreEndMs = coreEndList.length ? coreEndList[Math.floor(coreEndList.length / 2)] : 0;
+  const tailRawPurchases = allEligiblePurchases.filter(item => !Number.isFinite(item.endMs) || item.endMs >= medianCoreEndMs);
+  const tailPurchasesForCluster = tailRawPurchases;
+  /** @type {typeof tailPurchasesForCluster} */
+  const distinctTailPurchases = [];
+  for (const cand of tailPurchasesForCluster) {
+    const src = cand.sourceId ?? candidatesById?.get(cand.candidateId)?.sourceId ?? '__default__';
+    const isTwin = distinctTailPurchases.some((rep) => {
+      const repSrc = rep.sourceId ?? candidatesById?.get(rep.candidateId)?.sourceId ?? '__default__';
+      if (repSrc !== src) return false;
+      const ov = Math.min(rep.endMs, cand.endMs) - Math.max(rep.startMs, cand.startMs);
+      return ov > 0 && ov / Math.min(rep.endMs - rep.startMs, cand.endMs - cand.startMs) >= 0.8;
+    });
+    if (!isTwin) distinctTailPurchases.push(cand);
+  }
+  const closingScarce = distinctTailPurchases.length > 0 && distinctTailPurchases.length < 3;
+  const closingSorted = distinctTailPurchases.slice().sort((a, b) => ((a.endMs - a.startMs) <= 2600 ? 0 : 1) - ((b.endMs - b.startMs) <= 2600 ? 0 : 1) || b.startMs - a.startMs || (a.endMs - a.startMs) - (b.endMs - b.startMs));
+  const chosenClosingAnchor = closingScarce
+    ? (closingSorted.find(item => (item.endMs - item.startMs) <= 2600) ?? null)
+    : null;
+  const exemptClosingPurchaseId = chosenClosingAnchor ? chosenClosingAnchor.candidateId : null;
+
   const exemptChainIds = new Set();
-  if (exemptPriceAnchorId) {
-    const queue = [exemptPriceAnchorId];
+  const scarceExemptSet = new Set();
+  const addExemptChain = (rootId, markScarce) => {
+    if (!rootId) return;
+    const queue = [rootId];
     while (queue.length) {
       const cur = queue.pop();
       if (!cur || exemptChainIds.has(cur)) continue;
       exemptChainIds.add(cur);
+      if (markScarce) scarceExemptSet.add(cur);
       for (const reqId of eligibleById.get(cur)?.review?.requires ?? []) queue.push(reqId);
     }
-  }
+  };
+  if (exemptPriceAnchorId) addExemptChain(exemptPriceAnchorId, priceAnchorScarce);
+  if (exemptClosingPurchaseId) addExemptChain(exemptClosingPurchaseId, closingScarce);
 
   const findIntervalTwins = (id) => {
     const c = candidatesById?.get(id) ?? eligibleById.get(id);
@@ -609,6 +653,8 @@ export function buildSiblingExclusionPool({
     excludedIds,
     dependentExcludedIds,
     exemptPriceAnchorId,
+    exemptClosingPurchaseId,
+    scarceExemptIds: [...scarceExemptSet],
     usedClosingPurchaseIds,
     unusedPurchaseIds,
     maxPostHookOverlap,
@@ -643,10 +689,14 @@ export function validateSiblingVariantExclusion({
     fissionBucket,
   });
 
+  const scarceSet = new Set(pool.scarceExemptIds ?? []);
+  const stripScarce = seq => (scarceSet.size ? [seq[0], ...seq.slice(1).filter(id => !scarceSet.has(id))] : seq);
+
   let maxOverlap = 0;
   for (const prev of siblings) {
     const ov = computePostHookOverlap(sequence, prev, candidatesById);
-    if (ov.ratio > maxOverlap) maxOverlap = ov.ratio;
+    const ovRatio = scarceSet.size ? computePostHookOverlap(stripScarce(sequence), stripScarce(prev), candidatesById).ratio : ov.ratio;
+    if (ovRatio > maxOverlap) maxOverlap = ovRatio;
     if (ov.isSubset || ov.maxConsecutiveMatch >= 3) {
       return {
         ok: false,
@@ -657,9 +707,9 @@ export function validateSiblingVariantExclusion({
           : `与同开头已有变体在钩子后连续 ${ov.maxConsecutiveMatch} 刀完全相同，禁止换皮重复，请改用其他时段卖点。`,
       };
     }
-    if (ov.ratio > pool.maxPostHookOverlap + 1e-9) {
+    if (ovRatio > pool.maxPostHookOverlap + 1e-9) {
       const limitPct = Math.round(pool.maxPostHookOverlap * 100);
-      const actualPct = Math.round(ov.ratio * 100);
+      const actualPct = Math.round(ovRatio * 100);
       return {
         ok: false,
         code: 'AI_VARIANT_OVERLAP_EXCEEDED',
@@ -672,9 +722,17 @@ export function validateSiblingVariantExclusion({
 
   const eligibleById = new Map((eligibleItems ?? []).map(item => [item.candidateId, item]));
   const lastId = sequence.length > 1 ? sequence.at(-1) : null;
-  if (lastId && eligibleById.get(lastId)?.review?.roles?.includes('purchase')
+  const prevBodyEndMs = sequence.length >= 2
+    ? (candidatesById?.get(sequence[sequence.length - 2])?.endMs ?? eligibleById.get(sequence[sequence.length - 2])?.endMs ?? -1)
+    : -1;
+  const hasChronologicalUnusedPurchase = pool.unusedPurchaseIds.some((uid) => {
+    const uc = candidatesById?.get(uid) ?? eligibleById.get(uid);
+    return !uc || !Number.isFinite(uc.startMs) || prevBodyEndMs < 0 || uc.startMs >= prevBodyEndMs;
+  });
+  if (lastId && lastId !== pool.exemptClosingPurchaseId
+    && eligibleById.get(lastId)?.review?.roles?.includes('purchase')
     && pool.usedClosingPurchaseIds.includes(lastId)
-    && pool.unusedPurchaseIds.length > 0) {
+    && hasChronologicalUnusedPurchase) {
     return {
       ok: false,
       code: 'AI_VARIANT_CLOSING_DUPLICATE',
