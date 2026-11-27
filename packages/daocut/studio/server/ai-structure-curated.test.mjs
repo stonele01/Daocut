@@ -10,9 +10,12 @@ import { sharedHash } from './shared-analysis.mjs';
 import { analyzeTextStructure, combineTextStructureWindows, TEXT_STRUCTURE_PROMPT, createDeepSeekTextClient } from './text-structure.mjs';
 import { createDesktopAnalysisServices } from './desktop-analysis-services.mjs';
 
+// Each synthetic line uses distinct characters so the v12 same-plan redundancy gate (shared topic bigrams) never mistakes
+// "模拟完整话术0/1/2"-style near-identical fixtures for repeated price wording.
+const uniqueLine = n => `${String.fromCodePoint(0x4e00 + n * 3, 0x4e01 + n * 3, 0x4e02 + n * 3)}话术${n}`;
 function fixture(count = 50, selected = count) {
   const scope = { sourceId: 's', productId: 'p', intervalId: 'i', startMs: 0, endMs: (count + 1) * 15000 };
-  const cues = Array.from({ length: count + 1 }, (_, n) => ({ text: `模拟完整话术${n}`, startMs: n * 15000, endMs: n * 15000 + 13000 }));
+  const cues = Array.from({ length: count + 1 }, (_, n) => ({ text: uniqueLine(n), startMs: n * 15000, endMs: n * 15000 + 13000 }));
   const candidates = cues.map((cue, n) => ({ ...scope, ...cue, id: `speech-${n}`, cueRange: [n, n], tags: [],
     details: { review: ['仅依据 ASR；画面、声音和句级边界待核实'], composition: {
       contract: 'complete-speech-v1', status: 'confirmed', roles: n < 3 ? ['intro', 'core', 'price'] : [n === count ? 'purchase' : 'pain'], ...(n < 3 ? { price: { kind: 'current', evidence: [0] } } : {}), requires: [], excludes: [], conditions: {},
@@ -43,7 +46,7 @@ test('selection preserves the full catalog, supports 35 and 50 targets, and neve
     if (selected) { const body = JSON.parse(createAiStructureRequest(f).input); assert.equal(body.units.length, 51); assert.equal(body.openingIds.length, selected); }
   }
   assert.match(TEXT_STRUCTURE_PROMPT, /至少35个/); assert.match(TEXT_STRUCTURE_PROMPT, /素材不足按实际返回/);
-  assert.match(TEXT_STRUCTURE_PROMPT, /极度切碎与去废字/);
+  assert.match(TEXT_STRUCTURE_PROMPT, /一句能独立理解就单独保留/);
 });
 
 test('same-meaning duplicate openings do not delete body material and selection changes only the v6 identity', () => {

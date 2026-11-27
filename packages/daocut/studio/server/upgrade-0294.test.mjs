@@ -34,6 +34,7 @@ import {
   isVerifiedPhysicalCut,
   MIN_CUT_DURATION_MS,
   MAX_CUT_DURATION_MS,
+  MAX_COMPOUND_CLAUSE_CUT_MS,
   MAX_VISUAL_PAYOFF_CUT_MS,
   refineCandidateWithWords,
   trimFillerBoundaryCues,
@@ -424,7 +425,7 @@ test('lightweight-visual-tags extracts deterministic FFmpeg keyframe tags, cache
   assert.ok(scorePlanVisualContinuity([{ startMs: 0, endMs: 3000, visualTag: flatFeat }, { startMs: 3500, endMs: 7000, visualTag: closeupFeat }]) > 60);
 });
 
-test('v12 editor-grade rules enforce price+push hooks, optional intro, 2+1 fission quota, and strict mid-body startMs chronology', () => {
+test('v12 editor-grade rules enforce Golden 5-Stage order, optional intro, block-level core reordering, and forbid misplaced intro / interleaved jump', () => {
   const input = makeEditorGradeFixture();
 
   // Order inspection allows price-comparison + purchase combo as an opening in editorGradeRules
@@ -432,60 +433,74 @@ test('v12 editor-grade rules enforce price+push hooks, optional intro, 2+1 fissi
   assert.ok(orderInspected.openingIds.includes('c0'), 'price comparison opening c0 accepted');
   assert.ok(orderInspected.openingIds.includes('c8'), 'price comparison emotion hook c8 accepted');
 
-  // Verify request payload advertises v12 rules & enriched tags
+  // Verify request payload advertises Golden 5-Stage v12 rules & enriched tags
   const reqBody = JSON.parse(createAiStructureRequest(input).input);
   assert.equal(reqBody.rules.optionalIntro, true);
-  assert.equal(reqBody.rules.bodyChronologicalCoreOrder, true);
-  assert.deepEqual(reqBody.rules.fissionRatio, { primaryPlusSecondary: 2, secondaryMulti: 1 });
+  assert.equal(reqBody.rules.goldenFiveStageOrder, true);
+  assert.equal(reqBody.rules.forbidMisplacedIntro, true);
+  assert.equal(reqBody.rules.forbidInterleavedTimeJump, true);
+  assert.equal(reqBody.rules.minDurationMs, 30000);
+  assert.equal(reqBody.rules.maxDurationMs, 40000);
+  assert.equal(reqBody.rules.allowShorterWhenMaterialLimited, true);
   assert.equal(reqBody.units.find((u) => u.id === 'c8')?.emotionHook, true);
   assert.equal(reqBody.units.find((u) => u.id === 'c0')?.priceComparison, true);
   assert.equal(reqBody.units.find((u) => u.id === 'c3')?.coreTier, 'primary');
   assert.equal(reqBody.units.find((u) => u.id === 'c5')?.coreTier, 'secondary');
 
-  // 1) Valid 2+1 fission plans for hook c0 (disjoint bodies + closing purchases on all routes):
-  // Plan A: intro-free, price(c0) -> primary(c3) -> secondary(c5) -> close purchase(c9) (32s sourceMs >= 26s)
-  // Plan B: with intro(c2), c0 -> intro(c2) -> offer(c10) -> primary(c11) -> secondary(c12) -> close purchase(c14)
-  // Plan C: multi-secondary route (no primary!), c0 -> c4(pain) -> c6(sec) -> c7(sec) -> c13(sec) -> close purchase(c15)
+  // 1) Valid 3 variants for hook c0 (both primary-plus-secondary & secondary-multi, optional intro, <=35% overlap):
   const planA = ['c0', 'c3', 'c5', 'c9'];
-  const planB = ['c0', 'c2', 'c10', 'c11', 'c12', 'c14'];
+  const planB = ['c0', 'c2', 'c11', 'c12', 'c10', 'c14'];
   const planC = ['c0', 'c4', 'c6', 'c7', 'c13', 'c15'];
   const okRes = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
     plans: [planA, planB, planC],
   });
-  assert.equal(okRes.plans.length, 3, `expected all 3 2+1 fission plans accepted; issues=${JSON.stringify(okRes.issues)}`);
+  assert.equal(okRes.plans.length, 3, `expected all 3 variants accepted; issues=${JSON.stringify(okRes.issues)}`);
   assert.ok(okRes.plans.some((p) => p.hasIntro === false && p.priceEarly === true));
   assert.ok(okRes.plans.some((p) => p.hasIntro === true && p.fissionRole === 'primary-plus-secondary'));
   assert.ok(okRes.plans.some((p) => p.fissionRole === 'secondary-multi'));
 
-  // 2) Violation: 3rd primary-plus-secondary plan violates 2+1 quota -> AI_FISSION_QUOTA_MISMATCH
-  //    Choose chronological non-overlapping c2@15s -> c3@22s -> c6@47s -> c9@100s (~30% overlap on <20 fixture, passes chronology & exclusion)
-  const thirdPrimary = ['c0', 'c2', 'c3', 'c6', 'c9'];
-  const quotaViolation = validateAiStructureResponse(input, {
+  // 2) No artificial 2+1 fission ban: a 3rd primary-plus-secondary plan with disjoint blocks passes cleanly
+  const multiPrimaryOk = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
-    plans: [planA, planB, thirdPrimary],
+    plans: [planA, planB, ['c0', 'c4', 'c11', 'c13', 'c15']],
   });
-  assert.equal(quotaViolation.plans.length, 2);
-  assert.ok(quotaViolation.issues.some((i) => i.code === 'AI_FISSION_QUOTA_MISMATCH'));
+  assert.equal(multiPrimaryOk.plans.length, 3, `no primary ban; issues=${JSON.stringify(multiPrimaryOk.issues)}`);
+  assert.equal(multiPrimaryOk.issues.some((i) => i.code === 'AI_FISSION_QUOTA_MISMATCH'), false);
 
-  // 3) Opening hook may jump-cut from late raw timestamp (c8@90000ms), while mid-body stays chronological (c3@22s -> c5@39s -> c9@100s)
+  // 3) Opening hook may jump-cut from late raw timestamp (c8@90000ms), and distinct selling-point blocks may reorder (c5@39s -> c3@22s)
   const lateHookValid = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
     plans: [['c8', 'c3', 'c5', 'c6', 'c9']],
   });
-  assert.equal(lateHookValid.plans.length, 1, `late hook with chronological body must pass: ${JSON.stringify(lateHookValid.issues)}`);
+  assert.equal(lateHookValid.plans.length, 1, `late hook with body must pass: ${JSON.stringify(lateHookValid.issues)}`);
 
-  // 4) Mid-body out-of-order (c5@39000ms BEFORE c3@22000ms) -> rejected with AI_BODY_CHRONOLOGY_VIOLATION
-  const outOfOrderBody = validateAiStructureResponse(input, {
+  const reorderedBlocksOk = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
     plans: [['c8', 'c5', 'c3', 'c9']],
   });
-  assert.equal(outOfOrderBody.plans.length, 0);
-  assert.ok(outOfOrderBody.issues.some((i) => i.code === 'AI_BODY_CHRONOLOGY_VIOLATION'));
+  assert.equal(reorderedBlocksOk.plans.length, 1, `distinct selling-point block reordering (c5@39s -> c3@22s) must pass: ${JSON.stringify(reorderedBlocksOk.issues)}`);
+
+  // 4) Misplaced pure intro after core -> AI_MISPLACED_INTRO; Stage 4 offer/price placed before Stage 3 core -> AI_MISPLACED_OFFER_OR_PRICE
+  const misplacedIntro = validateAiStructureResponse(input, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c8', 'c3', 'c2', 'c9']],
+  });
+  assert.equal(misplacedIntro.plans.length, 0);
+  assert.ok(misplacedIntro.issues.some((i) => i.code === 'AI_MISPLACED_INTRO'));
+
+  const misplacedOffer = validateAiStructureResponse(input, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c8', 'c2', 'c10', 'c11', 'c12', 'c14']],
+  });
+  assert.equal(misplacedOffer.plans.length, 0);
+  assert.ok(misplacedOffer.issues.some((i) => i.code === 'AI_MISPLACED_OFFER_OR_PRICE'));
 
   // 5) v11 backward compatibility: intro-free is NOT accepted in v11, and out-of-order mid-body remains allowed in v11
   const v11NoIntro = validateAiStructureResponse(input, {
@@ -494,7 +509,6 @@ test('v12 editor-grade rules enforce price+push hooks, optional intro, 2+1 fissi
     plans: [['c8', 'c5', 'c3', 'c9']],
   });
   assert.ok(v11NoIntro.issues.some((i) => i.code === 'AI_REQUIRED_CONTENT'));
-  assert.equal(v11NoIntro.issues.some((i) => i.code === 'AI_BODY_CHRONOLOGY_VIOLATION'), false);
   const v11ReversedValid = validateAiStructureResponse(input, {
     schema: 'ai-structure-plans-v11',
     prices: editorPrices,
@@ -593,29 +607,146 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
   );
   assert.equal(protectedWordTrim, null);
 
-  // 4) v12 strictly validates 2+1 fission structure (rejects primary-without-secondary and single-secondary)
+  // 4) Golden 5-Stage Skeleton: intro placement (AI_MISPLACED_INTRO), block reordering vs interleaved jumping (AI_INTERLEAVED_TIME_JUMP),
+  //    zero-purchase smart fallback, incomplete/short-material skipping, and closing purchase flexibility
   const input = makeEditorGradeFixture();
-  const primaryOnlyBad = validateAiStructureResponse(input, {
+  const baseValid5Stage = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
     plans: [
-      ['c0', 'c2', 'c3', 'c4', 'c9'], // primary c3 only (no secondary!) -> must fail when multi-tier active
-      ['c0', 'c2', 'c3', 'c6', 'c10', 'c9'],
+      ['c0', 'c2', 'c3', 'c9'], // hook -> intro -> core -> purchase
+      ['c0', 'c5', 'c6', 'c14'], // hook -> (no intro) -> cores -> purchase
     ],
   });
-  assert.ok(primaryOnlyBad.issues.some((i) => i.code === 'AI_FISSION_QUOTA_MISMATCH'));
-  assert.equal(primaryOnlyBad.plans.length, 1);
+  assert.equal(baseValid5Stage.plans.length, 2, `optional intro & flexible cores must pass: ${JSON.stringify(baseValid5Stage.issues)}`);
 
-  const singleSecondaryBad = validateAiStructureResponse(input, {
+  const introAfterCore = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
-    plans: [
-      ['c0', 'c2', 'c4', 'c5', 'c9'], // only 1 secondary core (c5) -> must fail (>=2 required for secondary-multi)
-      ['c0', 'c2', 'c3', 'c6', 'c10', 'c9'],
-    ],
+    plans: [['c0', 'c3', 'c2', 'c9']],
   });
-  assert.ok(singleSecondaryBad.issues.some((i) => i.code === 'AI_FISSION_QUOTA_MISMATCH'));
-  assert.equal(singleSecondaryBad.plans.length, 1);
+  assert.equal(introAfterCore.plans.length, 0);
+  assert.ok(introAfterCore.issues.some((i) => i.code === 'AI_MISPLACED_INTRO'));
+
+  // Intra-block & interleaved time jump check:
+  // A1(22-25s, cue [3,3]), A2(26-29s, cue [4,4]) form one block; B(60-65s, cue [10,10]) & C(85-90s, cue [15,15]) are separate blocks.
+  const blockFix = makeEditorGradeFixture();
+  blockFix.engineInput.scope.endMs = 260000;
+  const bc0 = blockFix.engineInput.cues.length;
+  blockFix.engineInput.cues.push(
+    { startMs: 175000, endMs: 178500, text: '美利奴全羊毛第一句' },
+    { startMs: 179500, endMs: 183500, text: '美利奴全羊毛第二句紧接着讲透气' },
+    { startMs: 210000, endMs: 216000, text: '包边走线防风领口细节' },
+    { startMs: 240000, endMs: 246000, text: '多场景通勤约会都能穿' },
+  );
+  if (Array.isArray(blockFix.engineInput.cueIndices)) {
+    blockFix.engineInput.cueIndices.push(bc0, bc0 + 1, bc0 + 2, bc0 + 3);
+  }
+  blockFix.engineInput.candidates.push(
+    { id: 'blkA1', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 175000, endMs: 178500, text: '美利奴全羊毛第一句', cueRange: [bc0, bc0], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'primary', subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'blkA2', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 179500, endMs: 183500, text: '美利奴全羊毛第二句紧接着讲透气', cueRange: [bc0 + 1, bc0 + 1], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'primary', subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'blkB', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 210000, endMs: 216000, text: '包边走线防风领口细节', cueRange: [bc0 + 2, bc0 + 2], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'secondary', subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'blkC', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 240000, endMs: 246000, text: '多场景通勤约会都能穿', cueRange: [bc0 + 3, bc0 + 3], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'secondary', subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+  );
+  // Distinct block reordering (blkB@210s -> blkA1@175s -> blkA2@179.5s -> blkC@240s) PASSES
+  const reorderBlocksPass = validateAiStructureResponse(blockFix, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'blkB', 'blkA1', 'blkA2', 'blkC', 'c9']],
+  });
+  assert.equal(reorderBlocksPass.plans.length, 1, `block reordering must pass: ${JSON.stringify(reorderBlocksPass.issues)}`);
+  // Interleaved A1 -> B -> A2 MUST fail with AI_INTERLEAVED_TIME_JUMP
+  const interleavedFail = validateAiStructureResponse(blockFix, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'blkA1', 'blkB', 'blkA2', 'c9']],
+  });
+  assert.equal(interleavedFail.plans.length, 0);
+  assert.ok(interleavedFail.issues.some((i) => i.code === 'AI_INTERLEAVED_TIME_JUMP'));
+  // Intra-block reverse A2 -> A1 MUST fail with AI_INTERLEAVED_TIME_JUMP
+  const intraReverseFail = validateAiStructureResponse(blockFix, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'blkA2', 'blkA1', 'c9']],
+  });
+  assert.equal(intraReverseFail.plans.length, 0);
+  assert.ok(intraReverseFail.issues.some((i) => i.code === 'AI_INTERLEAVED_TIME_JUMP'));
+
+  // Adjacent distinct selling points (<= 3s apart) reorder cleanly without false intra-block reversal,
+  // while adjacent interleaved A1 -> B -> A2 (within <=20s sharing topic bigrams) is rejected with AI_INTERLEAVED_TIME_JUMP
+  const adjBlockFix = makeEditorGradeFixture();
+  adjBlockFix.engineInput.scope.endMs = 220000;
+  const ac0 = adjBlockFix.engineInput.cues.length;
+  adjBlockFix.engineInput.cues.push(
+    { startMs: 170000, endMs: 173000, text: '美丽诺全羊毛面料保暖锁温。' },
+    { startMs: 174000, endMs: 177000, text: '主推黑白米三色百搭显瘦。' },
+    { startMs: 178000, endMs: 181000, text: '美丽诺全羊毛贴身穿不扎皮肤。' },
+  );
+  if (Array.isArray(adjBlockFix.engineInput.cueIndices)) {
+    adjBlockFix.engineInput.cueIndices.push(ac0, ac0 + 1, ac0 + 2);
+  }
+  adjBlockFix.engineInput.candidates.push(
+    { id: 'adjA1', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 170000, endMs: 173000, text: '美丽诺全羊毛面料保暖锁温。', cueRange: [ac0, ac0], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'primary', subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'adjB', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 174000, endMs: 177000, text: '主推黑白米三色百搭显瘦。', cueRange: [ac0 + 1, ac0 + 1], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'secondary', subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'adjA2', sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: 178000, endMs: 181000, text: '美丽诺全羊毛贴身穿不扎皮肤。', cueRange: [ac0 + 2, ac0 + 2], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'primary', subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+  );
+  const adjReorderOk = validateAiStructureResponse(adjBlockFix, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'adjB', 'adjA1', 'adjA2', 'c9']],
+  });
+  assert.equal(adjReorderOk.plans.length, 1, `adjacent distinct blocks (B@174s -> A@170s) must reorder cleanly: ${JSON.stringify(adjReorderOk.issues)}`);
+  const adjInterleavedFail = validateAiStructureResponse(adjBlockFix, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'adjA1', 'adjB', 'adjA2', 'c9']],
+  });
+  assert.equal(adjInterleavedFail.plans.length, 0);
+  assert.ok(adjInterleavedFail.issues.some((i) => i.code === 'AI_INTERLEAVED_TIME_JUMP'), 'adjacent interleaved A1 -> B -> A2 must fail');
+
+  // Zero valid host purchase (only offscreen_assistant / head_down_reject purchases) -> automatically skips AI_MISSING_CLOSING_PURCHASE
+  // and closes cleanly with verified offer/current price, or core when neither exists
+  const zeroPurchaseOfferFix = makeEditorGradeFixture();
+  for (const cand of zeroPurchaseOfferFix.engineInput.candidates) {
+    if (cand.details?.composition?.roles?.includes('purchase')) {
+      cand.details.composition.speakerRole = 'offscreen_assistant';
+      cand.details.composition.status = 'pending';
+    }
+  }
+  const zeroPurchaseOfferOk = validateAiStructureResponse(zeroPurchaseOfferFix, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c2', 'c3', 'c10']], // ends with offer c10
+  });
+  assert.equal(zeroPurchaseOfferOk.plans.length, 1, `zero valid purchase must fall back to offer/price: ${JSON.stringify(zeroPurchaseOfferOk.issues)}`);
+  assert.equal(zeroPurchaseOfferOk.issues.some((i) => i.code === 'AI_MISSING_CLOSING_PURCHASE'), false);
+
+  // When zero valid purchase & zero post-hook offer/current price, closing with core succeeds; incomplete product plans:[] succeeds
+  const zeroPurchaseCoreOnly = structuredClone(zeroPurchaseOfferFix);
+  zeroPurchaseCoreOnly.engineInput.candidates = zeroPurchaseCoreOnly.engineInput.candidates.filter(
+    (c) => c.id === 'c0' || (!c.details.composition.roles.includes('offer') && !c.details.composition.roles.includes('price')),
+  );
+  const zeroCoreRes = validateAiStructureResponse(zeroPurchaseCoreOnly, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: [{ id: 'c0', kind: 'current', evidence: [0] }],
+    plans: [['c0', 'c2', 'c3', 'c5']],
+  });
+  assert.equal(zeroCoreRes.plans.length, 1, `zero purchase + no post-hook offer/price closes on core: ${JSON.stringify(zeroCoreRes.issues)}`);
+  const incompleteEmptyRes = validateAiStructureResponse(zeroPurchaseOfferFix, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [],
+  });
+  assert.equal(incompleteEmptyRes.plans.length, 0);
+  assert.equal(incompleteEmptyRes.issues.length, 0);
+
+  // Short-material product (< 30s, e.g. 14s source) passes cleanly without artificial padding
+  const shortMatOk = validateAiStructureResponse(input, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: editorPrices,
+    plans: [['c0', 'c3', 'c9']], // 5s + 9s + 4s = 18s (13.8s @1.3x)
+  });
+  assert.equal(shortMatOk.plans.length, 1, `short-material plan <30s must pass without padding: ${JSON.stringify(shortMatOk.issues)}`);
 
   // 5) Shared request & inputHash remain invariant when candidates lack details.visualTag and lightVisualTags differ;
   //    historical v11 inputHash matches bit-for-bit without localVisualHash, while local mode honors localVisualHash
@@ -646,50 +777,20 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
   const localHashB = inspectAiPricedInput(flexibleInput({ ...sharedBase, engineInput: { ...sharedBase.engineInput, localVisualHash: 'bbb' } }, AI_STRUCTURE_VERSION).engineInput).inputHash;
   assert.notEqual(localHashA, localHashB);
 
-  // 6) Strict Cut #2 -> final purchase monotonicity: backward closing CTA or backward post-hook follow-up MUST fail with AI_BODY_CHRONOLOGY_VIOLATION
-  const backwardClosingInput = makeEditorGradeFixture();
-  backwardClosingInput.engineInput.candidates[9].details.composition.roles = ['core', 'purchase'];
-  backwardClosingInput.engineInput.candidates[9].details.composition.coreTier = 'secondary';
-  backwardClosingInput.engineInput.candidates[9].startMs = 40000;
-  backwardClosingInput.engineInput.candidates[9].endMs = 46500;
-  backwardClosingInput.engineInput.cues[9].startMs = 40000;
-  backwardClosingInput.engineInput.cues[9].endMs = 46500;
-  const backwardClosingRejected = validateAiStructureResponse(backwardClosingInput, {
-    schema: AI_STRUCTURE_VERSION,
-    prices: editorPrices,
-    plans: [['c0', 'c2', 'c3', 'c6', 'c9']], // c6(47-56s) -> c9(40-46.5s) goes backward!
-  });
-  assert.equal(backwardClosingRejected.plans.length, 0);
-  assert.ok(backwardClosingRejected.issues.some((i) => i.code === 'AI_BODY_CHRONOLOGY_VIOLATION'), 'backward closing purchase must be rejected');
-
-  // Monotonic forward closing (c9@57s >= c6@56s) passes cleanly
-  backwardClosingInput.engineInput.candidates[9].startMs = 57000;
-  backwardClosingInput.engineInput.candidates[9].endMs = 64000;
-  backwardClosingInput.engineInput.cues[9].startMs = 57000;
-  backwardClosingInput.engineInput.cues[9].endMs = 64000;
-  const forwardClosingOk = validateAiStructureResponse(backwardClosingInput, {
+  // 6) Closing purchase at an earlier raw timestamp is allowed under Golden 5-Stage Skeleton
+  const flexibleClosingInput = makeEditorGradeFixture();
+  flexibleClosingInput.engineInput.candidates[9].details.composition.roles = ['core', 'purchase'];
+  flexibleClosingInput.engineInput.candidates[9].details.composition.coreTier = 'secondary';
+  flexibleClosingInput.engineInput.candidates[9].startMs = 40000;
+  flexibleClosingInput.engineInput.candidates[9].endMs = 46500;
+  flexibleClosingInput.engineInput.cues[9].startMs = 40000;
+  flexibleClosingInput.engineInput.cues[9].endMs = 46500;
+  const flexClosingOk = validateAiStructureResponse(flexibleClosingInput, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
     plans: [['c0', 'c2', 'c3', 'c6', 'c9']],
   });
-  assert.equal(forwardClosingOk.plans.length, 1, `monotonic closing must pass: ${JSON.stringify(forwardClosingOk.issues)}`);
-
-  const backwardFollowupInput = makeEditorGradeFixture();
-  backwardFollowupInput.engineInput.candidates[1].details.composition.roles = ['core', 'purchase'];
-  backwardFollowupInput.engineInput.candidates[1].details.composition.coreTier = 'secondary';
-  backwardFollowupInput.engineInput.candidates[1].text = '采用双层全羊毛锁温不透风，喜欢的姐妹趁今天优惠带走。';
-  backwardFollowupInput.engineInput.cues[1].text = '采用双层全羊毛锁温不透风，喜欢的姐妹趁今天优惠带走。';
-  backwardFollowupInput.engineInput.candidates[1].startMs = 75000;
-  backwardFollowupInput.engineInput.candidates[1].endMs = 83000;
-  backwardFollowupInput.engineInput.cues[1].startMs = 75000;
-  backwardFollowupInput.engineInput.cues[1].endMs = 83000;
-  const backwardFollowupRejected = validateAiStructureResponse(backwardFollowupInput, {
-    schema: AI_STRUCTURE_VERSION,
-    prices: editorPrices,
-    plans: [['c0', 'c1', 'c3', 'c5']], // Cut #2 c1(75-83s) -> Cut #3 c3(22-31s) goes backward!
-  });
-  assert.equal(backwardFollowupRejected.plans.length, 0);
-  assert.ok(backwardFollowupRejected.issues.some((i) => i.code === 'AI_BODY_CHRONOLOGY_VIOLATION'));
+  assert.equal(flexClosingOk.plans.length, 1, `closing purchase at earlier timestamp must pass under Golden 5-Stage: ${JSON.stringify(flexClosingOk.issues)}`);
 });
 
 test('Doubao 2.0 ASR enhanced parameters: speech_rate, volume, speaker diarization, enable_ddc: false, project product hotwords, graceful fallback, and acoustic/assistant ranking', async (t) => {
@@ -970,7 +1071,7 @@ test('Doubao 2.0 ASR enhanced parameters: speech_rate, volume, speaker diarizati
   assert.equal(rankRes.plans[0].climaxPurchasePush, true);
 });
 
-test('physical word trimming, <=5.0s long-sentence splitting, intra-control excision, speakerless backchannel removal, price-anchor hook protection, and >=650ms floor', async (t) => {
+test('physical word trimming, <=6.5s compound-clause splitting, intra-control excision, speakerless backchannel removal, price-anchor hook protection, and >=650ms floor', async (t) => {
   // 1) Physical word trim directly overwrites startMs/endMs/text (with breath padding) and passes structure-composition verification
   const trimCues = [
     { startMs: 1000, endMs: 4200, text: '对，主推颜色是黑。' },
@@ -1044,7 +1145,7 @@ test('physical word trimming, <=5.0s long-sentence splitting, intra-control exci
   });
   assert.equal(compCheck.ready, true, JSON.stringify(compCheck.issues));
 
-  // 2) Long-sentence (>5.0s) splitting + intra-sentence crowd-control chatter excision + speakerless backchannel removal
+  // 2) Compound-clause (>6.5s) splitting + intra-sentence crowd-control chatter excision + speakerless backchannel removal
   const longCues = [
     { startMs: 0, endMs: 4200, text: '你们得答应我一个事情，等我明天卖的时候，我卖一百二十九，你不要在公屏上带节奏。' },
     { startMs: 4400, endMs: 8600, text: '如果你能答应，我今天请你用，我只收包装钱。' },
@@ -1081,7 +1182,7 @@ test('physical word trimming, <=5.0s long-sentence splitting, intra-control exci
   });
   assert.ok(longRes.candidates.length >= 2);
   for (const c of longRes.candidates) {
-    assert.ok((c.endMs - c.startMs) <= MAX_CUT_DURATION_MS, `cut <= 5s, got ${c.endMs - c.startMs}ms: ${c.text}`);
+    assert.ok((c.endMs - c.startMs) <= MAX_COMPOUND_CLAUSE_CUT_MS, `cut <= 6.5s, got ${c.endMs - c.startMs}ms: ${c.text}`);
     assert.ok((c.endMs - c.startMs) >= MIN_CUT_DURATION_MS, `cut >= 650ms, got ${c.endMs - c.startMs}ms: ${c.text}`);
     assert.doesNotMatch(c.text, /答应我|带节奏|可以吗|老铁$/);
   }
@@ -1167,10 +1268,11 @@ test('physical word trimming, <=5.0s long-sentence splitting, intra-control exci
   };
   assert.deepEqual(isVerifiedPhysicalCut(dualTampered, trimCues), { valid: false, reason: 'BOUNDARY_UNVERIFIED' });
 
-  // Split cue where cue 0 is price and cue 1 is garment length 62公分 -> cue 1 must not fabricate price.evidence
+  // Split cue where cue 0 is price, cue 1 is filler, and cue 2 is garment length 62公分 -> cue 2 must not fabricate price.evidence
   const splitPriceCues = [
     { startMs: 0, endMs: 2500, text: '今天只要59元。' },
-    { startMs: 2600, endMs: 5200, text: '衣长62公分适合小个子。' },
+    { startMs: 2550, endMs: 2750, text: '老铁们啊。' },
+    { startMs: 2800, endMs: 5200, text: '衣长62公分适合小个子。' },
   ];
   const splitPriceRes = await analyzeTextStructure({
     sourceId: 's-sp',
@@ -1184,7 +1286,7 @@ test('physical word trimming, <=5.0s long-sentence splitting, intra-control exci
       schema: 'complete-speech-v1',
       candidates: [{
         firstCue: 0,
-        lastCue: 1,
+        lastCue: 2,
         tags: ['价格机制', '卖点'],
         price: { kind: 'current', evidence: [0] },
         subject: { kind: 'self', evidence: [0] },
@@ -1235,13 +1337,23 @@ test('physical word trimming, <=5.0s long-sentence splitting, intra-control exci
   assert.equal(coreAfterShortPrice?.details?.composition?.roles.includes('price'), false, '<650ms price fragment must not corrupt core contract');
   assert.equal(anchorCondRes.candidates.some((c) => c.cueRange[0] === 6), false, 'headless numeric quote whose <650ms anchor was dropped must not retain dangling requires');
 
-  // Two-word >5s clause still splits <= 5000ms
+  // Default refineCandidateWithWords preserves semantic continuity (>4.2s unsplit); explicit maxCutMs still splits when requested
+  const twoWordUnbounded = refineCandidateWithWords(
+    [{ startMs: 0, endMs: 6200, text: '前面卖点很长，后面材质很厚。' }],
+    [
+      { text: '前面卖点很长', startMs: 0, endMs: 3100 },
+      { text: '后面材质很厚', startMs: 3100, endMs: 6200 },
+    ],
+  );
+  assert.equal(twoWordUnbounded.length, 1);
+  assert.equal(twoWordUnbounded[0].endMs - twoWordUnbounded[0].startMs, 6200);
   const twoWordSplit = refineCandidateWithWords(
     [{ startMs: 0, endMs: 6200, text: '前面卖点很长，后面材质很厚。' }],
     [
       { text: '前面卖点很长', startMs: 0, endMs: 3100 },
       { text: '后面材质很厚', startMs: 3100, endMs: 6200 },
     ],
+    { maxCutMs: MAX_CUT_DURATION_MS },
   );
   assert.equal(twoWordSplit.length, 2);
   assert.ok(twoWordSplit.every((s) => (s.endMs - s.startMs) <= MAX_CUT_DURATION_MS));
@@ -1466,7 +1578,7 @@ test('physical word trimming, <=5.0s long-sentence splitting, intra-control exci
   const projSplitA = await mkdtemp(join(verifyTmpRoot, 'phys-split-a-'));
   t.after(() => rm(projSplitA, { recursive: true, force: true }));
   const splitSharedCues = [
-    { startMs: 0, endMs: 7000, text: '这件美利奴羊毛马甲质感非常厚实。今天破价只要七十九块钱。' },
+    { startMs: 0, endMs: 7000, text: '这件美利奴羊毛马甲质感非常厚实，不要在公屏上带节奏，今天破价只要七十九块钱。' },
     { startMs: 7500, endMs: 10000, text: '马上点击购买下单带走。' },
   ];
   const splitSharedWords = makeCharWords(splitSharedCues);
@@ -1717,7 +1829,7 @@ function makeLargeSiblingFixture({ singleShortPriceAnchor = false } = {}) {
   };
 }
 
-test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% postHookOverlap gate, closing diversity, and auto-refinement', async (t) => {
+test('v12 sibling rules: abolished cooldown pool, shared cores, exact/subset/order duplicate gate, <=75% postHookOverlap gate, closing rotation, and auto-refinement', async (t) => {
   const input22 = makeLargeSiblingFixture({ singleShortPriceAnchor: false });
   const prices22 = [
     { id: 'u0', kind: 'current', evidence: [0] },
@@ -1739,25 +1851,23 @@ test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% post
   });
   assert.equal(clean3.plans.length, 3, `expected 3 disjoint siblings; issues=${JSON.stringify(clean3.issues)}`);
   for (const p of clean3.plans) {
-    assert.ok((p.postHookMaxOverlap ?? 0) <= 0.20);
+    assert.ok((p.postHookMaxOverlap ?? 0) <= 0.35);
   }
   assert.deepEqual(computePostHookOverlap(seq1, seq2, new Map(input22.engineInput.candidates.map((c) => [c.id, c]))).ratio, 0);
 
-  // 1) Physical exclusion pool in createAiPricedRequest for >=20 candidates:
-  //    u3, u4, u12, u14 are physically removed from body.units, u0 kept, and short unique price anchor u1 in singleShortPriceAnchor is exempted!
+  // 1) Hard cooldown pool is abolished: sibling variants share core selling points, so no unit is physically removed.
   const reqNext = JSON.parse(createAiStructureRequest(input22, {
     openingIds: ['u0'],
     previous: [seq1],
   }).input);
   const unitIds = new Set(reqNext.units.map((u) => u.id));
-  assert.ok(unitIds.has('u0'), 'shared hook u0 stays in units');
-  assert.equal(unitIds.has('u3'), false, 'used body core u3 physically excluded from units');
-  assert.equal(unitIds.has('u4'), false, 'used body secondary u4 physically excluded from units');
-  assert.equal(unitIds.has('u12'), false, 'used trust u12 physically excluded from units');
-  assert.equal(unitIds.has('u14'), false, 'used closing purchase u14 physically excluded from units');
-  assert.ok(reqNext.siblingExclusion?.u0?.physicallyFiltered);
+  for (const id of ['u0', 'u3', 'u4', 'u12', 'u14']) assert.ok(unitIds.has(id), `${id} stays usable for sibling variants`);
+  assert.equal(reqNext.siblingExclusion?.u0?.physicallyFiltered, false);
+  assert.deepEqual(reqNext.siblingExclusion?.u0?.excludedIds, []);
+  assert.deepEqual(reqNext.siblingExclusion?.u0?.usedClosingPurchaseIds, ['u14'], 'closing rotation still tracks the used closing purchase');
+  assert.equal(reqNext.siblingExclusion?.u0?.maxPostHookOverlap, 0.75);
 
-  // Sole <=3.0s price anchor exemption + cooldownExcludedFromPlans on used price units
+  // Sole <=3.0s price anchor exemption is still reported
   const singleAnchorInput = makeLargeSiblingFixture({ singleShortPriceAnchor: true });
   const reqAnchor = JSON.parse(createAiStructureRequest(singleAnchorInput, {
     openingIds: ['u0'],
@@ -1766,23 +1876,35 @@ test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% post
   assert.ok(reqAnchor.units.some((u) => u.id === 'u1'), 'sole <=3.0s price anchor u1 remains usable');
   assert.equal(reqAnchor.siblingExclusion?.u0?.exemptPriceAnchorId, 'u1');
 
-  // When a non-exempt core+price unit IS excluded (e.g. u20 was used post-hook), u20 stays in units ONLY for price audit with cooldownExcludedFromPlans: true
+  // A previously used core+price unit stays a normal unit (no cooldown marker)
   const reqMultiPriceCooldown = JSON.parse(createAiStructureRequest(input22, {
     openingIds: ['u0'],
     previous: [['u0', 'u3', 'u4', 'u20', 'u14']],
   }).input);
-  const cooledPriceUnit = reqMultiPriceCooldown.units.find((u) => u.id === 'u20');
-  assert.equal(cooledPriceUnit?.cooldownExcludedFromPlans, true);
+  const sharedPriceUnit = reqMultiPriceCooldown.units.find((u) => u.id === 'u20');
+  assert.ok(sharedPriceUnit);
+  assert.equal(sharedPriceUnit.cooldownExcludedFromPlans, undefined);
 
-  // 2) Subset & 3-consecutive-cut duplicate hard rejection -> AI_VARIANT_SUBSET_DUPLICATE
+  // 2) Duplicate rules: exact repeat, identical post-hook order, and strict subset are rejected
+  const { validateSiblingVariantExclusion } = await import('./structure-composition.mjs');
+  const sibEligible = input22.engineInput.candidates.map((c) => ({ candidateId: c.id, startMs: c.startMs, endMs: c.endMs, text: c.text, review: c.details.composition }));
+  const sibById = new Map(input22.engineInput.candidates.map((c) => [c.id, c]));
+  const exactRepeat = validateSiblingVariantExclusion({ sequence: seq1, priorSiblings: [seq1], eligibleItems: sibEligible, candidatesById: sibById });
+  assert.equal(exactRepeat.ok, false);
+  assert.equal(exactRepeat.code, 'AI_VARIANT_SUBSET_DUPLICATE');
+  // Three identical consecutive cuts are now allowed when the remaining overlap stays <= 75%
+  const longPrev = ['u0', 'u3', 'u4', 'u6', 'u7', 'u8', 'u14'];
+  const threeConsecutiveOk = validateSiblingVariantExclusion({ sequence: ['u0', 'u3', 'u4', 'u6', 'u9', 'u10', 'u11', 'u15'], priorSiblings: [longPrev], eligibleItems: sibEligible, candidatesById: sibById });
+  assert.equal(threeConsecutiveOk.ok, true, `3 shared consecutive cuts under 75% must pass: ${JSON.stringify(threeConsecutiveOk)}`);
+
   const subsetInput = structuredClone(input22);
   const subsetAttempt = validateAiStructureResponse(subsetInput, {
     schema: AI_STRUCTURE_VERSION,
     prices: prices22,
-    plans: [['u0', 'u3', 'u4', 'u6', 'u9', 'u15']], // u3, u4, u6 consecutive 3 cuts match!
+    plans: [['u0', 'u3', 'u4', 'u6', 'u9', 'u15']], // shares u3+u4+u6 = 28s of min(43s, 34s) -> 82.4% > 75%
   }, { previous: [['u0', 'u3', 'u4', 'u6', 'u14']] });
   assert.equal(subsetAttempt.plans.length, 0);
-  assert.ok(subsetAttempt.issues.some((i) => i.code === 'AI_VARIANT_SUBSET_DUPLICATE'));
+  assert.ok(subsetAttempt.issues.some((i) => i.code === 'AI_VARIANT_OVERLAP_EXCEEDED'));
 
   const strictSubsetAttempt = validateAiStructureResponse(makeEditorGradeFixture(), {
     schema: AI_STRUCTURE_VERSION,
@@ -1792,42 +1914,40 @@ test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% post
   assert.equal(strictSubsetAttempt.plans.length, 0);
   assert.ok(strictSubsetAttempt.issues.some((i) => i.code === 'AI_VARIANT_SUBSET_DUPLICATE'));
 
-  // 3) Post-hook overlap >20% on >=20 candidates -> AI_VARIANT_OVERLAP_EXCEEDED
-  const overlap25Attempt = validateAiStructureResponse(input22, {
+  // 3) Post-hook overlap <= 75% passes (38.5% formerly rejected), > 75% is rejected
+  const overlapUnder75 = validateAiStructureResponse(input22, {
     schema: AI_STRUCTURE_VERSION,
     prices: prices22,
-    plans: [['u0', 'u3', 'u7', 'u9', 'u15']], // shares u3(10s) out of 34s -> 29.4% > 20%
+    plans: [['u0', 'u3', 'u7', 'u15']], // shares u3(10s) out of 26s -> 38.5% <= 75%
   }, { previous: [['u0', 'u3', 'u6', 'u8', 'u14']] });
-  assert.equal(overlap25Attempt.plans.length, 0);
-  assert.ok(overlap25Attempt.issues.some((i) => i.code === 'AI_VARIANT_OVERLAP_EXCEEDED'));
+  assert.equal(overlapUnder75.issues.some((i) => i.code === 'AI_VARIANT_OVERLAP_EXCEEDED'), false);
+  assert.equal(overlapUnder75.plans.length, 1, `<=75% sibling overlap must pass: ${JSON.stringify(overlapUnder75.issues)}`);
 
-  // On <20 candidate short fixture, 25% is <=30% so allowed, while >30% (e.g. 37.5%) is rejected with AI_VARIANT_OVERLAP_EXCEEDED
   const shortFix = makeEditorGradeFixture();
-  const shortOver30 = validateAiStructureResponse(shortFix, {
+  const shortUnder75 = validateAiStructureResponse(shortFix, {
     schema: AI_STRUCTURE_VERSION,
     prices: editorPrices,
-    plans: [['c0', 'c2', 'c3', 'c6', 'c14']], // has primary c3 + secondary c6; shares c3(9s) out of 24s -> 37.5% > 30%
+    plans: [['c0', 'c2', 'c3', 'c6', 'c14']], // shares c3(9s) out of 24s -> 37.5% <= 75%
   }, { previous: [['c0', 'c1', 'c3', 'c5']] });
-  assert.equal(shortOver30.plans.length, 0);
-  assert.ok(shortOver30.issues.some((i) => i.code === 'AI_VARIANT_OVERLAP_EXCEEDED'));
+  assert.equal(shortUnder75.issues.some((i) => i.code === 'AI_VARIANT_OVERLAP_EXCEEDED'), false);
 
   // 4) Closing purchase diversity: reusing same closing u14 while u15/u16 unused -> AI_VARIANT_CLOSING_DUPLICATE
   const dupClosing = validateAiStructureResponse(input22, {
     schema: AI_STRUCTURE_VERSION,
     prices: prices22,
-    plans: [['u0', 'u7', 'u8', 'u9', 'u10', 'u14']], // post-hook overlaps ONLY on u14 (6/33 = 18.2% <= 20%) -> caught by closing diversity!
+    plans: [['u0', 'u7', 'u8', 'u9', 'u10', 'u14']], // post-hook overlaps ONLY on u14 (6/33 = 18.2% <= 35%) -> caught by closing diversity!
   }, { previous: [['u0', 'u3', 'u4', 'u5', 'u14']] });
   assert.equal(dupClosing.plans.length, 0);
   assert.ok(dupClosing.issues.some((i) => i.code === 'AI_VARIANT_CLOSING_DUPLICATE'));
 
-  // 5) Independent AI_VARIANT_SIBLING_POOL_CONFLICT gate: reuse cooled body unit u12 (8s) with <=20% overlap (8/42 = 19.0%) and distinct closing purchase u21
-  const siblingPoolConflict = validateAiStructureResponse(input22, {
+  // 5) Former SIBLING_POOL_CONFLICT is abolished: reusing a body unit (u12) used by a sibling is allowed at <= 75% overlap
+  const sharedBodyReuse = validateAiStructureResponse(input22, {
     schema: AI_STRUCTURE_VERSION,
     prices: prices22,
-    plans: [['u0', 'u7', 'u12', 'u18', 'u19', 'u21']], // u7(10)+u12(8)+u18(9)+u19(9)+u21(6)=42s; u12(8s)/42s = 19.0% <= 20% -> isolated Hard Gate D!
-  }, { previous: [['u0', 'u4', 'u6', 'u10', 'u12', 'u14']] }); // post dur 9+9+9+8+6 = 41s (8/41 = 19.5%)
-  assert.equal(siblingPoolConflict.plans.length, 0);
-  assert.ok(siblingPoolConflict.issues.some((i) => i.code === 'AI_VARIANT_SIBLING_POOL_CONFLICT'));
+    plans: [['u0', 'u7', 'u12', 'u18', 'u19', 'u21']], // u12(8s)/41s = 19.5% <= 75%, distinct closing u21
+  }, { previous: [['u0', 'u4', 'u6', 'u10', 'u12', 'u14']] });
+  assert.equal(sharedBodyReuse.issues.some((i) => i.code === 'AI_VARIANT_SIBLING_POOL_CONFLICT'), false);
+  assert.equal(sharedBodyReuse.issues.some((i) => i.code.startsWith('AI_VARIANT_')), false, `shared body reuse must not trip variant gates: ${JSON.stringify(sharedBodyReuse.issues)}`);
 
   // 6) validateAiStructureOrder batch check with editorGradeRules + allowAdditionalCores
   const orderBatchCheck = validateAiStructureOrder(
@@ -1837,7 +1957,8 @@ test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% post
   assert.equal(orderBatchCheck.plans.length, 1);
   assert.ok(orderBatchCheck.issues.some((i) => i.code === 'AI_VARIANT_CLOSING_DUPLICATE'));
 
-  // 7) createAiStructurePlans v12 auto-refinement pass: attempt 1 returns 1 valid + 1 overlapping plan -> attempt 2 sees physically excluded units and completes 3 variants!
+  // 7) createAiStructurePlans v12 auto-refinement pass: attempt 1 returns 1 valid + 1 >75% overlapping plan -> attempt 2 gets overlap feedback
+  //    (all units stay available, no physical exclusion) and completes 3 variants.
   await mkdir(verifyTmpRoot, { recursive: true });
   const sibProj = await mkdtemp(join(verifyTmpRoot, 'sib-plans-'));
   t.after(() => rm(sibProj, { recursive: true, force: true }));
@@ -1854,12 +1975,12 @@ test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% post
           prices: prices22,
           plans: [
             seq1,
-            ['u0', 'u3', 'u7', 'u9', 'u15'], // overlaps u3 -> rejected!
+            ['u0', 'u3', 'u4', 'u12', 'u9', 'u15'], // shares u3+u4+u12 = 27s of 33s -> 81.8% > 75% -> rejected!
           ],
         };
       }
-      // Attempt 2: verify seq1 body units (u3, u4, u12, u14) were physically excluded in request!
-      assert.equal(parsed.units.some((u) => u.id === 'u3'), false, 'attempt 2 must physically exclude u3');
+      // Attempt 2: seq1 body units remain available (no cooldown pool), feedback carries the overlap rejection
+      assert.equal(parsed.units.some((u) => u.id === 'u3'), true, 'attempt 2 keeps shared core u3 available');
       assert.ok(parsed.feedback?.some((f) => f.code === 'AI_VARIANT_OVERLAP_EXCEEDED'));
       return {
         schema: AI_STRUCTURE_VERSION,
@@ -2001,7 +2122,7 @@ test('v12 sibling exclusion pool, subset/consecutive hard gate, <=20%/<=30% post
     sharedAnalysis: sharedCoord,
     modelClient: async () => {
       peerCalls += 1;
-      if (peerCalls === 1) return { schema: AI_STRUCTURE_VERSION, prices: prices22, plans: [seq1, ['u0', 'u3', 'u7', 'u9', 'u15']] };
+      if (peerCalls === 1) return { schema: AI_STRUCTURE_VERSION, prices: prices22, plans: [seq1, ['u0', 'u3', 'u4', 'u12', 'u9', 'u15']] }; // 81.8% > 75% -> refinement round
       return { schema: AI_STRUCTURE_VERSION, prices: prices22, plans: [seq2, seq3] };
     },
   });
@@ -2085,9 +2206,10 @@ test('0.2.94 four fixes: 100% non-primary speaker hard lock + F0/centroid anchor
   const octVerified = verifyAcousticSpeakerConsistency(octCues, octProfiles, analyzeSpeakers(octCues));
   assert.equal(octVerified.mismatchIndices.includes(4), false, 'pure octave harmonic at normal volume must not trigger acousticMismatch');
 
-  // Split ['卖点', '行动指令'] strips spurious purchase from non-CTA sub-cuts while keeping CTA sub-cut
+  // Split ['卖点', '行动指令'] across excised filler cue strips spurious purchase from non-CTA sub-cuts while keeping CTA sub-cut
   const splitCtaCues = [
     { startMs: 0, endMs: 2200, text: '怪不得这么轻便，' },
+    { startMs: 2220, endMs: 2280, text: '那个。' },
     { startMs: 2300, endMs: 5500, text: '小黄车一号链接直接去拍。' },
   ];
   const splitCtaWords = splitCtaCues.flatMap((c) => {
@@ -2105,7 +2227,7 @@ test('0.2.94 four fixes: 100% non-primary speaker hard lock + F0/centroid anchor
     words: splitCtaWords,
     client: async () => ({
       schema: 'complete-speech-v1',
-      candidates: [{ firstCue: 0, lastCue: 1, tags: ['卖点', '行动指令'], subject: { kind: 'self', evidence: [0] } }],
+      candidates: [{ firstCue: 0, lastCue: 2, tags: ['卖点', '行动指令'], subject: { kind: 'self', evidence: [0] } }],
       issues: [],
     }),
   });
@@ -2115,7 +2237,7 @@ test('0.2.94 four fixes: 100% non-primary speaker hard lock + F0/centroid anchor
   assert.equal(nonCtaSub.details.composition.roles.includes('purchase'), false, 'non-CTA sub-cut must not inherit purchase');
   assert.equal(ctaSub.details.composition.roles.includes('purchase'), true, 'explicit CTA sub-cut must retain purchase');
 
-  // 2) Dangling trailing conjunction elimination + <= 4.2s pure speech cut cap
+  // 2) Dangling trailing conjunction elimination + natural semantic cut length (>4.2s kept unsplit)
   const makeCharWords = (cues) => cues.flatMap((c) => {
     const chars = [...c.text.replace(/[\s，,。！？!?]/gu, '')];
     const step = (c.endMs - c.startMs) / Math.max(1, chars.length);
@@ -2153,9 +2275,58 @@ test('0.2.94 four fixes: 100% non-primary speaker hard lock + F0/centroid anchor
   assert.ok(fixedTrust);
   assert.equal(hasDanglingTrailingConjunction(fixedTrust.text), false, `dangling '因为' must be stripped, got: ${fixedTrust.text}`);
   assert.equal(isVerifiedPhysicalCut(fixedTrust, [danglingCues[0]], danglingWords).valid, true);
-  for (const c of danglingRes.candidates) {
-    assert.ok((c.endMs - c.startMs) <= MAX_CUT_DURATION_MS, `pure speech cut <= 4.2s, got ${c.endMs - c.startMs}ms: ${c.text}`);
+  const fullSemanticSell = danglingRes.candidates.find((c) => /全部都是真实反馈/.test(c.text));
+  assert.ok(fullSemanticSell && (fullSemanticSell.endMs - fullSemanticSell.startMs) === 5000, 'natural 5s semantic clause <=6.5s stays unsplit');
+
+  // Bloated >6.5s multi-sentence compound candidate splits cleanly at natural sentence boundary without dangling half-clauses
+  const bloatedCues = [
+    { startMs: 0, endMs: 4000, text: '第一句讲美丽诺全羊毛防风保暖非常厚实，' },
+    { startMs: 4200, endMs: 8500, text: '第二句讲袖口走线工整而且机洗不变形。' },
+  ];
+  const bloatedWords = makeCharWords(bloatedCues);
+  const bloatedRes = await analyzeTextStructure({
+    sourceId: 's-bloat', productId: 'p-bloat', intervalId: 'i-bloat',
+    cues: bloatedCues, rangeStartMs: 0, rangeEndMs: 9000, words: bloatedWords,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 1, tags: ['卖点'], subject: { kind: 'self', evidence: [0] } }],
+      issues: [],
+    }),
+  });
+  assert.equal(bloatedRes.candidates.length, 2, 'bloated >6.5s 2-sentence pack must split into 2 clean semantic sub-cuts');
+  for (const c of bloatedRes.candidates) {
+    assert.equal(hasDanglingTrailingConjunction(c.text), false);
+    assert.ok((c.endMs - c.startMs) <= 6500);
+    assert.equal(isVerifiedPhysicalCut(c, bloatedCues.slice(c.cueRange[0], c.cueRange[1] + 1), bloatedWords).valid, true);
   }
+
+  // VTT-only (no word timings) multi-cue candidate >6.5s stays unsplit; words-backed >6.5s skips split points ending in dangling conjunctions
+  const vttOnlyLongCues = [
+    { startMs: 0, endMs: 4200, text: '第一段没有逐词时间戳的四点二秒字幕。' },
+    { startMs: 4300, endMs: 8800, text: '第二段同样没有逐词时间戳的四点五秒字幕。' },
+  ];
+  const vttOnlyRes = await analyzeTextStructure({
+    sourceId: 's-vtt-only', productId: 'p-vtt', intervalId: 'i-vtt',
+    cues: vttOnlyLongCues, rangeStartMs: 0, rangeEndMs: 9000,
+    client: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [{ firstCue: 0, lastCue: 1, tags: ['卖点'], subject: { kind: 'self', evidence: [0] } }],
+      issues: [],
+    }),
+  });
+  assert.equal(vttOnlyRes.candidates.length, 1, 'VTT-only multi-cue candidate >6.5s must remain unsplit');
+
+  const safeSplitCue = { startMs: 0, endMs: 8000, text: '前面说清楚为什么这么好因为后面紧接着继续补充全羊毛细节很暖和' };
+  const safeSplitWords = [
+    { text: '前面说清楚', startMs: 0, endMs: 1800 },
+    { text: '为什么这么好', startMs: 1800, endMs: 3600 },
+    { text: '因为', startMs: 3600, endMs: 4400 },
+    { text: '后面紧接着继续补充', startMs: 4400, endMs: 6200 },
+    { text: '全羊毛细节很暖和', startMs: 6200, endMs: 8000 },
+  ];
+  const safeSplitRes = refineCandidateWithWords([safeSplitCue], safeSplitWords);
+  assert.ok(safeSplitRes.length >= 2);
+  assert.equal(safeSplitRes.some((s) => hasDanglingTrailingConjunction(s.text)), false, 'splitClauseWithPause must skip split index leaving dangling 因为');
 
   // Fallback without words blocks unclosed dangling clause via AI_ORDER_DANGLING_CLAUSE
   const noWordRes = await analyzeTextStructure({
@@ -2246,6 +2417,14 @@ test('0.2.94 four fixes: 100% non-primary speaker hard lock + F0/centroid anchor
   assert.equal(vlmTagged.tags.vc3.vlmLabel, 'closeup_showcase');
   assert.equal(vlmTagged.tags.vc3.productCloseup, true);
   assert.equal(vlmTagged.tags.vc4.visualReject, true);
+
+  let rejectedCalls = 0;
+  await extractLightweightVisualTags(visDir, { id: 'rejected', assetPath: 'assets/v.mp4', durationMs: 20000 }, [vCands[0]], {
+    extractRgbFrame: async () => makeSolidRgb(140, 120, 110),
+    encodeCollage: async () => Buffer.from('fake-jpeg'),
+    visionClient: async () => { rejectedCalls++; throw Object.assign(Error('unauthorized'), { httpStatus: 401 }); },
+  });
+  assert.equal(rejectedCalls, 1, 'one permanent rejection consumes one collage request');
 
   // Local 256x456 RGB fallback detects head-down (zero top face skin) vs closeup
   const darkHeadDown = makeSolidRgb(20, 20, 30);
@@ -2438,8 +2617,9 @@ test('Codex audit hardening: twin cooldown, octave+centroid alignment, exact >42
     eligibleItems,
     candidatesById: candMap,
   });
-  assert.ok(pool.excludedIds.includes('core-a'));
-  assert.ok(pool.excludedIds.includes('twin-trust'), 'overlapping role-split twin must also enter sibling cooldown');
+  assert.deepEqual(pool.excludedIds, [], 'core/pain/trust cooldown is abolished: no body unit is excluded');
+  assert.deepEqual(pool.dependentExcludedIds, []);
+  assert.equal(pool.physicalExclusionActive, false);
   assert.ok(pool.usedClosingPurchaseIds.includes('p1-twin'), 'overlapping twin closing purchase must be marked used');
   assert.deepEqual(pool.unusedPurchaseIds, ['p2']);
 
@@ -2464,22 +2644,24 @@ test('Codex audit hardening: twin cooldown, octave+centroid alignment, exact >42
   assert.notEqual(aligned.cues[3].speaker, '1', 'label 1 with incompatible centroid must be remapped away');
   assert.equal(aligned.cues[4].speaker, '1', 'octave-shifted host with matching centroid must align to primary speaker 1');
 
-  // 3) CTA-only split fallback does not reintroduce 行动指令 on non-CTA half
+  // 3) CTA-only split fallback across excised filler does not reintroduce 行动指令 on non-CTA half
   const ctaOnlyRes = await analyzeTextStructure({
     sourceId: 's-cta', productId: 'p-cta', intervalId: 'i-cta',
     rangeStartMs: 0, rangeEndMs: 6000,
     cues: [
       { startMs: 0, endMs: 2200, text: '怪不得这么轻便，' },
+      { startMs: 2220, endMs: 2280, text: '那个。' },
       { startMs: 2300, endMs: 5500, text: '直接去拍。' },
     ],
     words: [
       { startMs: 0, endMs: 1000, text: '怪不得' }, { startMs: 1000, endMs: 2200, text: '这么轻便' },
+      { startMs: 2220, endMs: 2280, text: '那个' },
       { startMs: 2300, endMs: 3800, text: '直接' }, { startMs: 3800, endMs: 5500, text: '去拍' },
     ],
     client: async () => ({
       schema: 'complete-speech-v1',
       candidates: [{
-        firstCue: 0, lastCue: 1, tags: ['行动指令'],
+        firstCue: 0, lastCue: 2, tags: ['行动指令'],
         subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [],
       }],
       issues: [],
@@ -2488,20 +2670,20 @@ test('Codex audit hardening: twin cooldown, octave+centroid alignment, exact >42
   const nonCtaClause = ctaOnlyRes.candidates.find((c) => /轻便/.test(c.text));
   assert.ok(nonCtaClause && !nonCtaClause.tags.includes('行动指令') && nonCtaClause.tags.includes('卖点'));
 
-  // 4) Exact >4200ms candidate is rejected under editorGradeRules with words AND by isVerifiedPhysicalCut when maxDurationMs set
-  const longCue = { startMs: 0, endMs: 5800, text: '这是一段超过四点二秒的纯口播测试句子' };
+  // 4) Natural >4.2s semantic candidate is accepted under editorGradeRules (no AI_ORDER_CLIP_TOO_LONG) and passes isVerifiedPhysicalCut
+  const longCue = { startMs: 0, endMs: 5800, text: '这是一段超过四点二秒的纯口播完整语义测试句子' };
   const longCand = { id: 'long1', sourceId: 'sl', productId: 'pl', intervalId: 'il', startMs: 0, endMs: 5800, text: longCue.text, cueRange: [0, 0], tags: ['卖点'], details: { composition: { status: 'confirmed', roles: ['core'], subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } };
-  assert.equal(isVerifiedPhysicalCut(longCand, [longCue], null, { maxDurationMs: MAX_CUT_DURATION_MS }).valid, false);
+  assert.equal(isVerifiedPhysicalCut(longCand, [longCue], null).valid, true);
   const longOrder = inspectAiOrderInput({
     scope: { sourceId: 'sl', productId: 'pl', intervalId: 'il', startMs: 0, endMs: 20000 },
     cues: [longCue],
     words: [
       { startMs: 0, endMs: 2800, text: '这是一段超过四点二秒的' },
-      { startMs: 2800, endMs: 5800, text: '纯口播测试句子' },
+      { startMs: 2800, endMs: 5800, text: '纯口播完整语义测试句子' },
     ],
     candidates: [longCand], editorGradeRules: true, flexibleClosing: true,
   });
-  assert.ok(longOrder.issues.some((i) => i.code === 'AI_ORDER_CLIP_TOO_LONG'));
+  assert.equal(longOrder.issues.some((i) => i.code === 'AI_ORDER_CLIP_TOO_LONG'), false);
 
   // 5) Offline visual payoff fallback rejects static host_up_facing without closeup_showcase
   const { applyVisualPayoffExtensions } = await import('./lightweight-visual-tags.mjs');
@@ -2538,7 +2720,7 @@ test('Codex audit hardening: twin cooldown, octave+centroid alignment, exact >42
   assert.deepEqual(tailCurated.openingIds, ['t0']);
 });
 
-test('0.2.94 editorial hardening: closing purchase & no premature CTA, scarce closing/numeric-price exemption, 4.6s hook, & stutter-tail trim', async () => {
+test('0.2.94 editorial hardening: closing purchase & no premature CTA, scarce closing/numeric-price exemption, 4.36s semantic hook, & stutter-tail trim', async (t) => {
   const { hasNumericPriceDigit, hasTrailingStutterClause, MAX_OPENING_HOOK_CUT_MS } = await import('./speech-granularity.mjs');
   const { validateSiblingVariantExclusion } = await import('./structure-composition.mjs');
   assert.equal(hasNumericPriceDigit('卖269的东西，几百的，你自己看有多好。'), true);
@@ -2584,7 +2766,7 @@ test('0.2.94 editorial hardening: closing purchase & no premature CTA, scarce cl
   assert.ok(stutterRes.candidates[0].text.endsWith('包装钱'));
   assert.equal(isVerifiedPhysicalCut(stutterRes.candidates[0], stutterCues, stutterWords).valid, true);
 
-  // 2) Full 4.36s opening hook survives unsplit up to MAX_OPENING_HOOK_CUT_MS (4600ms) while body pure-speech still splits > 4200ms
+  // 2) Full 4.36s opening hook survives unsplit (all semantic cuts <= 6.5s stay unsplit)
   const hookCues = [{ startMs: 2560, endMs: 6920, text: '卖269的东西，好几百的，你自己看有多好。' }];
   const hookWords = [
     { startMs: 2560, endMs: 3200, text: '卖269' }, { startMs: 3200, endMs: 4200, text: '的东西，' },
@@ -2768,8 +2950,15 @@ test('0.2.94 editorial hardening: closing purchase & no premature CTA, scarce cl
   });
   assert.equal(sibOk.ok, true, `scarce exempt anchors must allow sibling completion: ${JSON.stringify(sibOk)}`);
 
-  // Zero tail purchases (only early purchase before medianCoreEndMs) -> must NOT exempt early purchase
-  const earlyOnlyPool = buildSiblingExclusionPool({
+  // Zero host purchases -> exemptClosingPurchaseId is null; when an eligible <=2.6s host purchase exists anywhere, it is exempted when < 3 exist
+  const zeroPurchasePool = buildSiblingExclusionPool({
+    openingId: 'sc-0',
+    previousSequences: [['sc-0', 'sc-1']],
+    eligibleItems: scarceItems.slice(0, 10),
+    candidatesById: scarceById,
+  });
+  assert.equal(zeroPurchasePool.exemptClosingPurchaseId, null, 'zero eligible host purchases yields null exemptClosingPurchaseId');
+  const earlyPurchasePool = buildSiblingExclusionPool({
     openingId: 'sc-0',
     previousSequences: [['sc-0', 'sc-1']],
     eligibleItems: [
@@ -2778,6 +2967,125 @@ test('0.2.94 editorial hardening: closing purchase & no premature CTA, scarce cl
     ],
     candidatesById: scarceById,
   });
-  assert.equal(earlyOnlyPool.exemptClosingPurchaseId, null, 'early purchase must not become exemptClosingPurchaseId when zero tail purchases exist');
+  assert.equal(earlyPurchasePool.exemptClosingPurchaseId, 'early-cta', 'eligible host purchase anywhere is allowed under Golden 5-Stage');
+
+  // Visual Payoff Lock extends >4.2s semantic clip (e.g. 5.0s -> 7.0s) cleanly
+  const tmpPayLong = await mkdtemp(join(verifyTmpRoot, 'payoff-long-'));
+  t.after(() => rm(tmpPayLong, { recursive: true, force: true }));
+  await mkdir(join(tmpPayLong, 'assets'), { recursive: true });
+  await writeFile(join(tmpPayLong, 'assets', 'p.mp4'), Buffer.from('stub'));
+  const longPayoffCue = { startMs: 1000, endMs: 6000, text: '大家看这个美利奴全羊毛版型和手感，自己看这个型。' };
+  const longPayoffCand = { id: 'lp1', startMs: 1000, endMs: 6000, text: longPayoffCue.text, cueRange: [0, 0], details: {} };
+  const { applyVisualPayoffExtensions: applyPayoffExt } = await import('./lightweight-visual-tags.mjs');
+  const rgbStub = Buffer.alloc(256 * 456 * 3, 140);
+  const longPayoffRes = await applyPayoffExt(
+    tmpPayLong, { id: 'sp-l', assetPath: 'assets/p.mp4', durationMs: 20000 }, [longPayoffCand],
+    {
+      cues: [longPayoffCue],
+      scopeEndMs: 20000,
+      extractRgbFrame: async () => rgbStub,
+      encodeCollage: async () => Buffer.from('fake-jpeg'),
+      visionClient: async () => ({ payoffValid: true, recommendedExtendMs: 2000, shotType: 'upper_body_showcase', reason: '上身版型展示' }),
+    },
+  );
+  assert.equal(longPayoffRes.extensions.length, 1);
+  assert.equal(longPayoffCand.endMs, 8000);
+  assert.equal(MAX_VISUAL_PAYOFF_CUT_MS, 30000);
+  assert.equal(isVerifiedPhysicalCut(longPayoffCand, [longPayoffCue]).valid, true);
 });
 
+
+test('0.2.94 regression: a sole soft audience-fit "purchase" never deadlocks v12 closing into zero plans', () => {
+  const softText = '包括法令纹、川字纹的人去买它';
+  const f = makeEditorGradeFixture();
+  for (const cand of f.engineInput.candidates) {
+    if (!cand.details.composition.roles.includes('purchase') || cand.id === 'c9') continue;
+    cand.details.composition.speakerRole = 'offscreen_assistant';
+    cand.details.composition.status = 'pending';
+  }
+  const c9 = f.engineInput.candidates.find((c) => c.id === 'c9');
+  c9.text = softText; f.engineInput.cues[9].text = softText;
+  // Inspection excludes the weak line from purchase eligibility with the same criterion as AI_WEAK_CLOSING_PURCHASE
+  const inspected = inspectAiOrderInput(flexibleInput(f, AI_STRUCTURE_VERSION).engineInput);
+  assert.ok(inspected.reviewItems.find((i) => i.candidateId === 'c9').issues.some((i) => i.code === 'AI_WEAK_CLOSING_PURCHASE'));
+  // Smart fallback: the plan closes on the verified offer instead of being forced into an always-rejected purchase ending
+  const ok = validateAiStructureResponse(f, { schema: AI_STRUCTURE_VERSION, prices: editorPrices, plans: [['c0', 'c2', 'c3', 'c10']] });
+  assert.equal(ok.plans.length, 1, `soft-only purchase must fall back to offer closing: ${JSON.stringify(ok.issues)}`);
+  assert.equal(ok.issues.some((i) => i.code === 'AI_MISSING_CLOSING_PURCHASE'), false);
+  const weakEnd = validateAiStructureResponse(f, { schema: AI_STRUCTURE_VERSION, prices: editorPrices, plans: [['c0', 'c2', 'c3', 'c9']] });
+  assert.equal(weakEnd.plans.length, 0, 'the weak line itself still cannot close a plan');
+
+  // A compound soft line keeps its substantive role but loses the purchase role
+  const compound = makeEditorGradeFixture();
+  const c5 = compound.engineInput.candidates.find((c) => c.id === 'c5');
+  c5.text = `黑白米三色百搭，${softText}`; compound.engineInput.cues[5].text = c5.text;
+  c5.details.composition.roles = ['core', 'purchase'];
+  const compoundInspected = inspectAiOrderInput(flexibleInput(compound, AI_STRUCTURE_VERSION).engineInput);
+  const compoundItem = compoundInspected.reviewItems.find((i) => i.candidateId === 'c5');
+  assert.deepEqual(compoundItem.review.roles, ['core']);
+  assert.equal(compoundItem.issues.length, 0);
+});
+
+test('0.2.94 regression: adjacent independent selling points without sentence punctuation reorder freely; continuation stays one block', () => {
+  const build = (second) => {
+    const fx = makeEditorGradeFixture();
+    fx.engineInput.scope.endMs = 220000;
+    const base = fx.engineInput.cues.length;
+    const rows = [
+      { id: 'adjX', startMs: 170000, endMs: 173000, text: '这个面料是新疆长绒棉的' },
+      { id: 'adjY', startMs: 173300, endMs: 176500, text: second },
+    ];
+    rows.forEach((row, k) => {
+      fx.engineInput.cues.push({ startMs: row.startMs, endMs: row.endMs, text: row.text });
+      fx.engineInput.cueIndices.push(base + k);
+      fx.engineInput.candidates.push({ id: row.id, sourceId: 'src-294', productId: 'prod-294', intervalId: 'int-294', startMs: row.startMs, endMs: row.endMs, text: row.text, cueRange: [base + k, base + k], tags: ['卖点'],
+        details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'secondary', subject: { kind: 'self', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } });
+    });
+    return fx;
+  };
+  // Distinct topics 300ms apart, Doubao-style text without 。！？ -> independent blocks, reversed order passes
+  const independent = validateAiStructureResponse(build('颜色有黑白灰三种可以选'), { schema: AI_STRUCTURE_VERSION, prices: editorPrices, plans: [['c0', 'adjY', 'adjX', 'c9']] });
+  assert.equal(independent.issues.some((i) => i.code === 'AI_INTERLEAVED_TIME_JUMP'), false, JSON.stringify(independent.issues));
+  assert.equal(independent.plans.length, 1);
+  // A clause opening with a continuation connector belongs to the previous point -> reversing it is rejected
+  const continuation = validateAiStructureResponse(build('而且洗了不缩水不起球'), { schema: AI_STRUCTURE_VERSION, prices: editorPrices, plans: [['c0', 'adjY', 'adjX', 'c9']] });
+  assert.ok(continuation.issues.some((i) => i.code === 'AI_INTERLEAVED_TIME_JUMP'));
+  const inOrder = validateAiStructureResponse(build('而且洗了不缩水不起球'), { schema: AI_STRUCTURE_VERSION, prices: editorPrices, plans: [['c0', 'adjX', 'adjY', 'c9']] });
+  assert.equal(inOrder.plans.length, 1, JSON.stringify(inOrder.issues));
+});
+
+test('0.2.94 regression: vision 429 backs off and recovers; text 429/503 backoff retries only rate limits', async () => {
+  let calls = 0;
+  const ok = { id: 'chat-1', choices: [{ message: { content: '{"results":[{"row":1,"label":"closeup_showcase","reason":"特写"}]}' } }] };
+  const client = (statuses) => createDeepSeekVisionClient({
+    allowCustomEndpoint: true,
+    apiFormat: 'chat',
+    getConfig: async () => ({ apiKey: 'synthetic-key', baseUrl: 'https://mock-ds.local', model: 'deepseek-flash' }),
+    fetch: async () => {
+      const status = statuses[calls] ?? 200; calls += 1;
+      if (status !== 200) return new Response('{"error":"busy"}', { status, headers: { 'retry-after': '0.01' } });
+      return new Response(JSON.stringify(ok), { status: 200 });
+    },
+  });
+  const req = { system: 'sys', input: 'inp', images: [{ type: 'image', mimeType: 'image/jpeg', data: '/9j/4AAQ' }] };
+  const recovered = await client([429, 503])(req);
+  assert.equal(calls, 3, 'two rate-limited replies then success');
+  assert.equal(recovered.results[0].label, 'closeup_showcase');
+  calls = 0;
+  await assert.rejects(client([500])(req), (err) => err.code === 'MODEL_HTTP' && err.httpStatus === 500);
+  assert.equal(calls, 1, 'non rate-limit errors are not retried');
+  calls = 0;
+  await assert.rejects(client([429, 429, 429, 429])(req), (err) => err.code === 'MODEL_HTTP' && err.httpStatus === 429);
+  assert.equal(calls, 4, 'bounded to 3 retries');
+
+  const { runWithRateLimitBackoff } = await import('./text-structure.mjs');
+  let textCalls = 0;
+  const value = await runWithRateLimitBackoff(async () => { textCalls += 1; if (textCalls < 3) throw Object.assign(Error('busy'), { httpStatus: 429 }); return 'done'; }, { baseDelayMs: 1 });
+  assert.equal(value, 'done'); assert.equal(textCalls, 3);
+  textCalls = 0;
+  await assert.rejects(runWithRateLimitBackoff(async () => { textCalls += 1; throw Object.assign(Error('bad json'), { code: 'MODEL_INVALID_JSON' }); }, { baseDelayMs: 1 }), /bad json/);
+  assert.equal(textCalls, 1, 'non rate-limit text errors are never resent');
+  textCalls = 0;
+  await assert.rejects(runWithRateLimitBackoff(async () => { textCalls += 1; throw Object.assign(Error('busy'), { httpStatus: 503 }); }, { baseDelayMs: 1, maxRetries: 2 }), /busy/);
+  assert.equal(textCalls, 3);
+});

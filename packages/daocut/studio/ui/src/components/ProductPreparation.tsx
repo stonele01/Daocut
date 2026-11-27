@@ -67,7 +67,7 @@ export function ProductPreparation({ wholeVideoAction, projectId, source, onRead
   const boundaryReview = state?.transcription.boundaryReview || state?.transcription.code === 'ASR_BOUNDARY_REVIEW';
   return <section aria-label="素材准备" className="mt-2 space-y-2">
     {!state && !error && <p>正在读取素材状态…</p>}
-    {state && <>
+    {state?.scopedCache ? <p role="status">共享商品分析和方案已就绪</p> : state && <>
       {state.sharingWarning && <p role="status" className="text-[var(--warn)]">{state.sharingWarning}</p>}
       {state.shared && <details open={!!(reviewBlocked || publishPending || recovery || state.shared.mode === 'busy')} aria-label="共享分析状态" className="space-y-1 rounded border border-[var(--border)] p-2 transition-all duration-150">
         <summary className="cursor-pointer text-[var(--text-muted)] transition-colors hover:text-[var(--accent)]">共享状态</summary>

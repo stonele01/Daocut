@@ -16,6 +16,7 @@ import { createExistingAnalysisPublication } from './existing-analysis-publicati
 import { openNewSharedProject, readSharedProjectOpen, readSharedResumeProgress, refreshEmptySharedProject, resumeSharedAnalyses } from './shared-project-open.mjs';
 import { importExistingTranscriptArtifact, readExistingTranscriptArtifact } from './existing-transcript-artifact.mjs';
 import { createSharedProductLayout } from './shared-product-layout.mjs';
+import { readScopedLiveCache } from './scoped-live-cache.mjs';
 import { withMediaReferenceSnapshot } from '../../src/shared-media-reference.mjs';
 
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).filter(key => value[key] !== undefined).sort().map(key => [key, canonical(value[key])])) : value;
@@ -37,7 +38,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
   const workflowLockKey = (root, plan) => plan?.action === 'analysis' && plan.productId && plan.intervalId
     ? `${root}\0${plan.sourceId}\0${plan.productId}\0${plan.intervalId}`
     : `${root}\0${plan?.sourceId}`;
-  const existingPublication = createExistingAnalysisPublication({ liveAnalysis, discovery, sharedAnalysis, importNormal: importDiscoveredShared });
+  const existingPublication = createExistingAnalysisPublication({ liveAnalysis, discovery, sharedAnalysis, importNormal: importDiscoveredShared, probeSource });
   const productLayout = createSharedProductLayout({ shared: sharedAnalysis, probeSource });
   existingPublication.restoreLayout = (root, sourceId) => productLayout.sync(root, sourceId);
   existingPublication.preferredResults = (root, sourceId) => productLayout.preferredResults(root, sourceId);
@@ -96,7 +97,8 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
   }
   async function status(root, sourceId, { includeSegments = true } = {}) {
     const { source, analysis } = await sourceFor(root, sourceId);
-    const [live, split] = await Promise.all([liveAnalysis.view(root, sourceId, undefined, undefined, undefined, { includeSegments }), discovery.view(root, sourceId)]);
+    const [live, split, scopedCache] = await Promise.all([liveAnalysis.view(root, sourceId, undefined, undefined, undefined, { includeSegments }), discovery.view(root, sourceId), readScopedLiveCache(root, sourceId)]);
+    if (scopedCache) return { source, ready: true, discoveryReady: true, phase: 'ready', transcription: live.transcription, discovery: split, scopedCache: scopedCache.coverage };
     const ready = analysis.intervals.some(item => item.sourceId === sourceId);
     const applied = !!split.runId && (analysis.discoveryApplied ?? []).some(item => item.sourceId === sourceId && item.runId === split.runId);
     // A manually assigned range permits editing, but is not evidence that discovery ran.
@@ -473,16 +475,17 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     const sourceKey = `${root}\0${body.plan.sourceId}`;
     const key = workflowLockKey(root, body.plan), identity = body.plan.identity;
     if (adopting.has(sourceKey)) throw new HttpError(409, '当前正在采用共享版本，请等待保存完成');
+    // The same confirmed plan (same lock key + identity) joins the in-flight work first; only a different task is blocked.
+    const pending = starting.get(key);
+    if (pending) { if (pending.identity !== identity) throw new HttpError(409, '此素材已有其他任务'); return pending.promise; }
+    const active = running.get(key);
+    if (active) { if (active.identity !== identity) throw new HttpError(409, '此素材已有其他任务'); return { accepted: true, sourceId: body.plan.sourceId }; }
     const sourceBlocked = body.plan.action === 'analysis'
       ? (starting.has(sourceKey) || running.has(sourceKey))
       : (hasActiveKey(starting, root, body.plan.sourceId) || hasActiveKey(running, root, body.plan.sourceId));
     if (sourceBlocked) throw new HttpError(409, '此素材已有其他任务');
-    const pending = starting.get(key);
-    if (pending) { if (pending.identity !== identity) throw new HttpError(409, '此素材已有其他任务'); return pending.promise; }
     const preparation = preparing.get(sourceKey);
     if (preparation) { if (preparation.identity !== identity) throw new HttpError(409, '此素材正在转写拆品'); return { accepted: true, sourceId: body.plan.sourceId }; }
-    const active = running.get(key);
-    if (active) { if (active.identity !== identity) throw new HttpError(409, '此素材已有其他任务'); return { accepted: true, sourceId: body.plan.sourceId }; }
     const promise = executeInner(root, body).finally(() => starting.delete(key));
     starting.set(key, { identity, promise }); return promise;
   }
@@ -585,8 +588,10 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     if (req.method === 'GET' && rest === 'product-workflow/shared-open') {
       let sharedRead = await readSharedProjectOpen(root);
       try {
-        const synced = await syncProductLayout(root);
-        if (synced.changed && sharedRead) sharedRead = { ...sharedRead, readerRevision: 2 };
+        if (!sharedRead?.scopedCache) {
+          const synced = await syncProductLayout(root);
+          if (synced.changed && sharedRead) sharedRead = { ...sharedRead, readerRevision: 2 };
+        }
       } catch (error) {
         sharedRead = { ...(sharedRead ?? { imported: {}, requestCount: 0 }), readerRevision: 2, status: 'review-required', warnings: [error.message] };
       }
@@ -604,6 +609,10 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     if (req.method === 'GET' && rest === 'product-workflow/existing-results') { json(res, 200, await existingPublication.inventory(root, params.sourceId)); return true; }
     if (req.method === 'GET' && rest === 'product-workflow/shared-history') { json(res, 200, await existingPublication.catalog(root, params.sourceId)); return true; }
     if (req.method === 'GET' && rest === 'product-workflow/shared-history-preview') { json(res, 200, await existingPublication.preview(root, params)); return true; }
+    if (req.method === 'POST' && rest === 'product-workflow/publish-scoped-live-cache') {
+      await authorizeTask();
+      json(res, 200, await existingPublication.publishScopedLiveCache(root, await readJson(req, 16 << 20))); return true;
+    }
     if (req.method === 'POST' && ['existing-publication-plan', 'publish-existing', 'import-history'].some(suffix => rest === `product-workflow/${suffix}`)) {
       const body = await readJson(req), operation = rest.endsWith('/existing-publication-plan') ? existingPublication.plan : rest.endsWith('/publish-existing') ? existingPublication.publish : existingPublication.importResult;
       json(res, 200, await operation(root, body)); return true;

@@ -17,6 +17,50 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.94', date: '2026-11-27', notes: {
+      en: [
+        { kind: 'improved', text: 'Whole-livestream analysis can work on several products at once and reuse completed work when you resume.' },
+        { kind: 'improved', text: 'Doubao 2.0 transcription includes speaker labels and word-level timing for more precise cuts.' },
+        { kind: 'new', text: 'V12 plans follow five stages: hook, product introduction, selling points, offer and call to action.' },
+        { kind: 'fixed', text: 'A cut that fails timestamp checks no longer blocks unrelated clips when its original analysis confirms where it came from.' },
+        { kind: 'improved', text: 'Three-frame visual review checks the start, middle and end of a clip and preserves verified demonstration extensions.' },
+        { kind: 'fixed', text: 'Ordinary lines in the price table no longer block valid plans. Open the shared original video to load published products, speech candidates and V12 plans.' },
+      ],
+      'zh-CN': [
+        { kind: 'improved', text: '整场分析可并行处理多个商品，续跑时会复用已完成的分析。' },
+        { kind: 'improved', text: '豆包 2.0 转写提供说话人标记和字级时间戳，方便精确定位切点。' },
+        { kind: 'new', text: 'V12 黄金五段式方案按钩子、产品介绍、卖点、福利和收尾引导组织台词。' },
+        { kind: 'fixed', text: '能用原分析确认来源时，单条切点校验失败只影响该条及其依赖话术，其余话术可继续拼装。' },
+        { kind: 'improved', text: '三联帧视觉复核逐条检查起始、中间和结束画面，保留已核验的商品展示延长。' },
+        { kind: 'fixed', text: '修复报价表混入普通话术时误拦方案的问题。打开共享原片即可载入整场已发布的拆品、候选话术和 V12 方案。' },
+      ],
+      ja: [
+        { kind: 'improved', text: '配信全体の分析で複数の商品を並行して処理し、再開時に完了済みの分析を再利用できます。' },
+        { kind: 'improved', text: 'Doubao 2.0 の文字起こしに話者ラベルと単語単位のタイムスタンプが付き、編集点を細かく指定できます。' },
+        { kind: 'new', text: 'V12 は冒頭の引き、商品紹介、訴求点、特典、購入案内の5段階で構成します。' },
+        { kind: 'fixed', text: '元の分析で出所を確認できる場合、編集点の検証に失敗した箇所とそれに依存する箇所だけが除外されます。' },
+        { kind: 'improved', text: '冒頭・中間・末尾の3フレームを確認し、検証済みの商品デモの延長部分を保持します。' },
+        { kind: 'fixed', text: '価格表に通常の発言が混じっても有効な案を利用できます。共有の元動画を開くと公開済みの商品、発言候補、V12 案を読み込みます。' },
+      ],
+      ko: [
+        { kind: 'improved', text: '전체 라이브 분석에서 여러 상품을 동시에 처리하고, 다시 시작할 때 완료된 분석을 재사용합니다.' },
+        { kind: 'improved', text: 'Doubao 2.0 자막에 화자 표시와 단어 단위 타임스탬프를 제공해 편집 지점을 정밀하게 찾을 수 있습니다.' },
+        { kind: 'new', text: 'V12는 도입, 상품 소개, 판매 포인트, 혜택, 구매 안내의 다섯 단계로 구성합니다.' },
+        { kind: 'fixed', text: '원본 분석에서 출처를 확인할 수 있으면 편집 지점이 잘못된 클립과 그에 의존하는 클립만 제외합니다.' },
+        { kind: 'improved', text: '시작·중간·끝 세 프레임을 검토하고 확인한 상품 시연 연장 구간을 보존합니다.' },
+        { kind: 'fixed', text: '가격표의 일반 발언이 유효한 구성을 막는 문제를 수정했습니다. 공유 원본을 열면 공개된 상품, 발언 후보와 V12 구성을 불러옵니다.' },
+      ],
+      es: [
+        { kind: 'improved', text: 'El análisis de un directo completo procesa varios productos a la vez y reutiliza el trabajo terminado al reanudar.' },
+        { kind: 'improved', text: 'La transcripción con Doubao 2.0 identifica a los hablantes y aporta marcas de tiempo por palabra para afinar los cortes.' },
+        { kind: 'new', text: 'Los planes V12 siguen cinco etapas: gancho, introducción, argumentos de venta, oferta y llamada a la compra.' },
+        { kind: 'fixed', text: 'Si el análisis original permite verificar el origen, un corte con marcas de tiempo inválidas solo afecta a ese fragmento y a los que dependen de él.' },
+        { kind: 'improved', text: 'La revisión visual comprueba el inicio, el centro y el final del clip y conserva las extensiones verificadas de la demostración.' },
+        { kind: 'fixed', text: 'Las frases sin precio en la tabla ya no bloquean planes válidos. Al abrir el vídeo compartido se cargan los productos, los fragmentos de discurso y los planes V12 publicados.' },
+      ],
+    },
+  },
+  {
     "version": "0.2.21",
     "date": "2026-10-27",
     "notes": {

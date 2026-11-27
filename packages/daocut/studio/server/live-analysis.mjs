@@ -11,28 +11,33 @@ import { mediaReviewCandidatesHash, validateProductMediaReview } from './product
 import { validateProductVisualReview, visualReviewCandidatesHash } from './product-visual-review.mjs';
 import { analyzeAudioSpeakers } from './audio-speaker-anchor.mjs';
 import { applyVisualPayoffExtensions, extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
-import { analyzeSpeakers, isVerifiedPhysicalCut, MAX_CUT_DURATION_MS, MAX_OPENING_HOOK_CUT_MS } from './speech-granularity.mjs';
-import { analyzeTextStructure, combineTextStructureWindows, recoverDeepSeekTextResponse, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
+import { analyzeSpeakers, isVerifiedPhysicalCut } from './speech-granularity.mjs';
+import { analyzeTextStructure, combineTextStructureWindows, DEFAULT_TEXT_WINDOW_CONCURRENCY, recoverDeepSeekTextResponse, runTextStructureWindowsConcurrently, runWithRateLimitBackoff, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
 const idle = () => ({ transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } });
 const file = (root, id) => join(root, '.film', 'live-analysis', `${createHash('sha256').update(id).digest('hex')}.json`);
-const restorePhysicalCuts = (candidates, savedCandidates, cues, cueIndices, words = null) => {
+const restorePhysicalCuts = (candidates, savedCandidates, cues, cueIndices, words = null, scopeEndMs = Infinity) => {
   if (!Array.isArray(candidates) || !Array.isArray(savedCandidates)) return;
   candidates.forEach((candidate, idx) => {
     const saved = savedCandidates[idx];
     const pc = saved?.details?.granularity?.physicalCut;
-    if (!pc || typeof pc !== 'object' || !Number.isSafeInteger(pc.cutStartMs) || !Number.isSafeInteger(pc.cutEndMs) || typeof pc.cutText !== 'string') return;
-    const restored = { ...candidate, startMs: pc.cutStartMs, endMs: pc.cutEndMs, text: pc.cutText, details: structuredClone(saved.details) };
+    const payoff = saved?.details?.granularity?.visualPayoff;
+    if (!pc && !payoff) return;
+    const rejectPayoff = () => { throw new HttpError(409, '视觉延长无法在原字幕与讲解范围内验证'); };
+    if (pc && (!record(pc) || !Number.isSafeInteger(pc.cutStartMs) || !Number.isSafeInteger(pc.cutEndMs) || typeof pc.cutText !== 'string')) {
+      if (payoff) rejectPayoff();
+      return;
+    }
+    const restored = { ...candidate, startMs: pc?.cutStartMs ?? candidate.startMs, endMs: payoff?.extendedEndMs ?? pc?.cutEndMs, text: pc?.cutText ?? candidate.text, details: structuredClone(saved.details) };
     const s0 = cueIndices.indexOf(candidate.cueRange?.[0]);
     const s1 = cueIndices.indexOf(candidate.cueRange?.[1]);
     const spanLines = s0 >= 0 && s1 >= s0 ? cues.slice(s0, s1 + 1) : [];
-    const maxRestoreMs = saved?.details?.composition?.opening ? MAX_OPENING_HOOK_CUT_MS : MAX_CUT_DURATION_MS;
-    if (spanLines.length && isVerifiedPhysicalCut(restored, spanLines, words, { maxDurationMs: maxRestoreMs }).valid) {
+    if (spanLines.length && (!payoff || restored.endMs <= scopeEndMs) && isVerifiedPhysicalCut(restored, spanLines, words).valid) {
       candidate.startMs = restored.startMs;
       candidate.endMs = restored.endMs;
       candidate.text = restored.text;
       candidate.details = restored.details;
-    }
+    } else if (payoff) rejectPayoff();
   });
 };
 
@@ -51,13 +56,32 @@ const hash = value => createHash('sha256').update(typeof value === 'string' ? va
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const canonical = value => Array.isArray(value) ? value.map(canonical) : record(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 
+export function withSavedVisualPayoff(candidates, savedCandidates) {
+  const byId = new Map((Array.isArray(savedCandidates) ? savedCandidates : []).map(candidate => [candidate?.id, candidate]));
+  return candidates.map(candidate => {
+    const saved = byId.get(candidate.id);
+    const payoff = saved?.details?.granularity?.visualPayoff;
+    if (!payoff || payoff.baseEndMs !== candidate.endMs || payoff.extendedEndMs !== saved.endMs) return candidate;
+    const restored = structuredClone(candidate);
+    restored.endMs = payoff.extendedEndMs;
+    restored.details ??= {};
+    restored.details.granularity ??= {};
+    restored.details.granularity.visualPayoff = payoff;
+    if (restored.details.composition) Object.assign(restored.details.composition, { actionProtected: true, visualPayoffExtended: true });
+    if (restored.details.visualTag) Object.assign(restored.details.visualTag, { actionDemo: true, visualPayoffExtended: true });
+    const content = value => ({ startMs: value.startMs, endMs: value.endMs, text: value.text, cueRange: value.cueRange,
+      tags: [...(value.tags ?? [])].sort(), details: value.details, composition: value.composition });
+    return hash(canonical(content(restored))) === hash(canonical(content(saved))) ? restored : candidate;
+  });
+}
+
 /** Keep superseded, unchanged AI output in history rather than mixing runs in the active catalogue. */
 export function archivePreviousTextRuns(data, state, { sourceId, productId, intervalId }, currentRunId) {
   const originals = new Map();
   for (const attempt of Object.values(state.attempts ?? {})) {
     if (attempt.id === currentRunId || attempt.status !== 'complete' || !attempt.windows?.every(window => window.output)) continue;
     const merged = combineTextStructureWindows({ outputs: attempt.windows.map(window => window.output), sourceId, intervalId, cues: [] });
-    for (const candidate of merged.candidates) if (candidate.sourceId === sourceId && candidate.productId === productId && candidate.intervalId === intervalId) {
+    for (const candidate of withSavedVisualPayoff(merged.candidates, attempt.visualPayoffCandidates)) if (candidate.sourceId === sourceId && candidate.productId === productId && candidate.intervalId === intervalId) {
       originals.set(`${attempt.id}:${candidate.id}`, { ...candidate, runId: attempt.id });
     }
   }
@@ -124,8 +148,10 @@ export async function confirmSampleInspectionScope(root, { sourceId, productId, 
 }
 
 /** Real services are unavailable unless callbacks are explicitly supplied by trusted server code. */
-export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, readTranscript = readProductTranscript, probeSource, structurePrompt = TEXT_STRUCTURE_PROMPT, structureVersion = TEXT_STRUCTURE_VERSION, structureWindowPolicy, structureCueEncoding, mediaReview, visualReview } = {}) {
+export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, readTranscript = readProductTranscript, probeSource, structurePrompt = TEXT_STRUCTURE_PROMPT, structureVersion = TEXT_STRUCTURE_VERSION, structureWindowPolicy, structureWindowConcurrency = DEFAULT_TEXT_WINDOW_CONCURRENCY, rateLimitBackoff = undefined, structureCueEncoding, mediaReview, visualReview } = {}) {
   const windowPolicy = textStructureWindowPolicy(structureWindowPolicy);
+  // 1 = strict sequential billing (first failure stops all further requests); production default runs up to 4 windows.
+  const windowConcurrency = Math.max(1, Math.min(DEFAULT_TEXT_WINDOW_CONCURRENCY, Math.floor(Number(structureWindowConcurrency)) || DEFAULT_TEXT_WINDOW_CONCURRENCY));
   const cueEncoding = structureCueEncoding ?? ([PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT].includes(structurePrompt) ? LEGACY_TEXT_CUE_ENCODING : TEXT_CUE_ENCODING);
   if (![TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING].includes(cueEncoding)) throw new Error('未知字幕编号格式');
   const encodingIdentity = encoding => encoding === LEGACY_TEXT_CUE_ENCODING ? {} : { cueEncoding: encoding };
@@ -490,77 +516,86 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             const currentRange = rangesOf(analysis).find(range => range.id === intervalId && range.sourceId === id && range.productId === productId);
             if (await inputIdentity(root, currentSource, currentRange, await readTranscript(root, currentSource), await modelIdentityHash(), undefined, execution.prompt, execution.cueEncoding) !== cacheIdentity) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
           };
-          await saveProgress();
-          const outputs = [];
-          for (const window of windows) {
-            await assertInputCurrent();
-            const entry = attempt.windows[window.index];
-            const windowCueIndices = cueIndices.slice(window.firstCue, window.lastCue + 1);
-            const args = { ...baseArgs, cues: window.cues };
-            if (resumedVersion && !attempt.prompt && structurePrompt === TEXT_STRUCTURE_PROMPT) {
-              // Pre-upgrade journals stored transmitted bytes, but not the
-              // prompt text. Identify only an exact known wording/byte match;
-              // a paid window must not silently become a new-prompt request.
-              const input = JSON.stringify({ sourceId: id, productId, intervalId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, cues: window.cues });
-              const originalPrompt = [execution.prompt, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT].find(prompt => textStructureCachePrompt(prompt) === textStructureCachePrompt(execution.prompt) && Buffer.byteLength(prompt + input, 'utf8') === entry.bytes);
-              if (!originalPrompt) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
-              args.prompt = originalPrompt;
-            }
-            const withSourceIndices = output => {
-              for (const candidate of output.candidates) candidate.cueRange = candidate.cueRange.map(index => windowCueIndices[index]);
-              return output;
-            };
-            if (entry.status === 'complete') {
-              // Revalidate saved outputs against the same original cues before
-              // accepting a resumed window. This callback cannot send a request.
-              // Nonempty normalized candidates use the legacy revalidation path
-              // so their stored conditions/review survive. Empty output needs
-              // its explicit contract marker because there is no candidate.
-              const output = withSourceIndices(await analyzeTextStructure({ ...args, cues: window.cues, speakerStats: rangeSpeakerStats, baselineCues: acousticCues, client: async () => ({ ...(!entry.output.candidates.length && entry.output.schema ? { schema: entry.output.schema } : {}), candidates: entry.output.candidates.map(candidate => ({ firstCue: windowCueIndices.indexOf(candidate.cueRange[0]), lastCue: windowCueIndices.indexOf(candidate.cueRange[1]), tags: candidate.tags, details: candidate.details })), issues: entry.output.issues }) }));
-              output.candidates.forEach((candidate, index) => { if (entry.output.candidates[index]?.id) candidate.id = entry.output.candidates[index].id; });
-              restorePhysicalCuts(output.candidates, entry.output.candidates, window.cues, windowCueIndices, transcript.words);
-              outputs.push(output);
-              continue;
-            }
-            // Transport completion does not guarantee valid JSON or cue references.
-            // Only an explicitly approved retry replaces a previously rejected reply.
-            const replaceInvalidReply = expected?.retryFailed === true && !expected?.recoverOnly && ['MODEL_INVALID_JSON', 'MODEL_CONSTRAINT'].includes(entry.error);
-            entry.bytes = Buffer.byteLength(args.prompt, 'utf8') + window.bytes - Buffer.byteLength(baseArgs.prompt, 'utf8');
-            entry.status = 'running'; delete entry.error;
-            entry.startedAt = new Date().toISOString();
-            await saveProgress();
-            const startedAt = Date.now();
-            try {
-              const output = withSourceIndices(await analyzeTextStructure({ ...args, cues: window.cues, words: transcript.words, speakerStats: rangeSpeakerStats, baselineCues: acousticCues, client: async request => {
-                const recovered = replaceInvalidReply ? undefined : recoverDeepSeekTextResponse(entry.receipt, request);
-                if (recovered !== undefined) { entry.recoveredFromResponse = true; return recovered; }
-                if (expected?.recoverOnly) throw Object.assign(new Error('本窗口没有可离线恢复的完整响应；已恢复窗口已保存，未发送模型请求'), { code: 'MODEL_RESPONSE_REQUIRED' });
-                if (entry.receipt) {
-                  entry.previousReceipts ??= [];
-                  entry.previousReceipts.push(entry.receipt);
-                  delete entry.receipt;
-                }
-                entry.requests++;
-                await saveProgress();
-                return modelClient({ ...request, expectedIdentity, onReceipt: async receipt => { entry.receipt = receipt; await saveProgress(); } });
-              } }));
+          let persistQueue = Promise.resolve();
+          const saveProgressQueued = () => {
+            persistQueue = persistQueue.catch(() => {}).then(saveProgress);
+            return persistQueue;
+          };
+          await saveProgressQueued();
+          const outputs = await runTextStructureWindowsConcurrently({
+            windows,
+            concurrency: windowConcurrency,
+            runWindow: async (window) => {
               await assertInputCurrent();
-              entry.output = output; entry.status = 'complete'; entry.completedAt = new Date().toISOString();
-              outputs.push(output);
-            } catch (error) {
-              entry.status = 'failed'; entry.error = ['MODEL_TIMEOUT', 'MODEL_NETWORK', 'MODEL_HTTP', 'MODEL_INCOMPLETE', 'MODEL_INVALID_JSON', 'MODEL_CONSTRAINT', 'MODEL_INPUT_CHANGED'].includes(error?.code) ? error.code : 'MODEL_FAILED';
-              attempt.status = 'failed';
-              throw error;
-            } finally {
-              attempt.elapsedMs += Date.now() - startedAt;
-              await saveProgress();
-            }
-          }
+              const entry = attempt.windows[window.index];
+              const windowCueIndices = cueIndices.slice(window.firstCue, window.lastCue + 1);
+              const args = { ...baseArgs, cues: window.cues };
+              if (resumedVersion && !attempt.prompt && structurePrompt === TEXT_STRUCTURE_PROMPT) {
+                // Pre-upgrade journals stored transmitted bytes, but not the
+                // prompt text. Identify only an exact known wording/byte match;
+                // a paid window must not silently become a new-prompt request.
+                const input = JSON.stringify({ sourceId: id, productId, intervalId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, cues: window.cues });
+                const originalPrompt = [execution.prompt, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT].find(prompt => textStructureCachePrompt(prompt) === textStructureCachePrompt(execution.prompt) && Buffer.byteLength(prompt + input, 'utf8') === entry.bytes);
+                if (!originalPrompt) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
+                args.prompt = originalPrompt;
+              }
+              const withSourceIndices = output => {
+                for (const candidate of output.candidates) candidate.cueRange = candidate.cueRange.map(index => windowCueIndices[index]);
+                return output;
+              };
+              if (entry.status === 'complete') {
+                // Revalidate saved outputs against the same original cues before
+                // accepting a resumed window. This callback cannot send a request.
+                // Nonempty normalized candidates use the legacy revalidation path
+                // so their stored conditions/review survive. Empty output needs
+                // its explicit contract marker because there is no candidate.
+                const output = withSourceIndices(await analyzeTextStructure({ ...args, cues: window.cues, speakerStats: rangeSpeakerStats, baselineCues: acousticCues, client: async () => ({ ...(!entry.output.candidates.length && entry.output.schema ? { schema: entry.output.schema } : {}), candidates: entry.output.candidates.map(candidate => ({ firstCue: windowCueIndices.indexOf(candidate.cueRange[0]), lastCue: windowCueIndices.indexOf(candidate.cueRange[1]), tags: candidate.tags, details: candidate.details })), issues: entry.output.issues }) }));
+                output.candidates.forEach((candidate, index) => { if (entry.output.candidates[index]?.id) candidate.id = entry.output.candidates[index].id; });
+                restorePhysicalCuts(output.candidates, entry.output.candidates, window.cues, windowCueIndices, transcript.words, selected.endMs);
+                return output;
+              }
+              // Transport completion does not guarantee valid JSON or cue references.
+              // Only an explicitly approved retry replaces a previously rejected reply.
+              const replaceInvalidReply = expected?.retryFailed === true && !expected?.recoverOnly && ['MODEL_INVALID_JSON', 'MODEL_CONSTRAINT'].includes(entry.error);
+              entry.bytes = Buffer.byteLength(args.prompt, 'utf8') + window.bytes - Buffer.byteLength(baseArgs.prompt, 'utf8');
+              entry.status = 'running'; delete entry.error;
+              entry.startedAt = new Date().toISOString();
+              await saveProgressQueued();
+              const startedAt = Date.now();
+              try {
+                const output = withSourceIndices(await analyzeTextStructure({ ...args, cues: window.cues, words: transcript.words, speakerStats: rangeSpeakerStats, baselineCues: acousticCues, client: async request => {
+                  const recovered = replaceInvalidReply ? undefined : recoverDeepSeekTextResponse(entry.receipt, request);
+                  if (recovered !== undefined) { entry.recoveredFromResponse = true; return recovered; }
+                  if (expected?.recoverOnly) throw Object.assign(new Error('本窗口没有可离线恢复的完整响应；已恢复窗口已保存，未发送模型请求'), { code: 'MODEL_RESPONSE_REQUIRED' });
+                  if (entry.receipt) {
+                    entry.previousReceipts ??= [];
+                    entry.previousReceipts.push(entry.receipt);
+                    delete entry.receipt;
+                  }
+                  entry.requests++;
+                  await saveProgressQueued();
+                  return runWithRateLimitBackoff(() => modelClient({ ...request, expectedIdentity, onReceipt: async receipt => { entry.receipt = receipt; await saveProgressQueued(); } }), rateLimitBackoff);
+                } }));
+                await assertInputCurrent();
+                entry.output = output; entry.status = 'complete'; entry.completedAt = new Date().toISOString();
+                return output;
+              } catch (error) {
+                entry.status = 'failed'; entry.error = ['MODEL_TIMEOUT', 'MODEL_NETWORK', 'MODEL_HTTP', 'MODEL_INCOMPLETE', 'MODEL_INVALID_JSON', 'MODEL_CONSTRAINT', 'MODEL_INPUT_CHANGED'].includes(error?.code) ? error.code : 'MODEL_FAILED';
+                attempt.status = 'failed';
+                throw error;
+              } finally {
+                attempt.elapsedMs += Date.now() - startedAt;
+                await saveProgressQueued();
+              }
+            },
+          });
           const output = combineTextStructureWindows({ outputs, sourceId: id, intervalId, cues: acousticCues, version: structureVersion });
           const visionFn = typeof visualReview?.visionClient === 'function' ? visualReview.visionClient : undefined;
           const lightVisual = await extractLightweightVisualTags(root, source, output.candidates, {
             ...(visionFn ? { visionClient: visionFn } : {}),
             enableLocalRgbFallback: true,
+            concurrency: 4,
+            vlmConcurrency: 4,
           }).catch(() => ({ status: 'unavailable', tags: {} }));
           await applyVisualPayoffExtensions(root, source, output.candidates, {
             cues: acousticCues,
@@ -569,6 +604,8 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             scopeEndMs: selected.endMs,
             ...(visionFn ? { visionClient: visionFn } : {}),
           }).catch(() => ({ extensions: [] }));
+          const payoffCandidates = output.candidates.filter(candidate => candidate.details?.granularity?.visualPayoff);
+          attempt.visualPayoffCandidates = payoffCandidates.length ? structuredClone(payoffCandidates) : undefined;
           const mediaScope = { sourceId: id, productId, intervalId, productName: current.products.find(item => item.id === productId)?.name ?? '', startMs: selected.startMs, endMs: selected.endMs };
           const checkedMedia = typeof mediaReview === 'function' ? await inspectMedia(root, source, mediaScope, output.candidates) : undefined;
           await assertInputCurrent();
@@ -845,7 +882,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       // Reuse the same merge as the local result: a duplicate window must not
       // erase unresolved context or conflicting conditions during publication.
       const merged = combineTextStructureWindows({ outputs: attempt.windows.map(window => window.output), sourceId, intervalId, cues: [], version: structureVersion });
-      const candidates = merged.candidates.map(candidate => ({ cueRange: candidate.cueRange, tags: candidate.tags, details: candidate.details }));
+      const candidates = withSavedVisualPayoff(merged.candidates, attempt.visualPayoffCandidates).map(candidate => ({ cueRange: candidate.cueRange, tags: candidate.tags, details: candidate.details }));
       const media = saved.mediaReview && validateProductMediaReview(saved.mediaReview, { startMs: saved.rangeStartMs, endMs: saved.rangeEndMs });
       const visual = saved.visualReview && validateProductVisualReview(saved.visualReview, { startMs: saved.rangeStartMs, endMs: saved.rangeEndMs });
       return { ...(draftKey ? { originalRunId: attempt.id } : {}), ...(merged.schema ? { schema: merged.schema } : {}), ...(media ? { mediaReview: media } : {}), ...(visual ? { visualReview: visual } : {}), candidates, issues: saved.issues ?? [], version: structureVersion };
@@ -864,7 +901,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const baseline = await analyzeTextStructure({ sourceId, productId: selected.productId, intervalId: selected.intervalId, cues, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, version: previous.version,
         client: async () => ({ ...(!previous.candidates.length && previous.schema ? { schema: previous.schema } : {}), candidates: previous.candidates.map(c => ({ firstCue: cueIndices.indexOf(c.cueRange[0]), lastCue: cueIndices.indexOf(c.cueRange[1]), tags: c.tags, details: c.details })), issues: previous.issues }) });
       baseline.candidates.forEach(c => { c.cueRange = c.cueRange.map(i => cueIndices[i]); });
-      restorePhysicalCuts(baseline.candidates, previous.candidates, cues, cueIndices, transcript.words);
+      restorePhysicalCuts(baseline.candidates, previous.candidates, cues, cueIndices, transcript.words, selected.endMs);
       await updateProductAnalysis(root, data => {
         if (hash(canonical(data)) !== hash(canonical(analysis))) throw new HttpError(409, '采用新版期间工程发生变化，已有结果保留');
         archivePreviousTextRuns(data, state, selected, attempt.id);
@@ -877,7 +914,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
           if (!data.archivedCandidates.some(c => c.id === candidate.id && c.runId === candidate.runId)) data.archivedCandidates.push(candidate);
           return false;
         });
-        for (const candidate of output.candidates) {
+        for (const candidate of withSavedVisualPayoff(output.candidates, attempt.visualPayoffCandidates)) {
           candidate.runId = attempt.id;
           if (!data.candidates.some(c => c.id === candidate.id && c.runId === attempt.id)) data.candidates.push(candidate);
         }
@@ -903,7 +940,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const response = { ...(!payload.candidates.length && payload.schema ? { schema: payload.schema } : {}), candidates: payload.candidates.map(c => ({ firstCue: cueIndices.indexOf(c.cueRange?.[0]), lastCue: cueIndices.indexOf(c.cueRange?.[1]), tags: c.tags, details: c.details })), issues: payload.issues };
       const output = await analyzeTextStructure({ sourceId, productId: scope.productId, intervalId: scope.intervalId, cues, rangeStartMs: scope.startMs, rangeEndMs: scope.endMs, client: async () => response, version: structureVersion });
       output.candidates.forEach((c, i) => { c.id = `shared-${hash([sharedRef.sha256, sourceId, scope.intervalId, i])}`; c.runId = runId; c.cueRange = c.cueRange.map(index => cueIndices[index]); });
-      restorePhysicalCuts(output.candidates, payload.candidates, cues, cueIndices, transcript.words);
+      restorePhysicalCuts(output.candidates, payload.candidates, cues, cueIndices, transcript.words, selected.endMs);
       if (importedVisual?.status === 'complete' && importedVisual.candidatesHash !== visualReviewCandidatesHash(output.candidates)) throw new HttpError(409, '共享画面核查对应的话术范围不匹配，未覆盖当前结果');
       const committed = await updateProductAnalysis(root, data => {
         if (expectedAnalysis && hash(canonical(data)) !== hash(canonical(expectedAnalysis))) throw new HttpError(409, '商品或结构在导入期间被修改，未覆盖最新修改');

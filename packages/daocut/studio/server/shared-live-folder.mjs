@@ -30,7 +30,8 @@ async function folderAt(/** @type {unknown} */ value) {
   catch { throw fail('直播文件夹无法读取，请检查路径与读取权限', 404); }
   return folder;
 }
-async function metadataAt(/** @type {string} */ folder) {
+/** @returns {Promise<FolderManifest|null>} */
+async function metadataAt(/** @type {string} */ folder, retries = 0) {
   const directory = join(folder, DIRECTORY), path = join(directory, MANIFEST);
   try {
     const actual = await realpath(directory);
@@ -43,7 +44,14 @@ async function metadataAt(/** @type {string} */ folder) {
     text = await readFile(path, 'utf8');
   } catch (error) { if (errorCode(error) === 'ENOENT') return null; throw error; }
   let value;
-  try { value = JSON.parse(text); } catch { throw fail('直播说明文件尚未完整或已损坏，请核对；没有另建编号'); }
+  try { value = JSON.parse(text); }
+  catch {
+    if (retries > 0) {
+      await setTimeout(20);
+      return metadataAt(folder, retries - 1);
+    }
+    throw fail('直播说明文件尚未完整或已损坏，请核对；没有另建编号');
+  }
   if (value?.version !== 1 || typeof value.libraryId !== 'string' || !ID.test(value.libraryId)
     || typeof value.name !== 'string' || !value.name.trim() || value.name.length > 80
     || value.resultPath !== DIRECTORY || !HEX.test(value.coordinationId ?? '')) throw fail('直播说明文件格式或结果目录无效，请核对；没有覆盖原记录');
@@ -77,11 +85,12 @@ async function writeNewMetadata(/** @type {string} */ folder, /** @type {FolderM
     throw error;
   }
 }
-async function oldLibrary(/** @type {string} */ folder) {
+async function oldLibrary(/** @type {string} */ folder, independent = false) {
   const matches = [];
   for (const library of readPrefs().sharedMediaLibraries) {
     const root = await realpath(library.root).catch(() => null);
     if (root && inside(root, folder)) {
+      if (independent && root !== folder) continue;
       if (library.managedFolder) throw fail('这场直播的说明文件已丢失，请恢复或核对原说明；没有降级旧库或生成新编号');
       matches.push({ ...library, root });
     }
@@ -98,11 +107,11 @@ function register(/** @type {FolderManifest} */ metadata, /** @type {string} */ 
   });
   return library;
 }
-/** @param {{ folder?: unknown, initialize?: boolean }} input @param {Dependencies} [dependencies] @returns {Promise<LiveFolder>} */
-export async function inspectLiveFolder({ folder: requested, initialize = false }, { coordinate, openFile = open } = {}) {
+/** @param {{ folder?: unknown, initialize?: boolean, independent?: boolean }} input @param {Dependencies} [dependencies] @returns {Promise<LiveFolder>} */
+export async function inspectLiveFolder({ folder: requested, initialize = false, independent = false }, { coordinate, openFile = open } = {}) {
   const folder = await folderAt(requested), name = basename(folder).slice(0, 80) || '直播';
-  let metadata = await metadataAt(folder);
-  const legacy = !metadata ? await oldLibrary(folder) : null;
+  let metadata = await metadataAt(folder, initialize ? 25 : 0);
+  const legacy = !metadata ? await oldLibrary(folder, initialize && independent) : null;
   const previewLibrary = legacy ?? { id: metadata?.libraryId ?? 'uninitialized-live-folder', name: metadata?.name ?? name, root: folder };
   const listing = await browseSharedLibraryFolder(previewLibrary, folder);
   if (!listing.videos.length) throw fail('此文件夹没有可打开的视频，请选择直接存放原视频的直播文件夹');
@@ -163,6 +172,7 @@ async function openPersonal(/** @type {OpenInput} */ input, /** @type {Dependenc
   const onIdentityProgress = (/** @type {import('../../src/shared-media-reference.mjs').IdentityProgress} */value) => dependencies.progress?.({ stage: 'identifying-video', ...value });
   dependencies.progress?.({ stage: 'finding-project' });
   const matches = []; let replaced = false;
+  const managedLibraries = new Set(readPrefs().sharedMediaLibraries.filter(library => library.managedFolder).map(library => library.id));
   const seenRoots = new Set();
   const candidates = [];
   for (const entry of (await readState()).recent) {
@@ -190,13 +200,15 @@ async function openPersonal(/** @type {OpenInput} */ input, /** @type {Dependenc
     return false;
   };
   for (const recent of candidates) {
-    // A structure draft is a child of the live project, not another live workspace.
-    // Reopen the parent; its individual edits remain available through Edit copy.
-    if ((await stat(join(recent.path, '.film/structure-draft.json')).catch(() => null))?.isFile()) continue;
+    // Child drafts and the publisher's private cache staging are not personal live workspaces.
+    const internal = await Promise.all(['structure-draft.json', 'scoped-live-publication-stage.json']
+      .map(file => stat(join(recent.path, '.film', file)).catch(() => null)));
+    if (internal.some(info => info?.isFile())) continue;
     if (!(await stat(join(recent.path, 'film.html')).catch(() => null))?.isFile()) continue;
     for (const [asset, source] of Object.entries((await sharedMediaManifest(recent.path)).items)) {
       const sameLibraryPath = source.libraryId === live.library.id && source.relativePath === video.path;
       const sameBasename = basename(String(source.relativePath ?? '')) === basename(video.path);
+      if (!sameLibraryPath && (live.library.managedFolder || managedLibraries.has(source.libraryId))) continue;
       if (!sameLibraryPath && !(sameBasename && source.size === video.size)) continue;
       if (sameLibraryPath && (source.size !== video.size || Math.abs(source.mtimeMs - video.mtimeMs) > 2000)) { replaced = true; continue; }
       if (!sameLibraryPath && source.size !== video.size) continue;

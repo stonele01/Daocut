@@ -8,6 +8,29 @@ const item = { firstCue: 0, lastCue: 1, subject: { kind: 'self', evidence: [0] }
 
 const compact = candidates => ({ schema: 'complete-speech-v1', candidates, issues: [] });
 
+test('a matching, evidenced attribution accidentally repeated in tags stays in subject only', async () => {
+  for (const kind of ['self', 'other', 'comparison', 'unknown']) {
+    const candidate = { firstCue: 0, lastCue: 1, tags: ['卖点', kind], subject: { kind, evidence: [0] } };
+    const before = structuredClone(candidate);
+    const result = await analyzeTextStructure({ ...input(), client: async () => compact([candidate]) });
+    assert.deepEqual(result.candidates[0].tags, ['卖点']);
+    assert.deepEqual(result.candidates[0].details.composition.subject, candidate.subject);
+    assert.deepEqual(candidate, before);
+  }
+  for (const [tags, subject] of [
+    [['卖点', 'comparison'], undefined],
+    [['卖点', 'comparison'], { kind: 'other', evidence: [0] }],
+    [['卖点', 'comparison'], { kind: 'comparison', evidence: [] }],
+    [['卖点', 'comparison'], { kind: 'comparison', evidence: [2] }],
+    [['卖点', 'unknown'], { kind: 'unknown', evidence: [] }],
+    [['卖点', 'comparison', 'unrelated'], { kind: 'comparison', evidence: [0] }],
+    [['卖点', 'unrelated'], { kind: 'unrelated', evidence: [0] }],
+  ]) {
+    const candidate = { firstCue: 0, lastCue: 1, tags, subject };
+    await assert.rejects(analyzeTextStructure({ ...input(), client: async () => compact([candidate]) }), { code: 'MODEL_CONSTRAINT' });
+  }
+});
+
 test('unclassified complete speech is preserved for review and survives saved-output revalidation', async () => {
   const result = await analyzeTextStructure({ ...input(), client: async () => compact([{ firstCue: 0, lastCue: 1, tags: [], subject: { kind: 'self', evidence: [0] } }]) });
   const candidate = result.candidates[0];
@@ -140,7 +163,7 @@ test('sentence-sized material stays separate while a dependent phrase retains on
   ];
   const before = structuredClone(cues);
   const result = await analyzeTextStructure({ ...input(), cues, rangeEndMs: 10000, client: async request => {
-    assert.match(request.system, /一句能独立听懂就单独切成短句/);
+    assert.match(request.system, /一句能独立理解就单独保留/);
     assert.match(request.system, /价格对比/);
     assert.deepEqual(JSON.parse(request.input).cues, cues.map((cue, index) => ({ ...cue, index })));
     return compact([

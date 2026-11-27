@@ -39,7 +39,7 @@ async function setup(t) {
   await writeFile(join(root, 'film.html'), 'untouched film fixture');
   await writeProductAnalysis(root, { version: 1, sources: [{ id: 's', assetPath: 'assets/a.mp4', durationMs: 100000 }], products: [{ id: 'a', name: '商品甲', sourceIds: ['s'] }], intervals: [{ id: 'a1', sourceId: 's', productId: 'a', startMs: 10000, endMs: 18000 }], candidates: [] }, probe);
   const allCues = [{ startMs: 500, endMs: 1000, text: '选中范围之外' }, ...cues];
-  return { root, options: { modelIdentity: 'isolated-window-mock-v1', readTranscript: async () => ({ cues: allCues }), probeSource: probe, structureWindowPolicy: policy } };
+  return { root, options: { modelIdentity: 'isolated-window-mock-v1', readTranscript: async () => ({ cues: allCues }), probeSource: probe, structureWindowPolicy: policy, structureWindowConcurrency: 1 } };
 }
 const modelOutput = input => ({ candidates: JSON.parse(input).cues.flatMap((cue, i) => [
   { firstCue: i, lastCue: i, tags: ['卖点'], details },
@@ -251,7 +251,7 @@ test('a terminated process leaves completed windows reusable and pending windows
     import {Readable} from 'node:stream';
     process.on('message', async data => {
       let calls = 0;
-      const route = createLiveAnalysis({modelIdentity:'isolated-window-mock-v1', structureWindowPolicy:data.policy, probeSource:async()=>({duration:100}), readTranscript:async()=>({cues:data.cues}), modelClient:async({input})=>{
+      const route = createLiveAnalysis({modelIdentity:'isolated-window-mock-v1', structureWindowPolicy:data.policy, structureWindowConcurrency:1, probeSource:async()=>({duration:100}), readTranscript:async()=>({cues:data.cues}), modelClient:async({input})=>{
         calls++; process.send({window:calls});
         if(calls===2) await new Promise(()=>{});
         return {candidates:JSON.parse(input).cues.map((cue,i)=>({firstCue:i,lastCue:i,tags:['卖点'],details:data.details})),issues:[]};
@@ -450,4 +450,46 @@ test('output-limit diagnosis survives reopen, retains partial text and reads old
   assert.deepEqual(window.previousReceipts, [receipt], 'an explicitly approved retry retains the prior paid receipt');
   assert.equal(window.receipt.rawText, '{"candidates":[');
   assert.equal(calls, 2, 'only the explicit retry submits one additional request');
+});
+
+test('0.2.94 four-window concurrency: a failure dispatches no new window, in-flight windows are saved, reopen sends nothing, retry reuses completed windows', async t => {
+  const c = await setup(t);
+  // One cue per window -> 7 windows, more than the 4 concurrent workers.
+  const onePerWindow = { maxInputBytes: Buffer.byteLength(TEXT_STRUCTURE_PROMPT) + 1000, contextCues: 0 };
+  const windows = textStructureWindows({ ...args, ...onePerWindow });
+  assert.ok(windows.length >= 6, `fixture needs more windows than workers: ${windows.length}`);
+  const options = { ...c.options, structureWindowPolicy: onePerWindow, structureWindowConcurrency: 4 };
+  const calls = [];
+  let fail = true, inFlight = 0, maxInFlight = 0;
+  const modelClient = async ({ input }) => {
+    const first = Number(JSON.parse(input).cues[0].text.slice(0, 1)); calls.push(first);
+    inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      if (fail && first === windows[0].firstCue) throw Object.assign(Error('mock window failure'), { code: 'MODEL_TIMEOUT' });
+      await new Promise(resolve => setTimeout(resolve, 40));
+      return modelOutput(input);
+    } finally { inFlight--; }
+  };
+  let route = createLiveAnalysis({ ...options, modelClient });
+  await request(route, c.root, 'POST');
+  const failed = await finish(route, c.root);
+  assert.equal(failed.analysis.status, 'failed');
+  assert.ok(maxInFlight <= 4, `at most 4 windows in flight (saw ${maxInFlight})`);
+  assert.ok(calls.length <= 4, `windows after the failure are never dispatched (calls=${JSON.stringify(calls)})`);
+  const firstRun = [...calls];
+  assert.equal(failed.analysis.progress.completedWindows, firstRun.length - 1, 'in-flight windows that finished are kept as complete');
+  assert.equal((await readProductAnalysis(c.root)).analysis.candidates.length, 0, 'partial windows are not published');
+  fail = false;
+  route = createLiveAnalysis({ ...options, modelClient });
+  await request(route, c.root); await request(route, c.root);
+  assert.equal(calls.length, firstRun.length, 'GET/reopen never retries');
+  await request(route, c.root, 'POST');
+  const done = await finish(route, c.root);
+  assert.equal(done.analysis.status, 'complete');
+  assert.equal(done.analysis.progress.resumedWindows, firstRun.length - 1);
+  const retried = calls.slice(firstRun.length);
+  for (const finishedWindow of firstRun.filter(first => first !== windows[0].firstCue)) {
+    assert.equal(retried.includes(finishedWindow), false, `completed window ${finishedWindow} is not billed again`);
+  }
+  assert.equal(retried.length, windows.length - (firstRun.length - 1), 'retry requests only the failed and never-dispatched windows');
 });

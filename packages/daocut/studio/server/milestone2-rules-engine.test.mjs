@@ -237,7 +237,9 @@ test('2.4 shearling coat overlapping audio auto-dedups cleanly before audit whil
   });
   assert.equal(fullDedup.plans.length, 1);
   assert.equal(fullDedup.plans[0].audioDeduped, true);
-  assert.equal(fullDedup.plans[0].clips.filter(c => c.startMs === 12000).length, 1, 'contained audio only plays once');
+  // v12 merges contiguous zero-gap clips, so check coverage instead of clip boundaries: 12–22s is heard exactly once.
+  assert.equal(fullDedup.plans[0].clips.filter(c => c.startMs < 22000 && c.endMs > 12000).length, 1, 'contained audio only plays once');
+  assert.ok(fullDedup.plans[0].clips.some(c => (c.candidateIds ?? [c.candidateId]).includes('coat-short') || (c.candidateIds ?? [c.candidateId]).includes('coat-long')));
 
   // Original candidates remain intact for another version using cLong directly!
   assert.equal(cShort.startMs, 12000);
@@ -254,7 +256,10 @@ test('2.4 shearling coat overlapping audio auto-dedups cleanly before audit whil
   });
   assert.equal(partialDedup.plans.length, 1);
   assert.equal(partialDedup.plans[0].audioDeduped, true);
-  const trimmedClip = partialDedup.plans[0].clips.find(c => c.candidateId === 'coat-partial');
-  assert.equal(trimmedClip.startMs, 34000, 'overlapped cue 2 trimmed off later clip');
+  const partialClips = partialDedup.plans[0].clips;
+  const trimmedClip = partialClips.find(c => (c.candidateIds ?? [c.candidateId]).includes('coat-partial'));
+  assert.ok(trimmedClip, 'trimmed coat-partial stays in the plan (possibly merged with its contiguous predecessor)');
   assert.equal(trimmedClip.audioTrimmed, true);
+  assert.equal(partialClips.filter(c => c.startMs < 34000 && c.endMs > 22000).length, 1, 'overlapped cue 2 trimmed off later clip and heard once');
+  assert.equal(partialClips.reduce((sum, c) => sum + c.endMs - c.startMs, 0), 12000 + 32000 + 8000, 'no duplicated audio after trimming');
 });

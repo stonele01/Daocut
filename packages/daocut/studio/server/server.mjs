@@ -475,7 +475,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
     if (parts[0] === 'shared-media') {
       if (parts[1] === 'live-folder' && parts.length === 2 && req.method === 'POST') {
         const body = await readJson(req);
-        return json(res, 200, await inspectLiveFolder({ folder: body?.folder, initialize: body?.initialize === true }, { coordinate: sharedAnalysis?.coordinate }));
+        return json(res, 200, await inspectLiveFolder({ folder: body?.folder, initialize: body?.initialize === true, independent: body?.independent === true }, { coordinate: sharedAnalysis?.coordinate }));
       }
       if (parts[1] === 'live-project' && parts.length === 2 && req.method === 'POST') {
         const body = await readJson(req);

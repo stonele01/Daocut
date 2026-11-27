@@ -1,5 +1,4 @@
-/** Open personal projects from existing shared AI artifacts only.
- * Reopen retries are limited to newly-recorded, unchanged empty projects. */
+/** Open personal projects from existing shared AI artifacts only. */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeAtomic } from './atomic.mjs';
@@ -35,6 +34,14 @@ async function privateFiles(root) {
   return Promise.all([...['film.html', '.film/source-takes.json'].map(read), structureDraftPrivateState(root)]);
 }
 const changeError = () => new HttpError(409, '工程已有个人修改，保留当前内容，请在已有分析记录中核对采用');
+function scopedReport(report, cache) {
+  report.status = 'ready';
+  report.imported.discovery = cache.coverage.intervals;
+  report.imported.analysis = cache.coverage.candidates;
+  report.scopedCache = cache.coverage;
+  if (cache.warning) report.warnings.push(cache.warning);
+  return report;
+}
 
 export function openNewSharedProject(root, input, dependencies) {
   const pending = openings.get(root);
@@ -63,10 +70,16 @@ export function resumeSharedAnalyses(root, sourceId, publication) {
     const unchanged = async () => {
       if (sharedHash((await readProductAnalysis(root)).analysis) !== sharedHash(expected) || sharedHash(await privateFiles(root)) !== sharedHash(privateBefore)) throw changeError();
     };
+    const report = { readerRevision: 3, status: 'ready', imported: { transcription: 0, discovery: 0, analysis: 0 }, warnings: [], requestCount: 0, skippedRecords: 0, failedRecords: 0 };
+    const scoped = await publication.restoreScopedLiveCache?.(root, sourceId, expected, unchanged);
+    if (scoped) {
+      scopedReport(report, scoped);
+      await writeAtomic(fileFor(root), `${JSON.stringify({ version: 1, sourceId, sharedRead: report })}\n`);
+      return report;
+    }
     const { results } = await publication.catalog(root, sourceId, { verifyCounts: false });
     const preferred = await publication.preferredResults?.(root, sourceId) ?? new Set();
     await unchanged();
-    const report = { readerRevision: 3, status: 'ready', imported: { transcription: 0, discovery: 0, analysis: 0 }, warnings: [], requestCount: 0, skippedRecords: 0, failedRecords: 0 };
     let live;
     try { live = JSON.parse(await readFile(join(root, '.film/live-analysis', `${sharedHash(sourceId)}.json`), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -121,7 +134,7 @@ export function resumeSharedAnalyses(root, sourceId, publication) {
   openings.set(root, { kind: 'resume', sourceId, work, progress });
   return work;
 }
-/** Only new empty records with an unchanged private baseline may be retried on an ordinary reopen. */
+/** Retry an unchanged empty project or check for an additive extension to its scoped baseline. */
 export function refreshEmptySharedProject(root, dependencies) {
   const pending = openings.get(root);
   if (pending) {
@@ -130,6 +143,23 @@ export function refreshEmptySharedProject(root, dependencies) {
   }
   const work = (async () => {
     const report = await readSharedProjectOpen(root);
+    if (report?.status === 'ready' && report.scopedCache) {
+      const { sourceId } = JSON.parse(await readFile(fileFor(root), 'utf8'));
+      const { analysis } = await readProductAnalysis(root), privateBefore = await privateFiles(root);
+      const unchanged = async () => {
+        if (sharedHash((await readProductAnalysis(root)).analysis) !== sharedHash(analysis) || sharedHash(await privateFiles(root)) !== sharedHash(privateBefore)) throw changeError();
+      };
+      try {
+        const cache = await dependencies.publication.restoreScopedLiveCache?.(root, sourceId, analysis, unchanged);
+        if (!cache) return report;
+        const next = scopedReport({ ...report, imported: { ...report.imported }, warnings: [] }, cache);
+        if (sharedHash(next) !== sharedHash(report)) await writeAtomic(fileFor(root), `${JSON.stringify({ version: 1, sourceId, sharedRead: next })}\n`);
+        return next;
+      } catch (error) {
+        if (error.status !== 409) throw error;
+        return { ...report, warnings: [...new Set([...report.warnings, error.message])] };
+      }
+    }
     if (report?.status !== 'empty') return report;
     const saved = JSON.parse(await readFile(fileFor(root), 'utf8'));
     const baseline = saved.emptyBaseline;
@@ -168,6 +198,11 @@ async function open(root, { assetPath, sourceId, expectedAnalysis, expectedPriva
     const source = expected.sources.find(item => item.id === sourceId);
     if (!source || !Number.isFinite(source.durationMs) || source.durationMs <= 0) throw new HttpError(409, '视频时长未准备好，尚未查找共享结果');
     await persist();
+    const scoped = await publication.restoreScopedLiveCache?.(root, sourceId, expected, unchanged);
+    if (scoped) {
+      scopedReport(report, scoped);
+      return persist();
+    }
     const { results } = await publication.catalog(root, sourceId);
     await unchanged();
     if (!results.length) { report.status = 'empty'; return persist(); }

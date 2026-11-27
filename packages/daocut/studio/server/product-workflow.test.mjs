@@ -10,7 +10,7 @@ import { readProductTranscript } from './product-transcription.mjs';
 import { TEXT_STRUCTURE_PROMPT } from './text-structure.mjs';
 import { readSourceTakes, SOURCE_TAKES_FILE } from './source-takes.mjs';
 
-const base = resolve('../../.tmp/desktop-live-services-20261104/backend');
+const base = resolve(import.meta.dirname, '../../../../.tmp/desktop-live-services-20261104/backend');
 const probe = async () => ({ duration: 20 });
 const details = { subtypes: [], reason: '模拟连续原话', evidence: ['ASR'], context: '', repetition: '', review: [] };
 async function fixture(t, options = {}) {
@@ -32,7 +32,7 @@ async function fixture(t, options = {}) {
       : options.twoProducts ? { products: [{ key: 'p', name: '模拟商品', variant: '', aliases: [], evidence: [0] }, { key: 'q', name: '第二个商品', variant: '', aliases: [], evidence: [2] }], ranges: [{ key: 'p', firstCue: 0, lastCue: 1, kind: 'lecture', reason: '第一个品', evidence: [0] }, { key: 'q', firstCue: 2, lastCue: 4, kind: 'lecture', reason: '第二个品', evidence: [2] }], issues: [] }
       : { products: [{ key: 'p', name: '模拟商品', variant: '', aliases: [], evidence: [0] }], ranges: [{ key: 'p', firstCue: 0, lastCue: 4, kind: 'lecture', reason: '完整讲解', evidence: [0, 4] }], issues: [] };
   };
-  const liveOptions = { transcribe: async () => { asr++; if (asrFailure) throw asrFailure; transcript = { cues, words: [] }; return transcript; }, modelClient, modelIdentity: () => service.text, readTranscript, probeSource: probe, ...(options.structureWindowPolicy ? { structureWindowPolicy: options.structureWindowPolicy } : {}) };
+  const liveOptions = { transcribe: async () => { asr++; if (asrFailure) throw asrFailure; transcript = { cues, words: [] }; return transcript; }, modelClient, modelIdentity: () => service.text, readTranscript, probeSource: probe, structureWindowConcurrency: 1, ...(options.structureWindowPolicy ? { structureWindowPolicy: options.structureWindowPolicy } : {}) };
   const discoveryOptions = { modelClient, modelIdentity: () => service.text, readTranscript, probeSource: probe };
   const live = createLiveAnalysis(liveOptions), discovery = createProductDiscovery(discoveryOptions);
   const make = (overrides = {}) => createProductWorkflow({ liveAnalysis: createLiveAnalysis(liveOptions), discovery: createProductDiscovery(discoveryOptions), analysisServices: async () => service, readTranscript, probeSource: probe, ...overrides });

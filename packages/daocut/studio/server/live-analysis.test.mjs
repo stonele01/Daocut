@@ -234,7 +234,8 @@ test('model error diagnostics persist only allowlisted information', async () =>
   for (const [code, expected] of [['MODEL_TIMEOUT', '模型请求超时'], ['MODEL_HTTP', '模型服务返回 HTTP 错误 429'], ['MODEL_INCOMPLETE', '模型响应未完成或达到输出上限'], ['MODEL_INVALID_JSON', '模型输出 JSON 无效'], ['MODEL_INPUT_CHANGED', '本地授权输入已变化或不可读取'], ['MODEL_CONSTRAINT', '模型结果违反格式或来源约束']]) {
     const root = await setup();
     try {
-      const route = createLiveAnalysis({ readTranscript: async () => transcript, modelClient: async () => { throw Object.assign(Error('synthetic-private'), { code, httpStatus: 429 }); } });
+      // Diagnostics only: disable the 429/503 backoff here (covered separately) so the persisted message is checked directly.
+      const route = createLiveAnalysis({ readTranscript: async () => transcript, rateLimitBackoff: { maxRetries: 0 }, modelClient: async () => { throw Object.assign(Error('synthetic-private'), { code, httpStatus: 429 }); } });
       await request(route, root, 'POST', 'live-analysis/analyze', { sourceId: 's', confirmed: true });
       const state = await finished(route, root, 'analysis');
       assert.equal(state.analysis.error, expected);
@@ -360,5 +361,56 @@ test('live-analysis?segments=0 omits transcription segments while keeping segmen
     assert.deepEqual(body.transcription.segments, []);
     assert.equal(body.transcription.segmentCount, 1);
     assert.equal(body.transcription.status, 'complete');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('a saved visual payoff reaches the structure baseline without adopting unrelated candidate edits', async () => {
+  const root = await setup();
+  try {
+    const clipTranscript = { cues: [{ text: '看这个型，质量很好。', startMs: 100, endMs: 2000 }] };
+    const route = createLiveAnalysis({ probeSource: probe, readTranscript: async () => clipTranscript,
+      modelClient: async () => ({ candidates: [candidate], issues: [] }) });
+    await route.startAnalysis(root, { sourceId: 's', productId: 'p', intervalId: 'i' });
+    await route.wait(root, 's', 'p', 'i');
+    const baseline = await route.exportShared(root, 's', 'i');
+    const { analysis } = await readProductAnalysis(root);
+    const saved = analysis.candidates[0];
+    const payoff = { baseEndMs: saved.endMs, extendedEndMs: saved.endMs + 1300, extensionMs: 1300, source: 'deepseek-flash' };
+    saved.endMs = payoff.extendedEndMs;
+    saved.details.granularity ??= {};
+    saved.details.granularity.visualPayoff = payoff;
+    if (saved.details.composition) Object.assign(saved.details.composition, { actionProtected: true, visualPayoffExtended: true });
+    await writeProductAnalysis(root, analysis, probe);
+
+    const path = resolve(root, '.film/live-analysis', `${createHash('sha256').update('s').digest('hex')}.json`);
+    const journal = JSON.parse(await readFile(path, 'utf8'));
+    const entry = journal.analyses.i;
+    entry.lightVisualTags = { status: 'complete', tags: { [saved.id]: { visualPayoffExtended: true } } };
+    await writeFile(path, JSON.stringify(journal));
+    assert.deepEqual(await route.exportShared(root, 's', 'i'), baseline);
+
+    const verified = structuredClone(saved);
+    saved.details.reason = '用户自定义的候选说明';
+    saved.details.granularity.visualPayoff.reason = '用户自定义的延展依据';
+    await writeProductAnalysis(root, analysis, probe);
+    assert.deepEqual(await route.exportShared(root, 's', 'i'), baseline);
+
+    journal.attempts[entry.attemptId].visualPayoffCandidates = [verified];
+    await writeFile(path, JSON.stringify(journal));
+    const exported = (await route.exportShared(root, 's', 'i')).candidates[0];
+    assert.deepEqual(exported.details, verified.details);
+    const target = await setup();
+    try {
+      const shortScope = { ...fixture.intervals[0], endMs: 2500, lectureOnly: true, intervalId: 'i' };
+      await writeProductAnalysis(target, { ...structuredClone(fixture), intervals: [{ ...fixture.intervals[0], endMs: shortScope.endMs }] }, probe);
+      await assert.rejects(route.importShared(target, 's', shortScope, await route.exportShared(root, 's', 'i'), { sha256: 'a'.repeat(64) }), /视觉延长无法/);
+      assert.deepEqual((await readProductAnalysis(target)).analysis.candidates, []);
+      await writeProductAnalysis(target, structuredClone(fixture), probe);
+      const fullScope = { ...shortScope, endMs: fixture.intervals[0].endMs };
+      await route.importShared(target, 's', fullScope, await route.exportShared(root, 's', 'i'), { sha256: 'a'.repeat(64) });
+      const imported = (await readProductAnalysis(target)).analysis.candidates[0];
+      assert.equal(imported.endMs, payoff.extendedEndMs);
+      assert.deepEqual(imported.details.granularity.visualPayoff, verified.details.granularity.visualPayoff);
+    } finally { await rm(target, { recursive: true, force: true }); }
   } finally { await rm(root, { recursive: true, force: true }); }
 });

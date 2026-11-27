@@ -78,6 +78,26 @@ test('selecting a new live folder only describes initialization and never writes
   assert.equal(readPrefs().sharedMediaLibraries.length, 0);
 });
 
+test('initialization joins a manifest write already in progress', async () => {
+  const { inspectLiveFolder } = await api();
+  const handle = await import('node:fs/promises');
+  const input = { folder, initialize: true };
+  let signal, release;
+  const opened = new Promise(resolve => { signal = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  const writer = inspectLiveFolder(input, { coordinate, openFile: async (...args) => {
+    const file = await handle.open(...args);
+    signal();
+    await resume;
+    return file;
+  } });
+  await opened;
+  const reader = inspectLiveFolder(input, { coordinate });
+  setTimeout(release, 75);
+  const [a, b] = await Promise.all([writer, reader]);
+  assert.equal(a.library.id, b.library.id);
+});
+
 test('explicit initialization races settle on one persistent ID and preserve source bytes', async () => {
   const { inspectLiveFolder } = await api();
   const input = { folder, initialize: true };
@@ -170,6 +190,32 @@ test('reopening a live video continues the private project without reimporting o
   const second = await openLiveProject({ folder, videoPath: live.videos[0].path, requestId: 'open-second-002' }, { coordinate, initialize });
   assert.equal(second.status, 'opened'); assert.equal(second.reused, true); assert.equal(second.project.id, first.project.id);
   assert.equal(imports, 1); assert.equal(await readFile(film, 'utf8'), 'private edited film');
+});
+
+test('explicit nested initialization creates an independent library and does not reopen an identical parent video', async () => {
+  const { inspectLiveFolder, openLiveProject } = await api();
+  const parent = await inspectLiveFolder({ folder, initialize: true }, { coordinate });
+  const videoPath = parent.videos[0].path;
+  const prior = await openLiveProject({ folder, videoPath, requestId: 'nested-parent-001' }, { coordinate });
+  await writeFile(join(prior.project.path, 'film.html'), 'private parent edit');
+  const nested = join(folder, '独立整场');
+  await mkdir(nested);
+  await writeFile(join(nested, videoPath), await readFile(join(folder, videoPath)));
+  await assert.rejects(inspectLiveFolder({ folder: nested, initialize: true }, { coordinate }), /说明文件/);
+  const child = await inspectLiveFolder({ folder: nested, initialize: true, independent: true }, { coordinate });
+  assert.notEqual(child.library.id, parent.library.id);
+  assert.equal(child.resultRoot, join(child.library.root, '.daocut-shared'));
+  assert.equal((await inspectLiveFolder({ folder: nested }, { coordinate })).library.id, child.library.id);
+  await assert.rejects(openLiveProject({ folder: nested, videoPath, projectId: prior.project.id, requestId: 'nested-unrelated-002' }, { coordinate }), /工程|匹配/);
+  const fresh = await openLiveProject({ folder: nested, videoPath, requestId: 'nested-independent-003' }, { coordinate });
+  assert.equal(fresh.reused, false);
+  assert.notEqual(fresh.project.id, prior.project.id);
+  assert.equal(fresh.source.libraryId, child.library.id);
+  const stage = await openLiveProject({ folder: nested, videoPath, createNew: true, requestId: 'nested-staging-004' }, { coordinate });
+  await writeFile(join(stage.project.path, '.film', 'scoped-live-publication-stage.json'), '{}');
+  assert.equal((await openLiveProject({ folder: nested, videoPath, requestId: 'nested-reopen-004' }, { coordinate })).project.id, fresh.project.id);
+  assert.equal(await readFile(join(prior.project.path, 'film.html'), 'utf8'), 'private parent edit');
+  assert.equal((await inspectLiveFolder({ folder }, { coordinate })).library.id, parent.library.id);
 });
 
 test('reopening delegates an empty-project refresh without rerunning initialization', async () => {

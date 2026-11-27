@@ -327,10 +327,10 @@ export function enumerateStructureCompositions(input, { cursor = null, limit = 5
 }
 
 export const SIBLING_SUFFICIENT_CANDIDATES = 20;
-export const SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL = 0.20;
-export const SIBLING_MAX_POST_HOOK_OVERLAP_SHORT = 0.30;
+export const SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL = 0.75;
+export const SIBLING_MAX_POST_HOOK_OVERLAP_SHORT = 0.75;
 export const SIBLING_EXEMPT_PRICE_ANCHOR_MAX_MS = 3000;
-export const SIBLING_COOLDOWN_ROLES = Object.freeze(['core', 'pain', 'trust', 'purchase']);
+export const SIBLING_COOLDOWN_ROLES = Object.freeze(['purchase']);
 
 function mergedSourceIntervals(ids, candidatesById) {
   const bySource = new Map();
@@ -473,17 +473,11 @@ export function buildSiblingExclusionPool({
     : null;
   const exemptPriceAnchorId = chosenPriceAnchor ? chosenPriceAnchor.candidateId : null;
 
-  // Tail closing purchase scarcity check: count distinct non-twin tail `purchase` clusters
-  // occurring at or after median core endMs. Only when fewer than 3 exist, exempt 1 short (<=2.6s)
-  // host closing purchase anchor so every variant still closes with a crisp CTA.
+  // Closing purchase scarcity check: count distinct non-twin eligible host `purchase` clusters.
+  // Only when fewer than 3 exist, exempt 1 short (<=2.6s) host closing purchase anchor
+  // so every variant can close with a crisp CTA without violating chronological flexibility.
   const allEligiblePurchases = (eligibleItems ?? []).filter(item => item && item.candidateId !== openingId && item?.review?.roles?.includes('purchase'));
-  const coreEndList = (eligibleItems ?? [])
-    .filter(item => item?.review?.roles?.includes('core') && Number.isFinite(item.endMs))
-    .map(item => item.endMs)
-    .sort((a, b) => a - b);
-  const medianCoreEndMs = coreEndList.length ? coreEndList[Math.floor(coreEndList.length / 2)] : 0;
-  const tailRawPurchases = allEligiblePurchases.filter(item => !Number.isFinite(item.endMs) || item.endMs >= medianCoreEndMs);
-  const tailPurchasesForCluster = tailRawPurchases;
+  const tailPurchasesForCluster = allEligiblePurchases;
   /** @type {typeof tailPurchasesForCluster} */
   const distinctTailPurchases = [];
   for (const cand of tailPurchasesForCluster) {
@@ -565,91 +559,22 @@ export function buildSiblingExclusionPool({
   }
 
   const sufficientCandidates = eligibleCount >= SIBLING_SUFFICIENT_CANDIDATES;
-  let excludedSet = new Set();
-  const blockedWithDeps = () => new Set([...excludedSet, ...computeDependentExcluded(excludedSet, eligibleItems, openingId)]);
-  const hasReachable = (blocked, pred) => (eligibleItems ?? []).some(
-    item => item.candidateId !== openingId && !blocked.has(item.candidateId) && pred(item),
-  );
-
-  if (sufficientCandidates && siblings.length > 0 && usedBodyOrder.length > 0) {
-    excludedSet = new Set(usedBodyOrder);
-    let blocked = blockedWithDeps();
-
-    // Preserve closing purchase reachability against both direct exclusion and `requires` closure.
-    const isPurchase = (item) => item?.review?.roles?.includes('purchase');
-    const hasEligiblePurchase = (eligibleItems ?? []).some(item => item.candidateId !== openingId && isPurchase(item));
-    if (hasEligiblePurchase && !hasReachable(blocked, isPurchase)) {
-      for (const item of (eligibleItems ?? []).filter(item => item.candidateId !== openingId && isPurchase(item))) {
-        unexcludeWithRequires(item.candidateId, excludedSet, eligibleById);
-      }
-      blocked = blockedWithDeps();
-    }
-
-    // Preserve primary-plus-secondary feasibility if no reachable primary core remains while bucket.primary < 2.
-    const isPrimaryCore = (item) => item?.review?.roles?.includes('core') && coreTiers?.get(item.candidateId) === 'primary';
-    if (coreTiers && (!fissionBucket || fissionBucket.primary < 2)) {
-      const hasEligiblePrimary = (eligibleItems ?? []).some(item => item.candidateId !== openingId && isPrimaryCore(item));
-      if (hasEligiblePrimary && !hasReachable(blocked, isPrimaryCore)) {
-        for (const item of (eligibleItems ?? []).filter(item => item.candidateId !== openingId && isPrimaryCore(item))) {
-          unexcludeWithRequires(item.candidateId, excludedSet, eligibleById);
-        }
-        blocked = blockedWithDeps();
-      }
-    }
-
-    // Never leave zero reachable eligible core candidates after `requires` closure.
-    const isCore = (item) => item?.review?.roles?.includes('core');
-    const hasEligibleCore = (eligibleItems ?? []).some(item => item.candidateId !== openingId && isCore(item));
-    if (hasEligibleCore && !hasReachable(blocked, isCore)) {
-      for (const item of (eligibleItems ?? []).filter(item => item.candidateId !== openingId && isCore(item))) {
-        unexcludeWithRequires(item.candidateId, excludedSet, eligibleById);
-      }
-      blocked = blockedWithDeps();
-    }
-
-    // Preserve current price reachability against both direct exclusion and `requires` closure.
-    if (currentPriceAnchors.length > 0 && !currentPriceAnchors.some(item => !blocked.has(item.candidateId))) {
-      const keepAnchor = currentPriceAnchors.slice().sort((a, b) => (a.endMs - a.startMs) - (b.endMs - b.startMs))[0];
-      if (keepAnchor) {
-        unexcludeWithRequires(keepAnchor.candidateId, excludedSet, eligibleById);
-        blocked = blockedWithDeps();
-      }
-    }
-
-    // Release oldest non-closing cooled units only if remaining reachable duration cannot reach minimum short plan (18s).
-    const measureRemainingMs = (blk) => mergedSourceIntervals(
-      (eligibleItems ?? []).filter(item => !blk.has(item.candidateId)).map(item => item.candidateId),
-      candidatesById,
-    ).totalDurationMs;
-    if (measureRemainingMs(blocked) < 18000) {
-      for (const id of usedBodyOrder) {
-        if (measureRemainingMs(blocked) >= 22000) break;
-        if (!excludedSet.has(id) || usedClosingSeen.has(id)) continue;
-        const item = eligibleById.get(id);
-        if (!item || item.review?.roles?.includes('purchase')) continue;
-        unexcludeWithRequires(id, excludedSet, eligibleById);
-        blocked = blockedWithDeps();
-      }
-    }
-  }
-
-  const dependentExcludedSet = computeDependentExcluded(excludedSet, eligibleItems, openingId);
-  const finalBlocked = new Set([...excludedSet, ...dependentExcludedSet]);
+  // Abolished `core` / `pain` / `trust` cooldown exclusion: sibling variants share 1-2 core selling points
+  // and differentiate via secondary selling-point additions/removals, independent reordering, optional intro, and closing CTA rotation.
+  const excludedIds = [];
+  const dependentExcludedIds = [];
   const unusedPurchaseIds = (eligibleItems ?? [])
     .filter(item => item.candidateId !== openingId
       && item?.review?.roles?.includes('purchase')
       && !usedClosingSeen.has(item.candidateId)
-      && !usedBodySeen.has(item.candidateId)
-      && !finalBlocked.has(item.candidateId))
+      && !usedBodySeen.has(item.candidateId))
     .map(item => item.candidateId);
 
-  const excludedIds = [...excludedSet];
-  const dependentExcludedIds = [...dependentExcludedSet];
   return {
     openingId,
     siblingCount: siblings.length,
     eligibleCount,
-    physicalExclusionActive: sufficientCandidates && siblings.length > 0 && excludedIds.length > 0,
+    physicalExclusionActive: false,
     excludedIds,
     dependentExcludedIds,
     exemptPriceAnchorId,
@@ -662,7 +587,7 @@ export function buildSiblingExclusionPool({
 }
 
 /**
- * Code-level hard validation of post-hook mutual exclusion, subset prevention, overlap threshold, and closing diversity.
+ * Code-level hard validation of post-hook overlap (<=75%), subset/exact/order-duplicate prevention, and closing diversity.
  */
 export function validateSiblingVariantExclusion({
   sequence,
@@ -693,18 +618,19 @@ export function validateSiblingVariantExclusion({
   const stripScarce = seq => (scarceSet.size ? [seq[0], ...seq.slice(1).filter(id => !scarceSet.has(id))] : seq);
 
   let maxOverlap = 0;
+  const curPostKey = JSON.stringify(sequence.slice(1));
   for (const prev of siblings) {
     const ov = computePostHookOverlap(sequence, prev, candidatesById);
     const ovRatio = scarceSet.size ? computePostHookOverlap(stripScarce(sequence), stripScarce(prev), candidatesById).ratio : ov.ratio;
     if (ovRatio > maxOverlap) maxOverlap = ovRatio;
-    if (ov.isSubset || ov.maxConsecutiveMatch >= 3) {
+    if (JSON.stringify(sequence) === JSON.stringify(prev) || curPostKey === JSON.stringify(prev.slice(1)) || ov.isSubset) {
       return {
         ok: false,
         code: 'AI_VARIANT_SUBSET_DUPLICATE',
         overlap: ov,
         message: ov.isSubset
-          ? '与同开头已有变体构成钩子后子集/包含雷同，禁止删减凑数，请改用不同时间段卖点组合。'
-          : `与同开头已有变体在钩子后连续 ${ov.maxConsecutiveMatch} 刀完全相同，禁止换皮重复，请改用其他时段卖点。`,
+          ? '与同开头已有变体构成钩子后子集/包含雷同，禁止删减凑数，请增删或调换次要卖点顺序。'
+          : '与同开头已有变体序列或卖点顺序完全一致，请增删次要卖点、调换顺序或更换结尾逼单。',
       };
     }
     if (ovRatio > pool.maxPostHookOverlap + 1e-9) {
@@ -715,43 +641,23 @@ export function validateSiblingVariantExclusion({
         code: 'AI_VARIANT_OVERLAP_EXCEEDED',
         overlap: ov,
         maxPostHookOverlap: pool.maxPostHookOverlap,
-        message: `剥离第 1 刀钩子后与同钩已有变体的原片时长重合率达 ${actualPct}%（上限 <= ${limitPct}%），请改用未冷却的其他卖点与时间段。`,
+        message: `剥离第 1 刀钩子后与同钩已有变体的原片时长重合率达 ${actualPct}%（上限 <= ${limitPct}%），请多增删不同的次要卖点形成差异。`,
       };
     }
   }
 
   const eligibleById = new Map((eligibleItems ?? []).map(item => [item.candidateId, item]));
   const lastId = sequence.length > 1 ? sequence.at(-1) : null;
-  const prevBodyEndMs = sequence.length >= 2
-    ? (candidatesById?.get(sequence[sequence.length - 2])?.endMs ?? eligibleById.get(sequence[sequence.length - 2])?.endMs ?? -1)
-    : -1;
-  const hasChronologicalUnusedPurchase = pool.unusedPurchaseIds.some((uid) => {
-    const uc = candidatesById?.get(uid) ?? eligibleById.get(uid);
-    return !uc || !Number.isFinite(uc.startMs) || prevBodyEndMs < 0 || uc.startMs >= prevBodyEndMs;
-  });
   if (lastId && lastId !== pool.exemptClosingPurchaseId
     && eligibleById.get(lastId)?.review?.roles?.includes('purchase')
     && pool.usedClosingPurchaseIds.includes(lastId)
-    && hasChronologicalUnusedPurchase) {
+    && pool.unusedPurchaseIds.length > 0) {
     return {
       ok: false,
       code: 'AI_VARIANT_CLOSING_DUPLICATE',
       conflictingIds: [lastId],
       message: `结尾逼单 ${lastId} 已在同钩变体中使用，当前仍有未用逼单候选（${pool.unusedPurchaseIds.slice(0, 3).join('、')}），请更换结尾逼单句。`,
     };
-  }
-
-  if (pool.physicalExclusionActive) {
-    const excludedSet = new Set([...pool.excludedIds, ...pool.dependentExcludedIds]);
-    const hits = sequence.slice(1).filter(id => excludedSet.has(id));
-    if (hits.length > 0) {
-      return {
-        ok: false,
-        code: 'AI_VARIANT_SIBLING_POOL_CONFLICT',
-        conflictingIds: hits,
-        message: `候选充足商品的钩子后主体使用了已进入冷却池的碎片（${hits.join('、')}），请改用尚未被同钩变体占用的卖点与逼单。`,
-      };
-    }
   }
 
   return { ok: true, maxOverlap };

@@ -35,6 +35,13 @@ test('each release says what is new in every language, a few lines each', () => 
   assert.deepEqual(versions, [...versions].sort((a, b) => compareVersions(b, a)), 'the newest first');
 });
 
+test('updating from 0.2.93 shows the localized 0.2.94 notes only once', () => {
+  const [notes] = notesToShow('0.2.93', '0.2.94');
+  assert.equal(notes?.version, '0.2.94');
+  assert.deepEqual(Object.keys(notes.notes).sort(), ['en', 'es', 'ja', 'ko', 'zh-CN']);
+  assert.deepEqual(notesToShow('0.2.94', '0.2.94'), []);
+});
+
 test('this version has its notes: a release without them shows nothing after the update (as 0.1.7 did)', () => {
   const { version } = JSON.parse(readFileSync(new URL('../../../../package.json', import.meta.url), 'utf8'));
   assert.ok(releaseNotes(version), `write ${version}'s notes in lib/whats-new.ts (the newest first), in every language`);

@@ -10,6 +10,7 @@ import { filmHtml } from '../../src/film-doc.mjs';
 import { readProjectFilm, editProjectFilm } from './film.mjs';
 import { patchProjectSettings, readProjectSettings } from './project-settings.mjs';
 import { writeSourceSubtitles } from './subtitle-edits.mjs';
+import { combineTextStructureWindows } from './text-structure.mjs';
 
 const base = resolve(import.meta.dirname, '../../../../.tmp/structure-local-plans-tests');
 async function fixture(t, { analyze = true, missingPurchase = false } = {}) {
@@ -117,4 +118,71 @@ test('missing or changed local analysis reports its reason and does not retry or
       assert.equal(f.calls(), calls);
     });
   }
+});
+
+test('a journal-proven invalid local cut drops only itself and dependent candidates', async t => {
+  const f = await fixture(t);
+  const analysisPath = join(f.root, '.film/product-analysis.json');
+  const journalPath = join(f.root, '.film/live-analysis', `${sharedHash(f.source.id)}.json`);
+  const analysis = JSON.parse(await readFile(analysisPath, 'utf8'));
+  const journal = JSON.parse(await readFile(journalPath, 'utf8'));
+  const [bad, dependent, ...kept] = analysis.candidates;
+  const raw = journal.attempts[journal.analyses.i.attemptId].windows.flatMap(window => window.output.candidates);
+  // Simulate an earlier analysis that persisted an invalid cut and a price
+  // that requires it. Both are still identical to the model journal.
+  bad.text += '多出的字';
+  raw.find(candidate => candidate.id === bad.id).text = bad.text;
+  for (const candidate of [dependent, raw.find(candidate => candidate.id === dependent.id)]) {
+    candidate.details.composition.roles = ['price'];
+    candidate.details.composition.price = { kind: 'current', evidence: [1] };
+    candidate.details.composition.requires = [bad.id];
+  }
+  await writeFile(analysisPath, JSON.stringify(analysis));
+  await writeFile(journalPath, JSON.stringify(journal));
+  const readInput = createStructurePlanInputReader({ readTranscript: f.options.readTranscript, liveAnalysis: createLiveAnalysis(f.options) });
+  const input = await readInput(f.root, f.scope);
+  assert.equal(input.visibility, 'local');
+  assert.deepEqual(Object.values(input.localCandidateIds).sort(), kept.map(candidate => candidate.id).sort());
+  assert.ok(!input.engineInput.semanticReview.entries.some(entry => entry.roles.includes('price')));
+  assert.ok(input.issues.some(issue => issue.code === 'LOCAL_INVALID_PHYSICAL_CUT'));
+  assert.equal(await readFile(analysisPath, 'utf8'), JSON.stringify(analysis));
+  assert.equal(await readFile(journalPath, 'utf8'), JSON.stringify(journal));
+  assert.equal(f.calls(), 1);
+
+  // A local quote edit does not have a matching original in the journal.
+  bad.text += '个人修改';
+  await writeFile(analysisPath, JSON.stringify(analysis));
+  const edited = await readInput(f.root, f.scope);
+  assert.equal(edited.visibility, 'private');
+  assert.ok(edited.issues.some(issue => issue.code === 'PRIVATE_CANDIDATES'));
+  assert.equal(f.calls(), 1);
+});
+
+test('an invalid duplicate cut is proven by its merged two-window baseline', async t => {
+  const f = await fixture(t);
+  const analysisPath = join(f.root, '.film/product-analysis.json');
+  const journalPath = join(f.root, '.film/live-analysis', `${sharedHash(f.source.id)}.json`);
+  const analysis = JSON.parse(await readFile(analysisPath, 'utf8'));
+  const journal = JSON.parse(await readFile(journalPath, 'utf8'));
+  const attempt = journal.attempts[journal.analyses.i.attemptId];
+  const first = attempt.windows[0].output.candidates[0];
+  first.text += '多出的字';
+  first.details.composition.conditions = { quantity: 2 };
+  const second = structuredClone(first);
+  second.details.composition.conditions = { couponRequired: true };
+  attempt.windows.push({ ...attempt.windows[0], index: 1, output: { ...attempt.windows[0].output, candidates: [second] } });
+  const merged = combineTextStructureWindows({ outputs: attempt.windows.map(window => window.output), sourceId: f.source.id, intervalId: f.scope.intervalId, cues: [] });
+  const bad = merged.candidates.find(candidate => candidate.id === first.id);
+  assert.deepEqual(bad.details.composition.conditions, { quantity: 2, couponRequired: true });
+  assert.notDeepEqual(bad.details.composition.conditions, first.details.composition.conditions);
+  assert.notDeepEqual(bad.details.composition.conditions, second.details.composition.conditions);
+  analysis.candidates = merged.candidates.map(candidate => ({ ...candidate, runId: attempt.id }));
+  await writeFile(analysisPath, JSON.stringify(analysis));
+  await writeFile(journalPath, JSON.stringify(journal));
+  const readInput = createStructurePlanInputReader({ readTranscript: f.options.readTranscript, liveAnalysis: createLiveAnalysis(f.options) });
+  const input = await readInput(f.root, f.scope);
+  assert.equal(input.visibility, 'local');
+  assert.deepEqual(Object.values(input.localCandidateIds).sort(), analysis.candidates.filter(candidate => candidate.id !== bad.id).map(candidate => candidate.id).sort());
+  assert.ok(input.issues.some(issue => issue.code === 'LOCAL_INVALID_PHYSICAL_CUT'));
+  assert.equal(f.calls(), 1);
 });

@@ -660,7 +660,7 @@ export async function extractLightweightVisualTags(root, source, candidates, opt
   const useRgbPipeline = hasVision || options.enableLocalRgbFallback === true || typeof options.extractRgbFrame === 'function';
   const extractFrame = options.extractFrame ?? (useRgbPipeline ? (options.extractRgbFrame ?? extractRgbFrame) : execFfmpegFrame);
   const encodeCollage = options.encodeCollage ?? encodeContactSheetJpeg;
-  const concurrency = Math.max(1, Math.min(6, options.concurrency ?? (useRgbPipeline ? 4 : 3)));
+  const concurrency = Math.max(1, Math.min(4, options.concurrency ?? 4));
 
   let inputPath, info;
   try {
@@ -770,7 +770,7 @@ export async function extractLightweightVisualTags(root, source, candidates, opt
       for (let i = 0; i < dedupList.length; i += batchSize) {
         batches.push(dedupList.slice(i, i + batchSize));
       }
-      const vlmConcurrency = Math.max(1, Math.min(4, options.vlmConcurrency ?? 3));
+      const vlmConcurrency = Math.max(1, Math.min(4, options.vlmConcurrency ?? 4));
       let batchCursor = 0;
       const vlmWorker = async () => {
         while (batchCursor < batches.length) {
@@ -807,22 +807,12 @@ export async function extractLightweightVisualTags(root, source, candidates, opt
               text: String(cand.text ?? ''),
               durationMs: cand.endMs - cand.startMs,
             }));
-            let parsed;
-            let lastErr;
-            for (let attempt = 0; attempt < 2; attempt++) {
-              try {
-                parsed = await visionClient({
-                  system: VLM_COLLAGE_SYSTEM_PROMPT,
-                  input: JSON.stringify({ hasReferenceRow: Boolean(refRgb), items: itemsMeta }),
-                  images: [{ type: 'image', mimeType: 'image/jpeg', data: jpegBuf.toString('base64') }],
-                });
-                break;
-              } catch (err) {
-                lastErr = err;
-                if (options.signal?.aborted) break;
-              }
-            }
-            if (!parsed) throw lastErr ?? new Error('vision_empty_response');
+            const parsed = await visionClient({
+              system: VLM_COLLAGE_SYSTEM_PROMPT,
+              input: JSON.stringify({ hasReferenceRow: Boolean(refRgb), items: itemsMeta }),
+              images: [{ type: 'image', mimeType: 'image/jpeg', data: jpegBuf.toString('base64') }],
+            });
+            if (!parsed) throw new Error('vision_empty_response');
             const byRow = new Map();
             for (const entry of Array.isArray(parsed?.results) ? parsed.results : []) {
               if (Number.isInteger(entry?.row) && VLM_LABELS.includes(entry?.label)) {
@@ -965,10 +955,10 @@ export async function applyVisualPayoffExtensions(root, source, candidates, opti
     if (!trigger.hasVisualPayoffTrigger) continue;
     if (cand.details?.granularity?.visualPayoff) continue;
 
-    // Never extend across an assistant utterance or beyond MAX_VISUAL_PAYOFF_CUT_MS (5.5s).
+    // Never extend across an assistant utterance or beyond MAX_VISUAL_PAYOFF_CUT_MS.
     const nextAssistantCue = cues.find((cue) => cue.startMs >= cand.endMs && isOffscreenAssistantCue(cue, options.speakerStats));
     const assistantCapMs = nextAssistantCue ? nextAssistantCue.startMs : Number.MAX_SAFE_INTEGER;
-    const capEndMs = Math.min(scopeEndMs, assistantCapMs, cand.startMs + MAX_VISUAL_PAYOFF_CUT_MS);
+    const capEndMs = Math.min(scopeEndMs, assistantCapMs, cand.endMs + 2500, cand.startMs + MAX_VISUAL_PAYOFF_CUT_MS);
     const availableMs = capEndMs - cand.endMs;
     if (availableMs < 1200) continue;
 

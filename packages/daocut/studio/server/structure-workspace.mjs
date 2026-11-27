@@ -7,6 +7,7 @@ import { HttpError, json, readJson } from './http.mjs';
 import { isSavedStructurePlanUsable } from './structure-plan-availability.mjs';
 import { readProductAnalysis } from './product-analysis.mjs';
 import { readExportHistory, summarizeExportHistory } from './structure-export-history.mjs';
+import { withScopedLiveCacheRead } from './scoped-live-cache.mjs';
 
 export function createStructureWorkspace({ plans, batches, exports: directExports, readAnalysis = readProductAnalysis, register = openProject }) {
   const assertOwner = async project => { if (await structureDraftContext(project.path)) throw new HttpError(409, '请从原工程打开公共方案'); };
@@ -21,11 +22,12 @@ export function createStructureWorkspace({ plans, batches, exports: directExport
   const planFingerprint = async project => {
     const filmDir = join(project.path, '.film');
     const aMtime = await stat(join(filmDir, 'product-analysis.json')).then(s => s.mtimeMs).catch(() => 0);
-    const [sp, sl] = await Promise.all([
+    const [sp, sl, scoped] = await Promise.all([
       dirStamp(join(filmDir, 'ai-structure-plans')),
       dirStamp(join(filmDir, 'live-analysis')),
+      dirStamp(join(filmDir, 'scoped-live-cache')),
     ]);
-    return `${aMtime}#${sp}#${sl}`;
+    return `${aMtime}#${sp}#${sl}#${scoped}`;
   };
   const draftsOf = async project => Promise.all((await listStructureDrafts(project.path)).map(async draft => ({ ...draft, projectId: (await readFile(join(draft.root, '.film/id'), 'utf8')).trim() })));
   async function read(project) {
@@ -119,7 +121,7 @@ export function createStructureWorkspace({ plans, batches, exports: directExport
   }
   async function route(req, res, project, rest, authorize = async () => {}) {
     if (rest === 'overview-summary' && req.method === 'GET') {
-      json(res, 200, await overviewSummary(project));
+      json(res, 200, await withScopedLiveCacheRead(() => overviewSummary(project)));
       return true;
     }
     if (!rest.startsWith('structure-')) return false;

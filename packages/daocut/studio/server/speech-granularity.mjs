@@ -8,8 +8,9 @@ export const MIN_CUT_DURATION_MS = 650;
 export const TARGET_CUT_MIN_MS = 1000;
 export const TARGET_CUT_MAX_MS = 3800;
 export const MAX_CUT_DURATION_MS = 4200;
+export const MAX_COMPOUND_CLAUSE_CUT_MS = 6500;
 export const MAX_OPENING_HOOK_CUT_MS = 4600;
-export const MAX_VISUAL_PAYOFF_CUT_MS = 5500;
+export const MAX_VISUAL_PAYOFF_CUT_MS = 30000;
 export const HEAD_BREATH_PAD_MS = 50;
 export const TAIL_BREATH_PAD_MS = 60;
 
@@ -316,6 +317,119 @@ export function hasTrailingStutterClause(text) {
 }
 
 /**
+ * Detect incomplete causal lead-in fragments such as "我给你解释下原因，因为我们里面用的这个胶原，"
+ * that end mid-cause without a concluding result clause.
+ * @param {string} text
+ */
+export function hasIncompleteCausalSetup(text) {
+  const sourceText = String(text ?? '').trim();
+  if (!sourceText) return false;
+  if (/(?:而且什么|还有什么|然后呢|所以呢)[？?！!。，,\s]*$/u.test(sourceText)) return true;
+  if (/(?:因为|之所以)[^。！？!?]{1,12}(?:真的是|就是|它是|都是|真是)[。！？!?，,、\s]*$/u.test(sourceText)) return true;
+  if (/[。！？!?]/u.test(sourceText) && !/[，,、]\s*$/u.test(sourceText)) return false;
+  if (/(?:所以|因此|才卖|才做|才给|才会|直接)/u.test(sourceText)) return false;
+  return /(?:解释一?下原因|原因(?:就是|是)?|之所以|因为[^。！？!?]{1,22})[，,、]\s*$/u.test(sourceText);
+}
+
+/**
+ * Detect embedded urgent CTA clauses spoken mid-sentence inside a selling-point cue
+ * (e.g. "你自己抓紧时间把手机给我调到最快的状态") so they are cleanly split out as `purchase` rather than discarded.
+ * @param {string} text
+ */
+export function isEmbeddedUrgentCtaClause(text) {
+  return /(?:抓紧(?:时间)?把?手机.{0,4}调到最快|手速调到最快|手机.{0,4}调到最快(?:的状态)?)/u.test(String(text ?? ''));
+}
+
+/**
+ * Detect attached core spec/offer patches (e.g. "发两瓶。") that cannot stand alone
+ * and must immediately follow a price/offer quote in Stage ④.
+ * @param {string} text
+ */
+export function isAttachedSpecOfferPatch(text) {
+  return /^(?:发[两二三四五六七八九十\d]+[瓶盒袋支件套]|拍一发[二两三四\d]|买一送一|到手[两二三四\d]+[瓶盒袋支件套])[。！!，,\s]*$/u.test(String(text ?? '').trim());
+}
+
+/**
+ * Detect explicit promises of a live product experiment/comparison demo (e.g. "给你做个实验/现场看实验").
+ * @param {string} text
+ */
+export function hasLiveDemoPromise(text) {
+  return /(?:给你|给你们)?做个?(?:实验|测试|对比)|现场看(?:实验|测试|对比)/u.test(String(text ?? ''));
+}
+
+/**
+ * Detect an actual visual/verbal demo showcase cut matching closeup showcase or comparison wording.
+ * @param {string} text
+ * @param {{ vlmLabel?: string, productCloseup?: boolean } | null} [visualTag]
+ */
+export function isLiveDemoShowcase(text, visualTag = null) {
+  return Boolean(
+    visualTag?.vlmLabel === 'closeup_showcase'
+    || visualTag?.productCloseup === true
+    || /(?:看区别|涂了的手|现在的手|这是用的|这是没用的|立马饱满|纹也浅了|现场看区别)/u.test(String(text ?? '')),
+  );
+}
+
+/**
+ * Detect trailing causal setup clauses ("……，因为……") that lack an immediate concluding statement
+ * (excluding clauses that already resolve with 所以/因此/才).
+ * @param {string} text
+ */
+export function hasTrailingBecauseClause(text) {
+  const sourceText = String(text ?? '').trim();
+  if (!sourceText) return false;
+  const match = /[，,、]\s*因为([^。！？!?]{2,18})[。！？!?，,\s]*$/u.exec(sourceText);
+  if (!match) return false;
+  return !/(?:所以|因此|才)/u.test(match[1]);
+}
+
+/**
+ * Detect headless causal result prefixes (e.g. "才卖的/才做的/所以才") that cannot stand without a prior cause.
+ * @param {string} text
+ */
+export function hasHeadlessCausalResultPrefix(text) {
+  return /^(?:才卖的|才做的|才给的|才会|所以才|因此才|怪不得|难怪|之所以|正因为这样)/u.test(String(text ?? '').trim());
+}
+
+/**
+ * Detect live-room public-screen interaction fillers (e.g. "买完了在公屏上告诉我，再给你说惊喜")
+ * that work during a livestream but feel abrupt as sliced short-video endings.
+ * @param {string} text
+ */
+export function isLiveInteractionPurchaseFiller(text) {
+  return /(?:公屏上?(?:告诉我|扣|打|说)|买完了(?:在公屏)?告诉我|拍完了?(?:扣|打|告诉我)|再给你说惊喜|扣已拍|打已拍|扣个?[1一689])/u.test(String(text ?? ''));
+}
+
+/**
+ * Detect soft audience-fit recommendations without urgent CTA signals (e.g. "包括法令纹、川字纹的人去买它").
+ * @param {string} text
+ */
+export function isSoftAudienceRecommendation(text) {
+  const sourceText = String(text ?? '');
+  if (!/(?:包括|有).{1,18}的人(?:去买|可以买|去拍|买它)/u.test(sourceText)) return false;
+  return !/(?:单|件|链接|小黄车|刷新|抢|改价|恢复|不会再有|抓紧|直接拍|赶紧拍|马上拍|321)/u.test(sourceText);
+}
+
+/**
+ * Identify urgent limited-quota/time closing CTAs voiced by the host (e.g. "再贴300单，以后不会再有这个价格了").
+ * @param {string} text
+ */
+export function isUrgentHostClosingCta(text) {
+  const sourceText = String(text ?? '');
+  if (!sourceText || isLiveInteractionPurchaseFiller(sourceText)) return false;
+  return /(?:再贴\s*\d+\s*单|最后\s*\d+\s*(?:单|件|份)|以后不会再有这个价|错过今天|手慢无|抢完(?:就没了|恢复原价|下架)|直接去拍|刷新去拍|赶紧抢|在小黄车.*?(?:链接|拍)|手机.{0,4}调到最快|手速调到最快)/u.test(sourceText);
+}
+
+/**
+ * Detect hard order/room-control directives (e.g. "不要占订单/一共500件.../一号链接直接拍/踢出未付款")
+ * that must not be disguised as mid-roll `core` selling points.
+ * @param {string} text
+ */
+export function hasHardOrderControlDirective(text) {
+  return /(?:不要占订单|别占订单|不拍别占|抓紧(?:时间)?把?手机.{0,4}调到最快|手机.{0,4}调到最快|一号链接直接拍|二号链接直接拍|小黄车.{0,6}链接直接拍|一共\s*\d+\s*(?:件|单|份).{0,14}(?:抢完|占订单|没了|一定买)|踢出未付款|清未付款|清理未付款|不要拍完不付)/u.test(String(text ?? ''));
+}
+
+/**
  * Trim pure conversational filler cues or offscreen assistant/crew interjections at the start/end of a multi-cue candidate without harming emotion hooks, visual demos, or cited evidence.
  * @param {{ firstCue: number, lastCue: number, price?: { evidence?: number[] }, subject?: { evidence?: number[] } }} item
  * @param {Array<{ text: string, startMs?: number, endMs?: number, emotion?: string, events?: string[], volume?: number, speechRate?: number, speaker?: string, additions?: { emotion?: string, events?: string[], volume?: number, speechRate?: number, speaker?: string } }>} cues
@@ -543,6 +657,8 @@ function splitClauseWithPause(clause, maxMs) {
     const leftDur = words[i - 1].endMs - totalStart;
     const rightDur = totalEnd - words[i].startMs;
     if (leftDur < MIN_CUT_DURATION_MS || rightDur < MIN_CUT_DURATION_MS) continue;
+    const leftText = words.slice(0, i).map((w) => w.text).join('');
+    if (hasDanglingTrailingConjunction(leftText) || hasTrailingStutterClause(leftText)) continue;
     const gap = Math.max(0, words[i].startMs - words[i - 1].endMs);
     const centerDist = Math.abs(((words[i - 1].endMs + words[i].startMs) / 2) - targetMid);
     const score = gap * 2 - centerDist * 0.25;
@@ -664,8 +780,8 @@ function alignClausesToWords(lines, allWords) {
  * @param {{ maxCutMs?: number, targetCutMs?: number, headPadMs?: number, tailPadMs?: number, isActionProtected?: boolean, speakerStats?: ReturnType<typeof analyzeSpeakers> | null }} [options]
  */
 export function refineCandidateWithWords(lines, words = [], {
-  maxCutMs = MAX_CUT_DURATION_MS,
-  targetCutMs = TARGET_CUT_MAX_MS,
+  maxCutMs = MAX_COMPOUND_CLAUSE_CUT_MS,
+  targetCutMs = Number.MAX_SAFE_INTEGER,
   headPadMs = HEAD_BREATH_PAD_MS,
   tailPadMs = TAIL_BREATH_PAD_MS,
   isActionProtected = false,
@@ -696,7 +812,8 @@ export function refineCandidateWithWords(lines, words = [], {
     const isAssistant = isOffscreenAssistantCue(cue, speakerStats);
     const isDanglingOnly = TRAILING_DANGLING_CONJ_RE.test(cleanSpan(clause.text))
       || (idx === aligned.length - 1 && TRAILING_STUTTER_CLAUSE_RE.test(cleanSpan(clause.text)));
-    const isFillerOrControl = isAssistant || isDanglingOnly || (!isActionProtected && (
+    const clauseProtected = detectVisualActionCue(clause.text).actionProtected;
+    const isFillerOrControl = isAssistant || isDanglingOnly || (!clauseProtected && (
       isIntraControlOrFillerClause(clause.text)
       || isStandaloneBackchannelClause(clause.text, dur)
     ));
@@ -738,7 +855,8 @@ export function refineCandidateWithWords(lines, words = [], {
         }
       }
     }
-    if ((workClause.endMs - workClause.startMs) > maxCutMs) {
+    const hasBoundedCutLimit = Number.isFinite(maxCutMs) && maxCutMs < Number.MAX_SAFE_INTEGER;
+    if (hasBoundedCutLimit && (workClause.endMs - workClause.startMs) > maxCutMs) {
       const subParts = splitClauseWithPause(workClause, maxCutMs);
       for (const sp of subParts) {
         if (sp.words.length >= 2) {
@@ -777,30 +895,38 @@ export function refineCandidateWithWords(lines, words = [], {
     return cl;
   });
 
-  // 2) Pack contiguous kept clauses without bridging across excised control/filler clauses or exceeding maxCutMs
-  /** @type {Array<{ items: ClauseSpan[], startMs: number, endMs: number }>} */
+  // 2) Pack contiguous kept clauses without bridging across excised control/filler clauses, embedded urgent CTA clauses, or exceeding maxCutMs
+  /** @type {Array<{ items: ClauseSpan[], startMs: number, endMs: number, isEmbeddedCta?: boolean }>} */
   const groups = [];
-  /** @type {{ items: ClauseSpan[], startMs: number, endMs: number } | null} */
+  /** @type {{ items: ClauseSpan[], startMs: number, endMs: number, isEmbeddedCta?: boolean } | null} */
   let current = null;
   const flush = () => { if (current) { groups.push(current); current = null; } };
   for (let i = 0; i < finalAtomic.length; i++) {
     const cl = finalAtomic[i];
     if (cl.excised) { flush(); continue; }
+    const clIsEmbeddedCta = isEmbeddedUrgentCtaClause(cl.text);
     if (!current) {
-      current = { items: [cl], startMs: cl.startMs, endMs: cl.endMs };
+      current = { items: [cl], startMs: cl.startMs, endMs: cl.endMs, isEmbeddedCta: clIsEmbeddedCta };
+      continue;
+    }
+    if (Boolean(current.isEmbeddedCta) !== clIsEmbeddedCta) {
+      flush();
+      current = { items: [cl], startMs: cl.startMs, endMs: cl.endMs, isEmbeddedCta: clIsEmbeddedCta };
       continue;
     }
     const prev = current.items[current.items.length - 1];
     const curDur = current.endMs - current.startMs;
     const gapBetween = cl.startMs - prev.endMs;
     const combinedSpan = cl.endMs - current.startMs;
-    const wouldExceedMax = combinedSpan > maxCutMs;
-    const wouldExceedTarget = hasWords && !isActionProtected && combinedSpan > targetCutMs && curDur >= TARGET_CUT_MIN_MS;
-    const wouldExceedTargetAfterSentence = hasWords && prev.hasTerminalPunct && combinedSpan > targetCutMs;
-    const largePause = gapBetween >= 1100;
+    const enforceDurationCap = Number.isFinite(maxCutMs) && maxCutMs < Number.MAX_SAFE_INTEGER;
+    const enforceTargetCap = Number.isFinite(targetCutMs) && targetCutMs < Number.MAX_SAFE_INTEGER;
+    const wouldExceedMax = enforceDurationCap && combinedSpan > maxCutMs;
+    const wouldExceedTarget = enforceTargetCap && hasWords && !isActionProtected && combinedSpan > targetCutMs && curDur >= TARGET_CUT_MIN_MS;
+    const wouldExceedTargetAfterSentence = enforceTargetCap && hasWords && prev.hasTerminalPunct && combinedSpan > targetCutMs;
+    const largePause = enforceTargetCap && gapBetween >= 1100;
     if (wouldExceedMax || wouldExceedTarget || wouldExceedTargetAfterSentence || largePause) {
       flush();
-      current = { items: [cl], startMs: cl.startMs, endMs: cl.endMs };
+      current = { items: [cl], startMs: cl.startMs, endMs: cl.endMs, isEmbeddedCta: clIsEmbeddedCta };
     } else {
       current.items.push(cl);
       current.endMs = Math.max(current.endMs, cl.endMs);
@@ -821,6 +947,24 @@ export function refineCandidateWithWords(lines, words = [], {
       if (gIdx === groups.length - 1) strippedTrailing.unshift(tailCl.text);
       else strippedInternal.push(tailCl.text);
     }
+  }
+
+  // Drop incomplete causal setup fragments produced by intra-sentence splitting (e.g. "...因为我们里面用的这个胶原，")
+  if (groups.length > 1) {
+    const formatGroupText = (/** @type {{ items: Array<{ text: string }> }} */ g) => g.items.map((item) => item.text).reduce((/** @type {string} */ acc, /** @type {string} */ s) => {
+      if (!acc) return s;
+      const sep = /[A-Za-z0-9]$/.test(acc) && /^[A-Za-z0-9]/.test(s) ? ' '
+        : /[。！？!?；;，,]$/.test(acc) ? '' : '，';
+      return acc + sep + s;
+    }, '').trim();
+    for (let gIdx = groups.length - 1; gIdx >= 0; gIdx--) {
+      const gText = formatGroupText(groups[gIdx]);
+      if (hasIncompleteCausalSetup(gText)) {
+        strippedInternal.push(gText);
+        groups.splice(gIdx, 1);
+      }
+    }
+    if (!groups.length) return [];
   }
 
   // If no modifications occurred at all and original span <= maxCutMs, return unmodified verbatim single segment
@@ -861,7 +1005,7 @@ export function refineCandidateWithWords(lines, words = [], {
         : /[。！？!?；;，,]$/.test(acc) ? '' : '，';
       return acc + sep + s;
     }, '').trim();
-    if ((gIdx === groups.length - 1 && strippedTrailing.length > 0) || g.items[g.items.length - 1]?.trimmedTrail) {
+    if ((gIdx === groups.length - 1 && strippedTrailing.length > 0) || g.items[g.items.length - 1]?.trimmedTrail || g.isEmbeddedCta || (groups.length > 1 && gIdx < groups.length - 1)) {
       text = text.replace(/[，,、]+$/u, '').trim();
     }
     return {
@@ -875,6 +1019,7 @@ export function refineCandidateWithWords(lines, words = [], {
         : strippedInternal.length ? 'split-and-excised'
         : totalRemoved > 0 ? 'word-trimmed'
         : 'exact',
+      ...(g.isEmbeddedCta ? { isEmbeddedCta: true } : {}),
       hasWordTimestamps: hasWords,
       strippedLeading,
       strippedTrailing,
@@ -897,7 +1042,9 @@ export function refineCandidateWithWords(lines, words = [], {
 export function hasExplicitPriceSignal(text) {
   const stripped = String(text ?? '').replace(MEASUREMENT_UNIT_RE, ' ');
   return /(?:\d+(?:\.\d+)?\s*(?:块钱?|元|折|米)|只收|包装钱|原价|现价|特价|改价|降价|清货|破价|到手|一百|二百|三百|四百|五百|一二|多少钱|多少米)/u.test(stripped)
-    || /\d{2,}/u.test(stripped);
+    || /\d{2,}/u.test(stripped)
+    // ASR often writes prices in Chinese numerals: 三十九元 / 六十九块钱 / 九块九 (but not 一块儿 / 一块布).
+    || /(?:[零一二两三四五六七八九十百千万]{2,}\s*(?:块钱?|元|毛)|[一二两三四五六七八九十]\s*(?:块钱|元)|[一二两三四五六七八九]块[一二三四五六七八九])/u.test(stripped);
 }
 
 /**
@@ -1090,7 +1237,7 @@ export function isVerifiedPhysicalCut(candidate, lines, words = undefined, optio
     })
     : [];
   if (coveringWords.length > 0) {
-    const isShortAction = detectVisualActionCue(rawText).actionProtected && (rawEnd - rawStart) <= MAX_CUT_DURATION_MS;
+    const isShortAction = detectVisualActionCue(rawText).actionProtected;
     const authoritative = refineCandidateWithWords(lines, coveringWords, { isActionProtected: isShortAction });
     if (!authoritative.some((seg) => seg.startMs === candidate.startMs && seg.endMs === candidate.endMs && seg.text === candidate.text && seg.mode === pc.mode)) {
       return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
@@ -1178,4 +1325,141 @@ export function classifyCoreTiers(candidates = []) {
     }
   }
   return result;
+}
+
+export const ZERO_GAP_MERGE_MAX_MS = 650;
+
+/**
+ * Merge adjacent clips in a composition plan when they are contiguous or separated by
+ * `<= 650ms` in the same source/interval with zero excised filler words, chatter, or
+ * assistant interjections inside the gap (using Doubao word-level ASR timestamps).
+ *
+ * @template {{
+ *   candidateId: string,
+ *   parentCandidateId?: string,
+ *   candidateIds?: string[],
+ *   sourceId: string,
+ *   assetPath?: string,
+ *   startMs: number,
+ *   endMs: number,
+ *   text: string,
+ *   tags?: string[],
+ *   roles?: string[],
+ *   coreIds?: string[],
+ *   cueRange?: [number, number],
+ *   parentCueRange?: [number, number],
+ *   conditions?: Record<string, any>,
+ *   audioTrimmed?: boolean,
+ * }} T
+ * @param {T[]} clips
+ * @param {{
+ *   words?: Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }>,
+ *   cues?: Array<{ text?: string, startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }>,
+ *   speakerStats?: ReturnType<typeof analyzeSpeakers> | null,
+ *   candidatesById?: Map<string, any> | null,
+ *   maxGapMs?: number,
+ *   maxTotalDurationMs?: number,
+ * }} [options]
+ * @returns {T[]}
+ */
+export function mergeAdjacentCleanClips(clips, {
+  words = [],
+  cues = [],
+  speakerStats = null,
+  candidatesById = null,
+  maxGapMs = ZERO_GAP_MERGE_MAX_MS,
+  maxTotalDurationMs = Infinity,
+} = {}) {
+  if (!Array.isArray(clips) || clips.length <= 1) return clips;
+  const hasWordTimings = Array.isArray(words) && words.length > 0;
+  const normalizedWords = /** @type {Array<{ startMs: number, endMs: number }>} */ (hasWordTimings
+    ? words.map((w) => {
+      const wText = String(w?.text ?? w?.token ?? '').replace(ALL_PUNCT_RE, '').trim();
+      const s = Number.isFinite(w?.startMs) ? Number(w.startMs) : Math.round(Number(w?.start) * 1000);
+      const e = Number.isFinite(w?.endMs) ? Number(w.endMs) : Math.round(Number(w?.end) * 1000);
+      return wText && Number.isFinite(s) && Number.isFinite(e) && e > s ? { startMs: s, endMs: e } : null;
+    }).filter(Boolean)
+    : []);
+
+  let totalDurationMs = clips.reduce((sum, clip) => sum + (clip.endMs - clip.startMs), 0);
+
+  /** @param {any} prev @param {any} next */
+  const canMergePair = (prev, next) => {
+    if (!prev || !next) return false;
+    if (prev.sourceId !== next.sourceId) return false;
+    if ((prev.assetPath ?? null) !== (next.assetPath ?? null)) return false;
+    const prevCand = candidatesById?.get(prev.candidateIds?.at(-1) ?? prev.candidateId);
+    const nextCand = candidatesById?.get(next.candidateIds?.[0] ?? next.candidateId);
+    if (prevCand?.intervalId && nextCand?.intervalId && prevCand.intervalId !== nextCand.intervalId) return false;
+    const gapMs = next.startMs - prev.endMs;
+    if (!Number.isFinite(gapMs) || gapMs < 0 || gapMs > maxGapMs) return false;
+    if (totalDurationMs + gapMs > maxTotalDurationMs) return false;
+    if (gapMs === 0) return true;
+    if (!normalizedWords.length) return false;
+
+    // 1) Reject merge if any non-punctuation word falls inside the source gap
+    for (const w of normalizedWords) {
+      const mid = (w.startMs + w.endMs) / 2;
+      if ((mid > prev.endMs && mid < next.startMs) || (w.startMs < next.startMs - 30 && w.endMs > prev.endMs + 30)) {
+        return false;
+      }
+    }
+    // 2) Reject merge if physical trimming explicitly excised edge filler around the gap
+    if (prevCand?.details?.granularity?.physicalCut?.strippedTrailing?.length) return false;
+    if (nextCand?.details?.granularity?.physicalCut?.strippedLeading?.length) return false;
+    // 3) Reject merge if any cue inside the gap is an offscreen assistant or non-empty text
+    for (const cue of cues ?? []) {
+      const cueStart = Number(cue?.startMs), cueEnd = Number(cue?.endMs);
+      if (!Number.isFinite(cueStart) || !Number.isFinite(cueEnd)) continue;
+      if (cueEnd <= prev.endMs || cueStart >= next.startMs) continue;
+      if (isOffscreenAssistantCue(cue, speakerStats)) return false;
+      if (cueStart >= prev.endMs && cueEnd <= next.startMs && cleanSpan(cue.text).replace(ALL_PUNCT_RE, '').length > 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  /** @type {Array<any>} */
+  const merged = [];
+  for (const rawClip of clips) {
+    const clip = {
+      ...rawClip,
+      candidateIds: [...(rawClip.candidateIds ?? [rawClip.candidateId])],
+      roles: [...(rawClip.roles ?? [])],
+      tags: [...(rawClip.tags ?? [])],
+      coreIds: [...(rawClip.coreIds ?? [])],
+      ...(Array.isArray(rawClip.cueRange) ? { cueRange: [...rawClip.cueRange] } : {}),
+      ...(Array.isArray(rawClip.parentCueRange) ? { parentCueRange: [...rawClip.parentCueRange] } : {}),
+      ...(rawClip.conditions ? { conditions: { ...rawClip.conditions } } : {}),
+    };
+    const prev = merged[merged.length - 1];
+    if (prev && canMergePair(prev, clip)) {
+      const gapMs = clip.startMs - prev.endMs;
+      totalDurationMs += gapMs;
+      const prevText = String(prev.text ?? '').trim();
+      const nextText = String(clip.text ?? '').trim();
+      const sep = !prevText || !nextText ? ''
+        : /[A-Za-z0-9]$/.test(prevText) && /^[A-Za-z0-9]/.test(nextText) ? ' '
+        : /[。！？!?；;，,]$/.test(prevText) ? '' : '，';
+      prev.endMs = clip.endMs;
+      prev.text = `${prevText}${sep}${nextText}`;
+      prev.candidateIds = [...new Set([...prev.candidateIds, ...clip.candidateIds])];
+      prev.roles = [...new Set([...prev.roles, ...clip.roles])];
+      prev.tags = [...new Set([...prev.tags, ...clip.tags])];
+      prev.coreIds = [...new Set([...prev.coreIds, ...clip.coreIds])];
+      if (Array.isArray(prev.cueRange) && Array.isArray(clip.cueRange)) {
+        prev.cueRange = [Math.min(prev.cueRange[0], clip.cueRange[0]), Math.max(prev.cueRange[1], clip.cueRange[1])];
+      }
+      if (Array.isArray(prev.parentCueRange) && Array.isArray(clip.parentCueRange)) {
+        prev.parentCueRange = [Math.min(prev.parentCueRange[0], clip.parentCueRange[0]), Math.max(prev.parentCueRange[1], clip.parentCueRange[1])];
+      }
+      if (clip.conditions) prev.conditions = { ...(prev.conditions ?? {}), ...clip.conditions };
+      if (clip.audioTrimmed) prev.audioTrimmed = true;
+      /** @type {any} */ (prev).zeroGapMerged = true;
+    } else {
+      merged.push(clip);
+    }
+  }
+  return merged;
 }

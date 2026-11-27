@@ -143,7 +143,9 @@ export interface SharedProjectOpen {
   imported: { transcription: number; discovery: number; analysis: number };
   warnings: string[];
   requestCount: 0;
+  scopedCache?: ScopedLiveCoverage;
 }
+type ScopedLiveCoverage = { products: number; intervals: number; selectedProducts: number; candidates: number; plans: number };
 export interface SharedLiveFolder {
   status: 'ready' | 'needs-initialization';
   folder: string;
@@ -188,6 +190,7 @@ import type { ProjectBackupInspection, ProjectBackupRestoreInput } from './lib/p
 export type { ProductWorkflowPlan, ProductWorkflowRequest } from './lib/product-workflow-types';
 export type ProductWorkflowStatus = {
   sharingWarning?: string;
+  scopedCache?: ScopedLiveCoverage;
   preparation?: { status: 'running' | 'complete' | 'failed'; phase: string; error?: string };
   source: ProductAnalysis['sources'][number]; phase: 'transcription' | 'discovery' | 'ready'; ready: boolean; discoveryReady: boolean; busy?: boolean; needsReview?: boolean;
   transcription: LiveAnalysisState['transcription'] & { code?: string; boundaryReview?: boolean };

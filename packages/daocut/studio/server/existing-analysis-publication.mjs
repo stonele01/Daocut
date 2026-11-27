@@ -4,11 +4,16 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { HttpError } from './http.mjs';
 import { readProductAnalysis } from './product-analysis.mjs';
+import { hasSavedProductResult } from './product-preparation.mjs';
 import { productSourcePath, readProductTranscript } from './product-transcription.mjs';
 import { sharedHash } from './shared-analysis.mjs';
 import { structureTranscriptHash } from './live-analysis.mjs';
 import { restoreSharedCompositionScopes } from './shared-composition-scopes.mjs';
 import { readExistingTranscriptArtifact, readHistoricalTranscriptInput, extractOriginalTranscriptScope } from './existing-transcript-artifact.mjs';
+import { adoptScopedLiveCache, buildScopedLiveCache, isScopedLiveCacheExpansion, readScopedLiveCache, validateScopedLiveCache } from './scoped-live-cache.mjs';
+const scopedKind = 'scoped-live-cache-v1';
+const expansionKind = 'scoped-live-cache-expansion-v1';
+const scopedRows = (history, kind) => history.results.filter(row => row.catalog?.action === 'structure-plans' && row.catalog.scope === null && row.catalog.provenance?.kind === kind);
 const hashId = id => createHash('sha256').update(id).digest('hex');
 const read = async path => { try { return JSON.parse(await readFile(path, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return null; throw new HttpError(409, '已有分析文件无法完整读取，没有重新分析'); } };
 const noCache = () => new HttpError(409, '没有可发布的完整原始 AI 结果，没有重新分析');
@@ -34,7 +39,8 @@ async function inputProvenance(root, source, saved, scope) {
   } catch { /* A historical result remains viewable without claiming its old input can be reconstructed. */ }
   return output;
 }
-export function createExistingAnalysisPublication({ sharedAnalysis: shared, liveAnalysis, discovery, importNormal } = {}) {
+export function createExistingAnalysisPublication({ sharedAnalysis: shared, liveAnalysis, discovery, importNormal, probeSource } = {}) {
+  const scopedPublications = new Map();
   async function sourceFor(root, id) { const { analysis } = await readProductAnalysis(root), source = analysis.sources.find(s => s.id === id); if (!source) throw new HttpError(404, '来源不存在'); return { source, analysis }; }
   const completedCount = (catalog, payload) => catalog?.provenance?.kind !== 'shared-workflow-v1' ? catalog?.count : Number.isSafeInteger(payload.count) && payload.count >= 0 ? payload.count : payload.cues?.length ?? payload.candidates?.length ?? payload.segments?.reduce((n, part) => n + (part.cues?.length ?? 0), 0) ?? 0;
   async function artifacts(root, source, warnings = []) {
@@ -106,6 +112,102 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
     else if (descriptor.mode !== 'reuse') { const claim = await shared.acquire(descriptor); await shared.complete(root, descriptor, claim.attemptId, item.payload); }
     return { published: true, requestCount: 0, taskKey: descriptor.taskKey };
   }
+  async function publishScopedLiveCache(root, body) {
+    if (body?.confirmed !== true || !Array.isArray(body.productIds) || !Array.isArray(body.results)) throw new HttpError(400, '请确认发布已有整场结果并指定商品和方案');
+    if (!shared) throw new HttpError(409, '共享协调服务未接通');
+    const { sourceId, productIds, results, expansion } = body;
+    const { source } = await sourceFor(root, sourceId);
+    const payload = await buildScopedLiveCache(root, { sourceId, productIds, results });
+    const key = sharedHash([root, source.id, payload, expansion === true]);
+    const pending = scopedPublications.get(key);
+    if (pending) return pending;
+    const work = (async () => {
+      const history = await shared.history(root, source);
+      const [base, ...otherBases] = scopedRows(history, scopedKind);
+      const extensions = scopedRows(history, expansionKind);
+      if (otherBases.length) throw new HttpError(409, '此原片已有多个整场基础缓存，发布前需核对原记录');
+      let provenance = { kind: scopedKind };
+      if (expansion === true) {
+        if (!base || payload.coverage.selectedProducts !== payload.coverage.products || !isScopedLiveCacheExpansion(await readScopedArtifact(root, source, base), payload)) {
+          throw new HttpError(409, '扩展必须完整覆盖商品、保留基础缓存，并新增商品交付或方案');
+        }
+        provenance = { kind: expansionKind, originalCacheIdentity: base.result.sha256 };
+        if (extensions.length > 1 || extensions.length === 1 && (extensions[0].catalog.provenance.originalCacheIdentity !== base.result.sha256
+          || sharedHash(await readScopedArtifact(root, source, extensions[0])) !== sharedHash(payload))) throw new HttpError(409, '此原片已有其他扩展版本，保留现有共享缓存');
+      } else if (base && sharedHash(await readScopedArtifact(root, source, base)) !== sharedHash(payload)) {
+        throw new HttpError(409, '此原片已有整场基础缓存，请用扩展入口保留旧版读取');
+      }
+      const artifact = { action: 'structure-plans', scope: null, count: payload.plans.length, provenance, payload };
+      const descriptor = await shared.prepareExisting(root, source, artifact);
+      const { sha256, size, durationMs, identityKind } = descriptor.source;
+      const recorded = payload.source;
+      if (recorded.sha256 !== sha256 || recorded.size !== size || recorded.durationMs !== durationMs || recorded.identityKind !== (identityKind ?? 'sha256')) throw new HttpError(409, '原片与共享协调记录的身份不一致，未发布');
+      if (descriptor.mode === 'busy') throw new HttpError(409, descriptor.reason);
+      if (descriptor.mode === 'publish-pending') await shared.publish(root, source.id, descriptor.taskKey);
+      else if (descriptor.mode === 'publish-resume') await shared.resumeExisting(root, descriptor, payload);
+      else if (descriptor.mode !== 'reuse') {
+        const claim = await shared.acquire(descriptor);
+        await shared.complete(root, descriptor, claim.attemptId, payload);
+      }
+      return { published: true, requestCount: 0, taskKey: descriptor.taskKey, coverage: { ...payload.coverage, candidates: payload.candidates.length } };
+    })().finally(() => scopedPublications.delete(key));
+    scopedPublications.set(key, work);
+    return work;
+  }
+  async function readScopedArtifact(root, source, row) {
+    const { snapshot, descriptor } = await shared.historicalArtifact(root, source, row.taskKey, row.result.sha256);
+    const payload = validateScopedLiveCache(snapshot.payload);
+    if (descriptor.contract?.kind !== 'existing-ai-v1' || snapshot.dataHash !== sharedHash(payload) || row.catalog.count !== payload.plans.length) throw new HttpError(409, '整场共享缓存的发布记录校验失败');
+    return payload;
+  }
+  async function restoreScopedLiveCache(root, sourceId, expectedAnalysis, unchanged) {
+    const local = await readScopedLiveCache(root, sourceId);
+    await unchanged();
+    if (!shared) return local;
+    if (!local && hasSavedProductResult(expectedAnalysis, sourceId)) return null;
+    const { source } = await sourceFor(root, sourceId);
+    let history;
+    try { history = await shared.history(root, source); }
+    catch (error) {
+      if (!local) throw error;
+      await unchanged();
+      return local;
+    }
+    await unchanged();
+    const [base, ...otherBases] = scopedRows(history, scopedKind);
+    if (!base) return local;
+    if (otherBases.length) {
+      if (local) return { ...local, warning: '原片有多个整场基础缓存，保留本机已有版本' };
+      throw new HttpError(409, '此原片有多个整场共享缓存版本，未自动采用');
+    }
+    const [extension, ...otherExtensions] = scopedRows(history, expansionKind);
+    const adopt = async (payload, basePayload) => {
+      await unchanged();
+      return adoptScopedLiveCache(root, sourceId, payload, { expectedAnalysis, probeSource, basePayload, beforeCommit: unchanged });
+    };
+    if (!extension && local) return local;
+    let basePayload;
+    try { basePayload = await readScopedArtifact(root, source, base); }
+    catch (error) {
+      if (!local) throw error;
+      await unchanged();
+      return { ...local, warning: '基础共享缓存暂不能核验，保留本机已有版本' };
+    }
+    if (!extension) return adopt(basePayload);
+    let expanded;
+    try {
+      if (otherExtensions.length || extension.catalog.provenance.originalCacheIdentity !== base.result.sha256) throw new HttpError(409, '扩展的基础版本不明确');
+      expanded = await readScopedArtifact(root, source, extension);
+      if (expanded.coverage.selectedProducts !== expanded.coverage.products || !isScopedLiveCacheExpansion(basePayload, expanded)) throw new HttpError(409, '扩展未完整保留基础缓存');
+    } catch (error) {
+      await unchanged();
+      const kept = local ?? await adopt(basePayload);
+      return { ...kept, warning: '共享扩展未通过核验，继续使用基础缓存' };
+    }
+    await unchanged();
+    if (local?.payloadHash === sharedHash(expanded)) return local;
+    return adopt(expanded, basePayload);
+  }
   async function catalog(root, sourceId, { verifyCounts = true } = {}) {
     const { source } = await sourceFor(root, sourceId); if (!shared) throw new HttpError(409, '共享协调服务未接通');
     const state = await shared.history(root, source);
@@ -164,7 +266,7 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
       return { imported: true, needsReview: true, runId: imported.runId, reason: '原始 AI 商品建议已保存，请在拆品建议中核对并明确采用；没有替换当前商品和人工范围', requestCount: 0 };
     }
   }
-  return { inventory, plan, publish, catalog, preview, importResult,
+  return { inventory, plan, publish, publishScopedLiveCache, restoreScopedLiveCache, catalog, preview, importResult,
     withReadScope: work => (shared?.withReadScope ? shared.withReadScope(work) : work()),
     restoreCompositions: async (root, sourceId, expected) => {
       const { source } = await sourceFor(root, sourceId);

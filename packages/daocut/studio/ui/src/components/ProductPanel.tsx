@@ -142,7 +142,7 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
   const source = sources.find(item => item.id === sourceId);
   const preparing = transcribing || preparation?.preparation?.status === 'running' || preparation?.discovery.status === 'running';
   const reviewDiscovery = !needsTranscript && preparation?.needsReview;
-  const prepared = !needsTranscript && preparation?.discoveryReady && !reviewDiscovery;
+  const prepared = !!preparation?.scopedCache || !needsTranscript && preparation?.discoveryReady && !reviewDiscovery;
   const readBlocked = state?.transcription.code === 'ASR_READ_BLOCKED';
   const transcriptLabel = readBlocked ? '重新检查原片和字幕' : reviewTranscript ? '核对转写' : reviewDiscovery ? '核对拆品' : transcribing ? '转写中…' : preparing ? '拆品中…' : needsTranscript ? state?.transcription.status === 'failed' ? '重试转写' : '转写' : '继续拆品';
   const transcription = source && <section aria-label="原视频转写" className="-order-2 shrink-0 space-y-2 border-b border-[var(--border)] px-3 py-3 transition duration-150">
@@ -280,7 +280,7 @@ export function ProductPanel(props: ProductPanelProps) {
   }, [props.projectId, sourceId, refresh]);
   return <>
     {(sharedOpen || sharedError) && <div aria-label="已有分析读取状态" role="status" className="shrink-0 border-b border-[var(--border)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text-muted)] transition duration-150">
-      {sharedOpen && <p>{sharedOpen.status === 'ready' ? '已读取已有分析，可直接预览和选材' : sharedOpen.status === 'empty' ? '当前视频尚无已保存的共享分析' : sharedOpen.status === 'review-required' ? '已有分析需要核对，请查看素材与拆品记录' : '已有共享分析暂未读取，请检查连接或素材与拆品记录'}</p>}
+      {sharedOpen && <p>{sharedOpen.scopedCache ? `识别 ${sharedOpen.scopedCache.products} 个商品 · ${sharedOpen.scopedCache.intervals} 段讲解。已交付其中 ${sharedOpen.scopedCache.selectedProducts} 个商品的共享分析 · ${sharedOpen.scopedCache.candidates} 条话术 · ${sharedOpen.scopedCache.plans} 条方案` : sharedOpen.status === 'ready' ? '已读取已有分析，可直接预览和选材' : sharedOpen.status === 'empty' ? '当前视频尚无已保存的共享分析' : sharedOpen.status === 'review-required' ? '已有分析需要核对，请查看素材与拆品记录' : '已有共享分析暂未读取，请检查连接或素材与拆品记录'}</p>}
       {sourceId && <button type="button" className={btn} disabled={reading} onClick={() => void resume()}>{reading ? (() => {
         const phaseNames: Record<string, string> = { catalog: '读取目录', import: '导入分析', compositions: '恢复拼结构', layout: '同步关联' };
         const phaseText = resumeProgress?.phase ? phaseNames[resumeProgress.phase] || resumeProgress.phase : '';
@@ -338,10 +338,23 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, files, currentSou
   const selectedRange = ranges.find(range => range.id === selected.intervalId && range.sourceId === selected.sourceId);
   const savedRange = selectedRange && savedStructureRange(analysis, selectedRange);
   const analysisRange = productAnalysisRange(analysis, selectedProductId ?? '', selectedRange);
-  const currentRanges = analysis.intervals.filter(r => r.productId === selectedProductId && !r.sharedLayoutHidden);
+  // Same display order as the product ranges (source, then start time); saved interval order is not chronological.
+  const currentRanges = analysis.intervals.filter(r => r.productId === selectedProductId && !r.sharedLayoutHidden)
+    .sort((a, b) => a.sourceId.localeCompare(b.sourceId) || a.startMs - b.startMs);
   const analysisRanges = currentRanges.length ? currentRanges : ranges;
   const selectedIds = new Set([selectedRange?.id, savedRange?.id, ...(selectedRange?.joinedScopeIds ?? []), ...(savedRange?.joinedScopeIds ?? [])]);
   const allCandidates = product ? productResultCandidates(analysis, product.id) : [];
+  const sharedProductRanges = analysisRange && allCandidates.some(candidate => candidate.sourceId === analysisRange.sourceId && candidate.origin === 'shared-scoped-live')
+    ? currentRanges.filter(range => range.sourceId === analysisRange.sourceId && !range.joinedScopeIds?.length) : [];
+  const wholeProductScope = analysisRange && sharedProductRanges.length > 1 ? {
+    sourceId: analysisRange.sourceId, productId: analysisRange.productId, intervalId: '__all__',
+    startMs: sharedProductRanges[0]!.startMs, endMs: Math.max(...sharedProductRanges.map(range => range.endMs)),
+  } : null;
+  const showLecturePlans = () => {
+    if (!analysisRange) return;
+    const saved = structureRequestRange(analysis, analysisRange);
+    onCompose?.({ sourceId: saved.sourceId, productId: saved.productId, intervalId: saved.id, startMs: saved.startMs, endMs: saved.endMs }, !wholeProductScope);
+  };
   const candidates = allCandidates.filter(c => candidateScope === 'product' || c.sourceId === selected.sourceId && selectedIds.has(c.intervalId));
   const recoveryNotice = !candidates.length ? productRecoveryNotice(analysis, selectedRange?.id ?? analysisRange?.id) : undefined;
   const recovered = !!savedRange && (savedRange.id !== selectedRange?.id || savedRange.kind === 'historical-analysis');
@@ -386,7 +399,12 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, files, currentSou
               {!!candidateCounts.get(p.id) && <span className="text-[11px] text-[var(--accent)]">{candidateCounts.get(p.id)} 条话术</span>}
             </button>
 
-            {cardSelected && <div className="flex flex-wrap items-center gap-2 border-t border-[var(--accent)]/15 pt-2.5">{onReturnToProject ? <button type="button" className={btn} onClick={onReturnToProject}>返回工程分析</button> : recovered && allCandidates.length && !analysisRange?.joinedScopeIds?.length ? <button type="button" className={`${btn} min-h-9 flex-1`} onClick={showSavedAnalysis}>查看已有分析</button> : action}{onCompose && <button type="button" className={`${btn} min-h-9 rounded-md px-3 text-[12px]`} disabled={!analysisRange} onClick={() => { const range = analysisRange; if (range) { const saved = structureRequestRange(analysis, range); onCompose({ sourceId: saved.sourceId, productId: saved.productId, intervalId: saved.id, startMs: saved.startMs, endMs: saved.endMs }); } }}>拼结构</button>}<button type="button" className={`${btn} min-h-9 shrink-0 rounded-md px-3 text-[12px]`} disabled={busy || !!onReturnToProject} aria-label={`编辑商品名称：${p.name}`} onClick={() => { setProductName(p.name); setError(''); setRenaming(true); }}>编辑</button></div>}
+            {cardSelected && <div className="flex flex-wrap items-center gap-2 border-t border-[var(--accent)]/15 pt-2.5">
+              {onReturnToProject ? <button type="button" className={btn} onClick={onReturnToProject}>返回工程分析</button> : recovered && allCandidates.length && !analysisRange?.joinedScopeIds?.length ? <button type="button" className={`${btn} min-h-9 flex-1`} onClick={showSavedAnalysis}>查看已有分析</button> : action}
+              {onCompose && wholeProductScope && <button type="button" className={`${btn} min-h-9 rounded-md px-3 text-[12px]`} onClick={() => onCompose(wholeProductScope, false)}>查看商品全部方案</button>}
+              {onCompose && <button type="button" className={`${btn} min-h-9 rounded-md px-3 text-[12px]`} disabled={!analysisRange} onClick={showLecturePlans}>{wholeProductScope ? '查看本段方案' : '拼结构'}</button>}
+              <button type="button" className={`${btn} min-h-9 shrink-0 rounded-md px-3 text-[12px]`} disabled={busy || !!onReturnToProject} aria-label={`编辑商品名称：${p.name}`} onClick={() => { setProductName(p.name); setError(''); setRenaming(true); }}>编辑</button>
+            </div>}
           </>}
         </div>;
       }} />

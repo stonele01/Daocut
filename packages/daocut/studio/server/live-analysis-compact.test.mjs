@@ -24,7 +24,7 @@ async function setup(t) {
     { id: 'first', sourceId: 's', productId: 'p', startMs: 10000, endMs: 18000 },
     { id: 'return', sourceId: 's', productId: 'p', startMs: 30000, endMs: 33000 },
   ], candidates: [] }, probe);
-  return { root, options: { modelIdentity: 'isolated-compact-mock', probeSource: probe, transcribe: async () => assert.fail('must reuse saved transcription'), readTranscript: async () => ({ cues: [...cues, outside] }), structureWindowPolicy: policy } };
+  return { root, options: { modelIdentity: 'isolated-compact-mock', probeSource: probe, transcribe: async () => assert.fail('must reuse saved transcription'), readTranscript: async () => ({ cues: [...cues, outside] }), structureWindowPolicy: policy, structureWindowConcurrency: 1 } };
 }
 
 async function analyze(route, root, body = {}) {

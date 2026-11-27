@@ -29,9 +29,11 @@ export function inspectAiCuratedInput(engineInput) {
     const vt = item.details?.visualTag ?? engineInput.localVisualTags?.[item.candidateId];
     if (isPriceComp) s += 120;
     if (isAnchor) s += 90;
+    if (item.review.roles.includes('offer')) s += 75;
     if (item.review.roles.includes('price') && item.review.roles.includes('purchase')) s += 45;
     if (item.review.emotionHook || detectEmotionHook(item.text).isEmotionHook) s += 55;
     if (item.review.roles.includes('pain')) s += 40;
+    if (item.review.roles.includes('core') && (item.review.coreTier === 'primary' || item.review.actionProtected)) s += 45;
     if (Number.isFinite(item.review.acousticBoost)) s += item.review.acousticBoost;
     if (isPriceComp && (item.review.highVolume || item.review.fastSpeechRate || item.review.emotionHook)) s += 20;
     if (vt?.vlmLabel === 'closeup_showcase') s += 15;

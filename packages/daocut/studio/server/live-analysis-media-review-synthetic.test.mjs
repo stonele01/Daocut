@@ -65,7 +65,9 @@ test('selected lecture uses real existing media tools once and shares saved evid
     modelClient: async ({ input }) => {
       modelCalls++;
       const request = JSON.parse(input);
-      assert.deepEqual(request.cues, cues.slice(0,3));
+      // Indexed encoding adds `index`, and 0.2.94 attaches local `acoustic` features; the selected cue text/times are unchanged.
+      assert.deepEqual(request.cues.map(({ startMs, endMs, text }) => ({ startMs, endMs, text })), cues.slice(0,3));
+      assert.deepEqual(request.cues.map(cue => cue.index), [0, 1, 2]);
       assert.deepEqual([request.rangeStartMs,request.rangeEndMs],[500,4500]);
       return structuredClone(compact);
     },

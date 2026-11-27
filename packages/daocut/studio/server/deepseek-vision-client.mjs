@@ -193,49 +193,64 @@ export function createDeepSeekVisionClient({
           ],
         };
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      timer.unref?.();
-      try {
-        let res;
+      for (let retry = 0; ; retry++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        timer.unref?.();
+        let shouldRetryAfterMs = 0;
         try {
-          res = await fetchImpl(endpoint, {
-            method: 'POST',
-            redirect: 'error',
-            signal: controller.signal,
-            headers: {
-              'content-type': 'application/json',
-              authorization: `Bearer ${apiKey}`,
-            },
-            body: JSON.stringify(payload),
-          });
-        } catch (/** @type {any} */ err) {
-          throw controller.signal.aborted || err?.name === 'AbortError' || err?.name === 'TimeoutError'
-            ? failure('MODEL_TIMEOUT', '视觉模型请求超时')
-            : failure('MODEL_NETWORK', redact(err?.message || '视觉模型网络请求失败'));
+          let res;
+          try {
+            res = await fetchImpl(endpoint, {
+              method: 'POST',
+              redirect: 'error',
+              signal: controller.signal,
+              headers: {
+                'content-type': 'application/json',
+                authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify(payload),
+            });
+          } catch (/** @type {any} */ err) {
+            throw controller.signal.aborted || err?.name === 'AbortError' || err?.name === 'TimeoutError'
+              ? failure('MODEL_TIMEOUT', '视觉模型请求超时')
+              : failure('MODEL_NETWORK', redact(err?.message || '视觉模型网络请求失败'));
+          }
+          if (!res.ok) {
+            const errBody = await res.text().catch(() => '');
+            if ((res.status === 429 || res.status === 503) && retry < 3) {
+              const headerSec = Number(res.headers?.get?.('retry-after'));
+              shouldRetryAfterMs = Number.isFinite(headerSec) && headerSec > 0
+                ? Math.min(30_000, Math.round(headerSec * 1000))
+                : Math.min(12_000, 1000 * (2 ** retry)) + Math.floor(Math.random() * 300);
+            } else {
+              throw failure('MODEL_HTTP', `视觉模型 HTTP ${res.status}: ${redact(errBody.slice(0, 240))}`, { httpStatus: res.status });
+            }
+          } else {
+            const body = await res.json().catch(() => {
+              throw failure('MODEL_INVALID_JSON', '视觉模型响应非 JSON');
+            });
+            const rawText = fmt === 'chat' ? extractChatText(body) : extractResponsesText(body);
+            const parsed = parseJsonResponse(rawText);
+            const receipt = {
+              provider: 'deepseek',
+              model,
+              apiFormat: fmt,
+              endpoint,
+              requestId: typeof body?.id === 'string' ? redact(body.id.slice(0, 200)) : null,
+              httpStatus: res.status,
+              usage: body?.usage ?? null,
+            };
+            await onReceipt?.(receipt);
+            return parsed;
+          }
+        } finally {
+          clearTimeout(timer);
         }
-        if (!res.ok) {
-          const errBody = await res.text().catch(() => '');
-          throw failure('MODEL_HTTP', `视觉模型 HTTP ${res.status}: ${redact(errBody.slice(0, 240))}`, { httpStatus: res.status });
-        }
-        const body = await res.json().catch(() => {
-          throw failure('MODEL_INVALID_JSON', '视觉模型响应非 JSON');
+        await new Promise((resolve) => {
+          const wait = setTimeout(resolve, shouldRetryAfterMs);
+          wait.unref?.();
         });
-        const rawText = fmt === 'chat' ? extractChatText(body) : extractResponsesText(body);
-        const parsed = parseJsonResponse(rawText);
-        const receipt = {
-          provider: 'deepseek',
-          model,
-          apiFormat: fmt,
-          endpoint,
-          requestId: typeof body?.id === 'string' ? redact(body.id.slice(0, 200)) : null,
-          httpStatus: res.status,
-          usage: body?.usage ?? null,
-        };
-        await onReceipt?.(receipt);
-        return parsed;
-      } finally {
-        clearTimeout(timer);
       }
     };
 

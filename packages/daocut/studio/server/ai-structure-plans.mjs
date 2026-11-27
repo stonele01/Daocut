@@ -14,6 +14,7 @@ import { AI_STRUCTURE_REQUIRED_VERSION, inspectAiRequiredInput, getAiRequiredCov
 import { EDITOR_GRADE_VERSION, FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
 import { isPartialRecovery, recoverDeepSeekTextResponse } from './text-structure.mjs';
 import { AI_STRUCTURE_VERSION, AI_STRUCTURE_VERSIONS, PREVIOUS_AI_STRUCTURE_VERSION, aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
+import { readScopedLiveCache } from './scoped-live-cache.mjs';
 
 const directory = root => join(root, '.film', 'ai-structure-plans');
 const read = async file => { try { return JSON.parse(await readFile(file, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return null; throw new HttpError(409, 'AI 方案记录无法读取，原记录保留'); } };
@@ -573,6 +574,24 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     ? withReviewedStructurePlans(m, state, sharedAnalysis, previousFor, verifiedReply, validateRound)
     : state;
   async function status(root, request) {
+    const { sourceId, productId, intervalId } = request ?? {};
+    if (sourceId && productId && intervalId && (!request.rulesVersion || request.rulesVersion === AI_STRUCTURE_VERSION)) {
+      const cache = await readScopedLiveCache(root, sourceId);
+      if (cache?.productIds.includes(productId)) {
+        const all = intervalId === '__all__' || request.includeAllIntervals === true;
+        const plans = cache.plans.filter(plan => plan.scope.productId === productId
+          && (all || plan.scope.intervalId === intervalId || plan.scope.intervalId === '__all__' && plan.clips.every(clip => clip.intervalId === intervalId)));
+        // Include the actual imported plan revision in the task identity used by private drafts and export.
+        const taskKey = sharedHash({ kind: 'scoped-live-cache', sourceId, productId, intervalId, plans });
+        if (!request.taskKey || request.taskKey === taskKey) return {
+          status: 'complete', taskKey, version: AI_STRUCTURE_VERSION, currentRulesVersion: AI_STRUCTURE_VERSION,
+          savedVersions: [{ version: AI_STRUCTURE_VERSION, taskKey }], generationMethod: 'ai', plans,
+          complete: true, allValidCombinationsEnumerated: false, materialComplete: true,
+          context: { sourceId, productId, intervalId, visibility: 'shared' },
+          issues: [], canContinue: false, recoverable: false, retryable: false, requestCount: 0,
+        };
+      }
+    }
     const m = await material(root, request);
     const state = await currentStatus(root, request, m);
     return withReviewed(m, state);

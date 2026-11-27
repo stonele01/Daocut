@@ -41,7 +41,8 @@ const prices = [
 const validate = (input, plans, extra = {}, options) => validateAiStructureResponse(input, { schema: AI_STRUCTURE_VERSION, prices, plans, ...extra }, options);
 
 test('the current rule accepts three selling points within 30–40 seconds and keeps v9 strict', () => {
-  const input = fixture(), route = ['c0', 'c1', 'c4', 'c6', 'c7', 'c9'];
+  // v12 Golden 5-Stage: all selling points (c1, c6, c7) precede the transaction price (c4), purchase closes.
+  const input = fixture(), route = ['c0', 'c1', 'c6', 'c7', 'c4', 'c9'];
   for (const list of [input.engineInput.cues, input.engineInput.candidates]) {
     for (const [index, cue] of list.entries()) {
       cue.startMs = index * 8500;
@@ -140,6 +141,39 @@ test('old current labels do not override the contextual price review, and a pric
   assert.deepEqual(request.units.find(unit => unit.id === 'c2').cueRange, [122, 122]);
 });
 
+test('v12 discards a price-audit row for an eligible ordinary unit without changing its normal use', () => {
+  const input = fixture();
+  const route = ['c0', 'c1', 'c4', 'c5'];
+  const mistaken = { id: 'c1', kind: 'current', evidence: [121, 999] };
+  const raw = { schema: AI_STRUCTURE_VERSION, prices: [...prices, mistaken], plans: [route] };
+  const saved = structuredClone(raw);
+  const baseline = validate(input, [route]);
+  const fixed = validateAiStructureResponse(input, raw);
+  assert.equal(fixed.plans.length, 1);
+  assert.deepEqual(fixed.plans, baseline.plans);
+  assert.deepEqual(fixed.sequences, [route], 'the ordinary selling point stays in the same plan');
+  assert.deepEqual(fixed.prices, baseline.prices);
+  assert.deepEqual(fixed.issues.filter(issue => issue.code === 'AI_NON_QUOTE_ROW_IGNORED').map(issue => issue.candidateId), ['c1']);
+  assert.deepEqual(raw, saved, 'do not rewrite the stored model response');
+  assert.equal(validate(input, [['c0', 'c1', 'c8', 'c5']], { prices: [...prices, mistaken] }).plans.length, 0,
+    'an ordinary unit cannot substitute for the required current quote');
+  assert.doesNotThrow(() => validate(input, [], { prices: [...prices, mistaken] }), 'an ignored ordinary row does not create a batch failure');
+});
+
+test('ordinary-row tolerance leaves true quote uniqueness and original evidence strict', () => {
+  const input = fixture();
+  const extra = { id: 'c1', kind: 'current', evidence: [121] };
+  const check = table => validate(input, [], { prices: [...table, extra] });
+  assert.throws(() => check(prices.slice(1)), /全部价格/);
+  assert.throws(() => check([...prices, prices[2]]), /不得遗漏或重复/);
+  assert.throws(() => check(prices.map(row => row.id === 'c4' ? { ...row, evidence: [999] } : row)), /真实话术和字幕编号/);
+  assert.throws(() => check(prices.map(row => row.id === 'c4' ? { ...row, evidence: [123] } : row)), /自身的原字幕依据/);
+  assert.throws(() => check(prices.map(row => row.id === 'c2' ? { ...row, replacedBy: ['c1'] } : row)), /实际的替代报价/);
+  assert.throws(() => check([...prices, { ...extra, id: 'unknown' }]), /真实话术和字幕编号/);
+  assert.throws(() => validateAiStructureResponse(input, { schema: 'ai-structure-plans-v10', prices: [...prices, extra], plans: [] }), /不得遗漏或重复/,
+    'older stored contracts are interpreted under their original rule');
+});
+
 test('different currently valid specifications are not automatically replaced by a later or lower number', () => {
   const input = fixture();
   input.engineInput.candidates[2].details.composition.conditions = { 规格: '大瓶' };
@@ -169,7 +203,7 @@ test('a misclassified reference quote blocks dependent plans without discarding 
 });
 
 test('a verified saved response is rechecked without changing the original result or calling the model', async t => {
-  const base = resolve('../../.tmp/priced-recheck'); await mkdir(base, { recursive: true });
+  const base = resolve(import.meta.dirname, '../../../../.tmp/priced-recheck'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(join(base, 'case-'));
   t.after(async () => { assert.ok(resolve(root).startsWith(base + sep)); await rm(root, { recursive: true, force: true }); });
   const input = fixture(); input.analysisVersion = 'original-analysis'; input.semanticVersion = 'original-semantics';
