@@ -131,7 +131,7 @@ export function isOffscreenAssistantCue(cue, speakerStats = null) {
 /**
  * Classify a candidate segment's dominant speaker (`host` or `offscreen_assistant`).
  * Any candidate dominated by a non-primary speaker or >=35% non-primary/mismatched audio is blocked as `offscreen_assistant`.
- * @param {Array<{ text?: string, startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }>} lines
+ * @param {Array<{ text?: string, startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, emotion?: string, events?: string[], volume?: number, speechRate?: number, additions?: { speaker?: string, emotion?: string, events?: string[], volume?: number, speechRate?: number } }>} lines
  * @param {ReturnType<typeof analyzeSpeakers> | null} [speakerStats]
  */
 export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
@@ -148,8 +148,9 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
     const speakerLabels = lines.map(c => String(c?.speaker ?? c?.additions?.speaker ?? '').trim()).filter(Boolean);
     const noOtherSpeaker = !speakerStats?.enabled || speakerLabels.every(sp => sp === speakerStats.primarySpeaker);
     const isHighEnergyHostShout = noOtherSpeaker
-      && HOST_HIGH_ENERGY_CLAIM_RE.test(joinedText)
-      && !OFFSCREEN_EXCLUSION_RE.test(joinedText);
+      && !OFFSCREEN_EXCLUSION_RE.test(joinedText)
+      && !isStandaloneBackchannelClause(joinedText, totalDuration)
+      && (HOST_HIGH_ENERGY_CLAIM_RE.test(joinedText) || detectEmotionHook(joinedText, lines).isEmotionHook);
     if (!isHighEnergyHostShout) {
       return {
         speaker: speakerStats?.primarySpeaker ? `${speakerStats.primarySpeaker}_acoustic_mismatch` : 'acoustic_mismatch',
@@ -1403,7 +1404,8 @@ export function mergeAdjacentCleanClips(clips, {
     const nextCand = candidatesById?.get(next.candidateIds?.[0] ?? next.candidateId);
     if (prevCand?.intervalId && nextCand?.intervalId && prevCand.intervalId !== nextCand.intervalId) return false;
     const gapMs = next.startMs - prev.endMs;
-    if (!Number.isFinite(gapMs) || gapMs < 0 || gapMs > maxGapMs) return false;
+    const pairMaxGapMs = Math.max(maxGapMs, Number(next.closingMicroBoundGapMs) || 0);
+    if (!Number.isFinite(gapMs) || gapMs < 0 || gapMs > pairMaxGapMs) return false;
     if (totalDurationMs + gapMs > maxTotalDurationMs) return false;
     if (gapMs === 0) return true;
     if (!normalizedWords.length) return false;
@@ -1472,15 +1474,17 @@ export function mergeAdjacentCleanClips(clips, {
       merged.push(clip);
     }
   }
-  return merged;
+  return merged.map(({ closingMicroBoundGapMs, ...clip }) => clip);
 }
 
 export const SELF_CORRECTION_RE = /^(?:(?:哎呀|哎哟)[，,！!、\s]*(?:说错话?了|讲错了|喊错了|搞错了|报错了|口误|不对|不是的?)|不对|啊不对|不是的?(?:[，,]|发|是)|说错话?了|讲错了|喊错了|搞错了|报错了|口误)/u;
 
-const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|老板|扣个[1一]|换好?电池|拿个?样板|杂音|找我们啊)/u;
+const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|改好了没|老板|扣个?[1一]|打个?[1一]|换好?电池|拿个?样板|拿一?下(?:样品|链接)|杂音|找我们啊|好了[，,]?过款了|多少米[？?]?$)/u;
+const OFFSCREEN_REVIEW_NOTE_RE = /助播\/场控插话|offscreen_assistant/u;
+const ADVISORY_NOTE_SELF_RE = /(?:仅依据\s*ASR|未检查原音及画面|库存还是名额|现场操作指令|数量关系不明确|依存前文|对比基准)/u;
 const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|只收你|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍)|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*(?:上|清)(?:$|[\s，,。！？!?])|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$)))/u;
 const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍|改价\s*(?:\d|[零一二两三四五六七八九十百])|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$))|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
-const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但是|但|不过|而是|要不然|否则|然后|同时|另外|还有|以及|它这个|这也是为什么|正因为|那这样的话)/u;
+export const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但是|但|不过|而是|要不然|否则|然后|同时|另外|还有|以及|它这个|这也是为什么|正因为|那这样的话)/u;
 
 /**
  * Determine whether an item tagged `offscreen_assistant` is actually an excited
@@ -1506,6 +1510,40 @@ export function isHostHighEnergyClaim(candidate, review, vt) {
     || review.emotion === 'angry'
     || review.emotion === 'excited'
     || HOST_HIGH_ENERGY_SIGNAL_TEXT_RE.test(text);
+}
+
+/**
+ * Determine whether an item tagged `offscreen_assistant` (due to mic/position shift)
+ * is visually confirmed as the on-camera host/closeup with no crew chatter or blocking notes.
+ * @param {any} candidate
+ * @param {any} review
+ * @param {any} [vt]
+ * @returns {boolean}
+ */
+export function isVisuallyVerifiedHostSpeech(candidate, review, vt) {
+  if (!review || review.speakerRole !== 'offscreen_assistant') return false;
+  if (!vt || vt.visualReject === true || !['host_up_facing', 'closeup_showcase'].includes(vt.vlmLabel)) return false;
+  if (review.subject?.kind === 'other' || review.subject?.kind === 'unknown') return false;
+  if (!Array.isArray(review.roles) || !review.roles.length) return false;
+  if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
+  const text = String(candidate?.text ?? '').trim();
+  const dur = Math.max(0, Number(candidate?.endMs ?? 0) - Number(candidate?.startMs ?? 0));
+  if (!text || OFFSCREEN_EXCLUSION_RE.test(text) || isStandaloneBackchannelClause(text, dur)) return false;
+  const notes = Array.isArray(candidate?.details?.review) ? candidate.details.review : [];
+  const hasBlockingNote = notes.some((/** @type {unknown} */ n) => typeof n === 'string' && n.trim() && !OFFSCREEN_REVIEW_NOTE_RE.test(n) && !ADVISORY_NOTE_SELF_RE.test(n));
+  if (hasBlockingNote) return false;
+  return true;
+}
+
+/**
+ * Unified host rescue predicate: either an excited host deal/CTA claim or visually verified on-camera host speech.
+ * @param {any} candidate
+ * @param {any} review
+ * @param {any} [vt]
+ * @returns {boolean}
+ */
+export function isHostConfirmedSpeech(candidate, review, vt) {
+  return isHostHighEnergyClaim(candidate, review, vt) || isVisuallyVerifiedHostSpeech(candidate, review, vt);
 }
 
 /**
@@ -1667,27 +1705,136 @@ export function healSemanticBreathingBlocks(entries, { engine, byId, reviews, el
     const dur = (cur.endMs ?? 0) - (cur.startMs ?? 0);
     const cleanLen = String(cur.text ?? '').replace(/[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu, '').length;
     if (dur < 1000 && cleanLen <= 4 && i < work.length - 1) {
+      const roles = cur.item?.review?.roles ?? [];
+      const isPriceMicro = roles.includes('price');
+      const maxGap = isPriceMicro ? 1500 : 1200;
       const preItem = eligible
         .filter((/** @type {any} */ item) => item.candidateId !== cur.id
           && (byIdMap.get(item.candidateId)?.sourceId ?? engine?.scope?.sourceId) === src
-          && item.endMs <= cur.startMs && (cur.startMs - item.endMs) <= 800
-          && (item.endMs - item.startMs) <= 3500)
+          && item.endMs <= cur.startMs && (cur.startMs - item.endMs) <= maxGap
+          && (item.endMs - item.startMs) <= 4500)
         .sort((/** @type {any} */ a, /** @type {any} */ b) => b.endMs - a.endMs)[0];
       const preCand = preItem && byIdMap.get(preItem.candidateId);
       const preRoles = preItem?.review?.roles ?? [];
-      const roles = cur.item?.review?.roles ?? [];
-      if (preItem && preCand && vtOk(preCand)
+      const canUsePre = Boolean(
+        preItem && preCand && vtOk(preCand)
         && !preRoles.includes('purchase')
         && !work.some((/** @type {any} */ entry) => entry.id === preItem.candidateId)
         && !overlapsAny(work, preCand)
-        && totalMs(work) + (preCand.endMs - preCand.startMs) <= maxTotalMs) {
+        && totalMs(work) + (preCand.endMs - preCand.startMs) <= maxTotalMs,
+      );
+      if (canUsePre) {
         work.splice(i, 0, { ...makeEntry(preItem, cur.origPart ?? i), breathingBound: true });
         cur.breathingBound = true;
+        if ((cur.startMs - preItem.endMs) > 1200) cur.closingMicroBoundGapMs = 1500;
         i += 1;
-      } else if (roles.length && !roles.some((/** @type {string} */ r) => ['core', 'pain', 'price', 'offer', 'purchase', 'intro'].includes(r))
-        && canSafelyMoveOrDropClip(work, i, reviews)) {
+        continue;
+      }
+
+      const nextCandidates = eligible
+        .filter((/** @type {any} */ item) => {
+          if (item.candidateId === cur.id) return false;
+          if ((byIdMap.get(item.candidateId)?.sourceId ?? engine?.scope?.sourceId) !== src) return false;
+          if (item.startMs < cur.endMs || (item.startMs - cur.endMs) > maxGap) return false;
+          if ((item.endMs - item.startMs) > 4500) return false;
+          const nextRoles = item.review?.roles ?? [];
+          if (nextRoles.includes('purchase')) return false;
+          const nextCand = byIdMap.get(item.candidateId);
+          return Boolean(
+            nextCand && vtOk(nextCand)
+            && !work.some((/** @type {any} */ entry) => entry.id === item.candidateId)
+            && !overlapsAny(work, nextCand)
+            && totalMs(work) + (nextCand.endMs - nextCand.startMs) <= maxTotalMs,
+          );
+        })
+        .sort((/** @type {any} */ a, /** @type {any} */ b) => {
+          if (isPriceMicro) {
+            const aStage3OrIntro = (a.review?.roles ?? []).some((/** @type {string} */ r) => ['core', 'pain', 'trust', 'story', 'intro'].includes(r)) ? 1 : 0;
+            const bStage3OrIntro = (b.review?.roles ?? []).some((/** @type {string} */ r) => ['core', 'pain', 'trust', 'story', 'intro'].includes(r)) ? 1 : 0;
+            if (aStage3OrIntro !== bStage3OrIntro) return aStage3OrIntro - bStage3OrIntro;
+          }
+          return a.startMs - b.startMs;
+        });
+      const nextItem = nextCandidates[0];
+      if (nextItem) {
+        cur.breathingBound = true;
+        work.splice(i + 1, 0, {
+          ...makeEntry(nextItem, cur.origPart ?? i),
+          breathingBound: true,
+          ...((nextItem.startMs - cur.endMs) > 1200 ? { closingMicroBoundGapMs: 1500 } : {}),
+        });
+        i += 1;
+        continue;
+      }
+
+      const isCriticalRole = roles.includes('price') || roles.includes('offer') || roles.includes('purchase');
+      const hasOtherCore = !roles.includes('core')
+        || work.some((/** @type {any} */ entry, /** @type {number} */ idx) => idx !== i && entry.item?.review?.roles?.includes('core'));
+      const hasOtherIntro = !roles.includes('intro') || Boolean(engine?.optionalIntro)
+        || work.some((/** @type {any} */ entry, /** @type {number} */ idx) => idx !== i && entry.item?.review?.roles?.includes('intro'));
+      const hasDependent = work.some((/** @type {any} */ entry, /** @type {number} */ idx) => idx !== i && entry.item?.review?.requires?.includes(cur.id));
+      if (!isCriticalRole && hasOtherCore && hasOtherIntro && !hasDependent && canSafelyMoveOrDropClip(work, i, reviews)) {
         work.splice(i, 1);
         i -= 1;
+      }
+    }
+  }
+
+  // 4) Bind <1000ms closing `purchase` micro-patch with an adjacent (<=1500ms) `price` or `offer` quote.
+  if (work.length >= 2) {
+    const lastIdx = work.length - 1;
+    const cur = work[lastIdx];
+    const curRoles = cur.item?.review?.roles ?? [];
+    const curDur = (cur.endMs ?? 0) - (cur.startMs ?? 0);
+    const curCleanLen = String(cur.text ?? '').replace(/[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu, '').length;
+    if (curRoles.includes('purchase') && curDur < 1000 && curCleanLen <= 4) {
+      const src = cur.candidate?.sourceId ?? engine?.scope?.sourceId;
+      const isEligiblePriceOrOffer = (/** @type {any} */ item) => {
+        if (!item || item.candidateId === cur.id) return false;
+        const roles = item.review?.roles ?? [];
+        if (!roles.includes('price') && !roles.includes('offer')) return false;
+        const cand = byIdMap.get(item.candidateId);
+        return Boolean(cand && (cand.sourceId ?? engine?.scope?.sourceId) === src && vtOk(cand));
+      };
+      const beforeAdj = eligible
+        .filter((/** @type {any} */ item) => isEligiblePriceOrOffer(item) && item.endMs <= cur.startMs && (cur.startMs - item.endMs) <= 1500)
+        .sort((/** @type {any} */ a, /** @type {any} */ b) => b.endMs - a.endMs)[0];
+      const afterAdj = eligible
+        .filter((/** @type {any} */ item) => isEligiblePriceOrOffer(item) && item.startMs >= cur.endMs && (item.startMs - cur.endMs) <= 1500)
+        .sort((/** @type {any} */ a, /** @type {any} */ b) => a.startMs - b.startMs)[0];
+      if (beforeAdj) {
+        const prevEntry = work[lastIdx - 1];
+        if (prevEntry?.id === beforeAdj.candidateId) {
+          cur.breathingBound = true;
+          cur.closingMicroBoundGapMs = 1500;
+        } else {
+          const beforeCand = byIdMap.get(beforeAdj.candidateId);
+          if (beforeCand && !work.some((/** @type {any} */ e) => e.id === beforeAdj.candidateId)
+            && !overlapsAny(work, beforeCand)
+            && totalMs(work) + (beforeCand.endMs - beforeCand.startMs) <= maxTotalMs) {
+            work.splice(lastIdx, 0, { ...makeEntry(beforeAdj, cur.origPart ?? lastIdx), breathingBound: true });
+            cur.breathingBound = true;
+            cur.closingMicroBoundGapMs = 1500;
+          }
+        }
+      } else if (afterAdj) {
+        const existingIdx = work.findIndex((/** @type {any} */ e) => e.id === afterAdj.candidateId);
+        if (existingIdx >= 0) {
+          const hasLaterDependent = work.slice(existingIdx + 1).some((/** @type {any} */ e) => e.item?.review?.requires?.includes(afterAdj.candidateId));
+          if (existingIdx > 0 && existingIdx < lastIdx && !hasLaterDependent
+            && (existingIdx === lastIdx - 1 || canSafelyMoveOrDropClip(work, existingIdx, reviews))) {
+            const [moved] = work.splice(existingIdx, 1);
+            cur.breathingBound = true;
+            work.push({ ...moved, breathingBound: true, closingMicroBoundWithPrevPurchase: true, closingMicroBoundGapMs: 1500 });
+          }
+        } else {
+          const afterCand = byIdMap.get(afterAdj.candidateId);
+          if (afterCand && !overlapsAny(work, afterCand)
+            && totalMs(work) + (afterCand.endMs - afterCand.startMs) <= maxTotalMs) {
+            cur.breathingBound = true;
+            work.push({ ...makeEntry(afterAdj, cur.origPart ?? lastIdx), breathingBound: true, closingMicroBoundWithPrevPurchase: true, closingMicroBoundGapMs: 1500 });
+          }
+        }
       }
     }
   }

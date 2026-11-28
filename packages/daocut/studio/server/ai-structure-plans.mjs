@@ -389,12 +389,38 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
       model: { ...publicModel(round.model), reasoningEffort: round.model?.reasoningEffort },
       outputTokens: round.receipt.usage.output_tokens,
     } } : {}) });
+  function collectFeedbackForOpenings(m, openingIds = [], extraFeedback = []) {
+    const targetSet = new Set(openingIds ?? []);
+    const collected = [];
+    const seen = new Set();
+    const pushIssue = (issue) => {
+      if (!issue || typeof issue.message !== 'string' || !issue.message.trim()) return;
+      const key = `${issue.code ?? ''}:${issue.openingId ?? ''}:${issue.message}`;
+      if (seen.has(key) || collected.length >= 12) return;
+      seen.add(key);
+      collected.push(issue);
+    };
+    for (const round of m.saved?.rounds ?? []) {
+      const issues = effectiveResult(m, round)?.issues ?? round.result?.issues ?? [];
+      for (const issue of issues) {
+        if (!issue?.openingId || !targetSet.size || targetSet.has(issue.openingId)) pushIssue(issue);
+      }
+    }
+    for (const item of Array.isArray(extraFeedback) ? extraFeedback : []) pushIssue(item);
+    return collected;
+  }
   async function nextRound(m, options) {
     if (m.prepared && !options) return m.prepared;
     const coverage = options?.coverage ?? (isVariants(m) ? requestCoverage(m) : orderCoverage(m));
     const budget = isVariants(m) ? variantBudget(m, coverage, await identity(m)) : undefined;
     const openingIds = options?.openingIds ?? (isVariants(m) ? budget.batches[0]?.openingIds : coverage?.remainingIds.slice(0, OPENING_BATCH_SIZE));
-    const feedback = options?.feedback ?? (m.version === AI_STRUCTURE_ORDER_VERSION ? m.saved?.rounds.at(-1)?.result?.issues ?? [] : []);
+    const feedback = options?.feedback ?? (
+      m.version === AI_STRUCTURE_ORDER_VERSION
+        ? m.saved?.rounds.at(-1)?.result?.issues ?? []
+        : (options?.fillMissingOpenings || options?.extraFeedback?.length)
+          ? collectFeedbackForOpenings(m, openingIds, options?.extraFeedback)
+          : []
+    );
     const priorSequences = previousFor(m);
     const previousPrices = m.version === EDITOR_GRADE_VERSION && priorSequences.length
       ? options?.previousPrices ?? [...(m.saved?.rounds ?? [])].reverse().find(r => Array.isArray(r?.result?.prices) && r.result.prices.length)?.result?.prices
@@ -619,8 +645,14 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const fillMissing = wantsMissingOnly(request) && isVariants(m) && (finished(m) || Boolean(statusesFilter?.length));
     const missingCoverage = fillMissing ? missingOpeningsCoverage(m, { openingStatuses: statusesFilter }) : undefined;
     if (fillMissing && !missingCoverage.remainingIds.length) return view(m, 'complete');
-    const nextOpts = fillMissing ? { coverage: missingCoverage } : undefined;
-    const confOpts = fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true, ...(statusesFilter?.length ? { openingStatuses: statusesFilter } : {}) } : {};
+    const extraFeedback = Array.isArray(request?.extraFeedback) && request.extraFeedback.length ? request.extraFeedback : undefined;
+    const nextOpts = (fillMissing || extraFeedback)
+      ? { ...(fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true } : {}), ...(extraFeedback ? { extraFeedback } : {}) }
+      : undefined;
+    const confOpts = {
+      ...(fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true, ...(statusesFilter?.length ? { openingStatuses: statusesFilter } : {}) } : {}),
+      ...(extraFeedback ? { extraFeedback } : {}),
+    };
     let prepared;
     try { prepared = await nextRound(m, nextOpts); } catch (e) { return view(m, last || m.seed?.plans?.length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(e.message)] }); }
     if (prepared.descriptor?.mode === 'reuse') return reuse(m, prepared);
@@ -665,8 +697,14 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     if (m.publicReadError) throw new HttpError(409, m.publicReadError);
     const missingCoverage = fillMissing ? missingOpeningsCoverage(m, { openingStatuses: statusesFilter }) : undefined;
     if (fillMissing && !missingCoverage.remainingIds.length) return status(root, request);
-    const nextOpts = fillMissing ? { coverage: missingCoverage } : undefined;
-    const confOpts = fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true, ...(statusesFilter?.length ? { openingStatuses: statusesFilter } : {}) } : {};
+    const extraFeedback = Array.isArray(request?.extraFeedback) && request.extraFeedback.length ? request.extraFeedback : undefined;
+    const nextOpts = (fillMissing || extraFeedback)
+      ? { ...(fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true } : {}), ...(extraFeedback ? { extraFeedback } : {}) }
+      : undefined;
+    const confOpts = {
+      ...(fillMissing ? { coverage: missingCoverage, fillMissingOpenings: true, ...(statusesFilter?.length ? { openingStatuses: statusesFilter } : {}) } : {}),
+      ...(extraFeedback ? { extraFeedback } : {}),
+    };
     let prepared = await nextRound(m, nextOpts);
     const retryableRemote = prepared.descriptor?.mode === 'busy' && prepared.descriptor.retryableRemote === true;
     if (prepared.descriptor?.mode === 'reuse') return withReviewed(m, await reuse(m, prepared));
@@ -758,7 +796,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     jobs.set(key, job);
     return view(m, 'running');
   }
-  async function generateVariants(m, request, model, initialPrepared, { coverage: overrideCoverage, fillMissingOpenings = false } = {}) {
+  async function generateVariants(m, request, model, initialPrepared, { coverage: overrideCoverage, fillMissingOpenings = false, extraFeedback = [] } = {}) {
     const root = m.root, key = lockKey(root, request), coverage = overrideCoverage ?? requestCoverage(m);
     const groups = variantBudget(m, coverage, model).batches.map(batch => batch.openingIds);
     const requestLimit = groups.length * OPENING_BATCH_ATTEMPTS;
@@ -809,8 +847,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
             const prepared = await nextRound(m, { openingIds: targets, passNumber: initialPrepared.passNumber, correction: attempt > 0,
               feedback: attempt
                 ? m.saved.rounds.at(-1)?.result?.issues ?? []
-                : fillMissingOpenings
-                  ? m.saved.rounds.flatMap(r => (effectiveResult(m, r)?.issues ?? []).filter(issue => targets.includes(issue.openingId)))
+                : (fillMissingOpenings || extraFeedback.length)
+                  ? collectFeedbackForOpenings(m, targets, extraFeedback)
                   : [] });
             if (prepared.descriptor?.mode === 'reuse') { await imported(m, prepared); continue; }
             if (prepared.descriptor && prepared.descriptor.mode !== 'publish') throw new Error('本批公共任务已有提交，已暂停；请读取或恢复已有结果');

@@ -10,7 +10,8 @@ export type ProductRecoveryNotice = { code: string; message: string };
 export type ProductFinalPrice =
   | { status: 'priced'; amount: number; display: string; candidateId?: string; startMs?: number; source?: string }
   | { status: 'pending'; amount: null; display: '待核价'; reason?: string };
-export type ProductAnalysisState = { sharingWarning?: string; analysis: ProductAnalysis; history: ProductAnalysis | null; recoveredResults?: Record<string, string>; recoveryNotices?: Record<string, ProductRecoveryNotice>; finalPrices?: Record<string, ProductFinalPrice> };
+export type ProductPlanAudit = { planCount: number; needsReview: boolean; reason?: string; blockerCodes?: string[]; autoRescued?: boolean };
+export type ProductAnalysisState = { sharingWarning?: string; analysis: ProductAnalysis; history: ProductAnalysis | null; recoveredResults?: Record<string, string>; recoveryNotices?: Record<string, ProductRecoveryNotice>; finalPrices?: Record<string, ProductFinalPrice>; planAudit?: Record<string, ProductPlanAudit> };
 
 export const isRecoveredProduct = (product: Product) => /^已有话术（商品待核对） \d+–\d+秒$|^已有拼结构 \d+–\d+秒$/.test(product.name);
 
@@ -39,6 +40,7 @@ const resultIndexes = new WeakMap<ProductAnalysis, ReturnType<typeof buildResult
 const recoveredResults = new WeakMap<ProductAnalysis, Record<string, string>>();
 const recoveryNotices = new WeakMap<ProductAnalysis, Record<string, ProductRecoveryNotice>>();
 const finalPricesByAnalysis = new WeakMap<ProductAnalysis, Record<string, ProductFinalPrice>>();
+const planAuditByAnalysis = new WeakMap<ProductAnalysis, Record<string, ProductPlanAudit>>();
 function buildResultIndex(analysis: ProductAnalysis) {
   const all = [...analysis.intervals, ...(analysis.scopes ?? [])];
   const byId = new Map(all.map(r => [r.id, r]));
@@ -106,6 +108,9 @@ export function productFinalPrice(analysis: ProductAnalysis, productId: string):
   } catch { /* fallback safely */ }
   return { status: 'pending', amount: null, display: '待核价' };
 }
+export function productPlanAudit(analysis: ProductAnalysis, productId: string): ProductPlanAudit | undefined {
+  return planAuditByAnalysis.get(analysis)?.[productId];
+}
 
 /** Viewing an original part does not replace the product's current complete lecture. */
 export function productAnalysisRange(analysis: ProductAnalysis, productId: string, viewing?: ProductInterval): ProductInterval | undefined {
@@ -133,6 +138,7 @@ async function request(projectId: string, analysis?: ProductAnalysis, expected?:
   if (body.recoveredResults) recoveredResults.set(body.analysis, body.recoveredResults);
   if (body.recoveryNotices) recoveryNotices.set(body.analysis, body.recoveryNotices);
   if (body.finalPrices) finalPricesByAnalysis.set(body.analysis, body.finalPrices);
+  if (body.planAudit) planAuditByAnalysis.set(body.analysis, body.planAudit);
   return body as ProductAnalysisState;
 }
 export const readProductAnalysis = (id: string) => request(id);

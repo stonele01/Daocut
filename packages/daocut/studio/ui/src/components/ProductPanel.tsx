@@ -2,7 +2,7 @@ import React from 'react';
 import { Search, X } from 'lucide-react';
 import { api, type LiveAnalysisState, type ProductWorkflowStatus, type SharedProjectOpen } from '@/api';
 import { resumeSharedWithSingleFlight } from '@/lib/sharedResume';
-import { productId, productFinalPrice, sourceTime, visibleProducts, savedStructureRange, structureRequestRange, productAnalysisRange, productResultRanges, productResultCandidates, productRecoveryNotice, isRecoveredProduct, type ProductAnalysis, type ProductInterval } from '@/lib/product-analysis';
+import { productId, productFinalPrice, productPlanAudit, sourceTime, visibleProducts, savedStructureRange, structureRequestRange, productAnalysisRange, productResultRanges, productResultCandidates, productRecoveryNotice, isRecoveredProduct, type ProductAnalysis, type ProductInterval } from '@/lib/product-analysis';
 import { filterProducts } from '@/lib/product-filter';
 import { structureColor } from '@/lib/structure-colors';
 import { displayStructureTag, displayStructureTags, hasStructureTag, productStructureTags } from '@/lib/product-structure-tags';
@@ -186,6 +186,7 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
 
 export function ProductPanel(props: ProductPanelProps) {
   const [searchQuery, setSearchQuery] = React.useState('');
+  const [reviewFilter, setReviewFilter] = React.useState<'all' | 'priced-zero'>('all');
   const [sharedOpen, setSharedOpen] = React.useState<SharedProjectOpen | null>(null);
   const [sharedError, setSharedError] = React.useState('');
   const [refresh, setRefresh] = React.useState(0);
@@ -295,11 +296,11 @@ export function ProductPanel(props: ProductPanelProps) {
       {sharedError && <p>读取已有分析状态失败：{sharedError} <button type="button" className={btn} onClick={() => setRefresh(value => value + 1)}>重试读取</button></p>}
     </div>}
         {wholeRequest && <ProductWorkflowConfirmation key={wholeRequest.intervalId} projectId={props.projectId} request={{ ...wholeRequest, action: 'analysis' }} onClose={() => setWholeRequest(null)} onDone={async () => { setWholeRequest(null); await props.onAnalysisComplete(); setRefresh(n => n + 1); }} />}
-    <ProductPanelContent panelRefresh={refresh} wholeVideoAction={wholeVideoAction} searchQuery={searchQuery} onSearchQueryChange={setSearchQuery} key={props.selectedProductId ?? ''} {...props} />
+    <ProductPanelContent panelRefresh={refresh} wholeVideoAction={wholeVideoAction} searchQuery={searchQuery} onSearchQueryChange={setSearchQuery} reviewFilter={reviewFilter} onReviewFilterChange={setReviewFilter} key={props.selectedProductId ?? ''} {...props} />
   </>;
 }
 
-function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSearchQueryChange, files, currentSourcePath, analysis, selectedProductId, rangeSelection: selected, onRangeSelectionChange: setSelection, onSelectProduct, onSave, onLocate, onAddCandidate, onDragCandidate, onDragCandidateEnd, sharedAdd, projectId, onAnalysisComplete, candidateUnavailable, tag, onTagChange, canDragCandidate, onCompose, onReturnToProject }: ProductPanelProps & { panelRefresh: number; wholeVideoAction: WholeVideoAction; searchQuery: string; onSearchQueryChange: (value: string) => void }) {
+function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSearchQueryChange, reviewFilter, onReviewFilterChange, files, currentSourcePath, analysis, selectedProductId, rangeSelection: selected, onRangeSelectionChange: setSelection, onSelectProduct, onSave, onLocate, onAddCandidate, onDragCandidate, onDragCandidateEnd, sharedAdd, projectId, onAnalysisComplete, candidateUnavailable, tag, onTagChange, canDragCandidate, onCompose, onReturnToProject }: ProductPanelProps & { panelRefresh: number; wholeVideoAction: WholeVideoAction; searchQuery: string; onSearchQueryChange: (value: string) => void; reviewFilter: 'all' | 'priced-zero'; onReviewFilterChange: (value: 'all' | 'priced-zero') => void }) {
   const [error, setError] = React.useState('');
   const [renaming, setRenaming] = React.useState(false);
   const [transcriptRefresh, setTranscriptRefresh] = React.useState(0);
@@ -373,10 +374,34 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
   const products = React.useMemo(() => visibleProducts(analysis), [analysis]);
   const pendingProducts = products.filter(isRecoveredProduct);
   const baseShownProducts = showRecovered ? pendingProducts : products.filter(p => !isRecoveredProduct(p));
-  const shownProducts = React.useMemo(() => filterProducts(baseShownProducts, searchQuery, analysis), [baseShownProducts, searchQuery, analysis]);
+  const pricedZeroProducts = React.useMemo(
+    () => baseShownProducts.filter(p => productPlanAudit(analysis, p.id)?.needsReview === true),
+    [baseShownProducts, analysis],
+  );
+  const filterBase = reviewFilter === 'priced-zero' ? pricedZeroProducts : baseShownProducts;
+  const shownProducts = React.useMemo(() => filterProducts(filterBase, searchQuery, analysis), [filterBase, searchQuery, analysis]);
   const toggleRecovered = () => {
     if (showRecovered && product && isRecoveredProduct(product)) { const first = products.find(p => !isRecoveredProduct(p)); if (first) onSelectProduct(first.id); }
     setShowRecovered(value => !value);
+  };
+  const rescueScopeForProduct = (pid: string): StructureScope | null => {
+    const prodIntervals = analysis.intervals
+      .filter(r => r.productId === pid && !r.sharedLayoutHidden && !r.joinedScopeIds?.length)
+      .sort((a, b) => a.sourceId.localeCompare(b.sourceId) || a.startMs - b.startMs);
+    if (!prodIntervals.length) return null;
+    const primarySrc = prodIntervals[0]!.sourceId;
+    const sameSrc = prodIntervals.filter(r => r.sourceId === primarySrc);
+    if (sameSrc.length > 1) {
+      return {
+        sourceId: primarySrc,
+        productId: pid,
+        intervalId: '__all__',
+        startMs: sameSrc[0]!.startMs,
+        endMs: Math.max(...sameSrc.map(r => r.endMs)),
+      };
+    }
+    const saved = structureRequestRange(analysis, sameSrc[0]!);
+    return { sourceId: saved.sourceId, productId: saved.productId, intervalId: saved.id, startMs: saved.startMs, endMs: saved.endMs };
   };
   const dailyEntry = !!analysis.sources.length && !analysis.intervals.length && !analysis.candidates.length;
   return <LiveAnalysis wholeVideoAction={wholeVideoAction} refreshKey={transcriptRefresh + panelRefresh} projectId={projectId} sources={analysis.sources.filter((s) => product?.sourceIds.includes(s.id))} ranges={analysisRanges} sourceId={analysisRange?.sourceId ?? selected.sourceId} intervalId={analysisRange?.id ?? ''} onSelectSource={selectSource} onSelectRange={id => { const range = ranges.find(range => range.id === id); if (range) selectRange(range); else setSelection({ sourceId: selected.sourceId, intervalId: '' }); }} onLocate={onLocate} onAnalysisComplete={onAnalysisComplete} onWorkflowStarted={() => setTranscriptRefresh(value => value + 1)} onReviewTranscript={(discovery = false) => setTranscriptReviewRequest(previous => ({ sourceId: selected.sourceId, id: (previous?.id ?? 0) + 1, kind: discovery ? 'discovery' : 'transcript' }))}>{({ action, transcription, feedback, details }) => <div className="flex min-h-0 flex-1 flex-col overflow-y-auto text-[12px] text-[var(--text)]">
@@ -398,13 +423,37 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
           {searchQuery && <button type="button" aria-label="清空商品搜索" onClick={() => onSearchQueryChange('')} className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"><X size={12} /></button>}
         </label>
       </div>}
-      {searchQuery.trim() && baseShownProducts.length > 0 && !shownProducts.length ? <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+      {baseShownProducts.length > 0 && <div role="group" aria-label="商品筛选" className="mb-2 flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          aria-pressed={reviewFilter === 'all'}
+          onClick={() => onReviewFilterChange('all')}
+          className={`rounded-full border px-2.5 py-0.5 text-[11px] transition duration-150 ${reviewFilter === 'all' ? 'border-[var(--accent)] bg-[var(--accent)]/15 font-medium text-[var(--accent)]' : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'}`}
+        >
+          全部 <span className="ml-0.5 tabular-nums opacity-80">{baseShownProducts.length}</span>
+        </button>
+        <button
+          type="button"
+          data-review-filter="priced-zero"
+          aria-pressed={reviewFilter === 'priced-zero'}
+          onClick={() => onReviewFilterChange('priced-zero')}
+          className={`rounded-full border px-2.5 py-0.5 text-[11px] transition duration-150 ${reviewFilter === 'priced-zero' ? 'border-blue-600 bg-blue-600/15 font-medium text-blue-500' : pricedZeroProducts.length > 0 ? 'border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/15' : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'}`}
+        >
+          待复核/有价0方案 <span className="ml-0.5 tabular-nums">{pricedZeroProducts.length}</span>
+        </button>
+      </div>}
+      {reviewFilter === 'priced-zero' && !searchQuery.trim() && baseShownProducts.length > 0 && !shownProducts.length ? <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+        <p>当前没有待复核的有价 0 方案商品</p>
+        <button type="button" onClick={() => onReviewFilterChange('all')} className={`${btn} mt-2`}>查看全部商品</button>
+      </div> : searchQuery.trim() && baseShownProducts.length > 0 && !shownProducts.length ? <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
         <p>没有匹配「{searchQuery.trim()}」的商品</p>
         <button type="button" onClick={() => onSearchQueryChange('')} className={`${btn} mt-2`}>清空筛选</button>
-      </div> : <VirtualList items={shownProducts} itemKey={p => p.id} estimateHeight={p => p.id === selectedProductId ? 160 : 100} label="商品列表" maxHeight={320} pinnedKey={selectedProductId ?? undefined} revealKey={selectedProductId ?? undefined} renderItem={p => {
+      </div> : <VirtualList items={shownProducts} itemKey={p => p.id} estimateHeight={p => (p.id === selectedProductId ? 160 : 100) + (productPlanAudit(analysis, p.id)?.needsReview ? 52 : 0)} label="商品列表" maxHeight={320} pinnedKey={selectedProductId ?? undefined} revealKey={selectedProductId ?? undefined} renderItem={p => {
         const cardSelected = p.id === selectedProductId;
         const summary = productRangeSummary(analysis, p.id);
         const fp = productFinalPrice(analysis, p.id);
+        const audit = productPlanAudit(analysis, p.id);
+        const rescueScope = audit?.needsReview ? rescueScopeForProduct(p.id) : null;
         const firstStartMs = summary.ranges.length ? Math.min(...summary.ranges.map(r => r.startMs)) : null;
         const displayName = isRecoveredProduct(p) ? '已有分析（商品待确认）' : p.name;
         const original = isRecoveredProduct(p) ? [...analysis.intervals, ...(analysis.scopes ?? [])].find(range => range.productId === p.id) : undefined;
@@ -418,10 +467,20 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
             </details>
           </> : <>
             <button type="button" aria-pressed={cardSelected} className="flex w-full min-w-0 flex-1 flex-col justify-center gap-2.5 text-left transition active:scale-[.99]" onClick={() => onSelectProduct(p.id)}>
-              <span className="flex w-full items-start justify-between gap-2 text-[14px] font-medium leading-5" title={`${displayName} · ${fp.display} · ${p.sourceIds.length} 个视频 · ${status(p)}`}><span className="min-w-0 flex-1 break-words">{displayName}</span><span data-product-final-price={fp.status} className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums leading-4 ${fp.status === 'priced' ? 'bg-[var(--accent)]/12 text-[var(--accent)]' : 'bg-[var(--surface-2)] font-normal text-[var(--text-muted)]'}`}>{fp.display}</span></span>{original && <span className="text-[11px] text-[var(--text-muted)]">{sourceTime(original.startMs)} – {sourceTime(original.endMs)}</span>}
+              <span className="flex w-full items-start justify-between gap-2 text-[14px] font-medium leading-5" title={`${displayName} · ${fp.display} · ${p.sourceIds.length} 个视频 · ${status(p)}`}><span className="min-w-0 flex-1 break-words">{displayName}</span><span className="flex shrink-0 items-center gap-1">{audit?.needsReview && <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">有价0方案</span>}<span data-product-final-price={fp.status} className={`rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums leading-4 ${fp.status === 'priced' ? 'bg-[var(--accent)]/12 text-[var(--accent)]' : 'bg-[var(--surface-2)] font-normal text-[var(--text-muted)]'}`}>{fp.display}</span></span></span>{original && <span className="text-[11px] text-[var(--text-muted)]">{sourceTime(original.startMs)} – {sourceTime(original.endMs)}</span>}
               <span className="flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] leading-4 text-[var(--text-muted)]"><span>{firstStartMs !== null ? `${sourceTime(firstStartMs)} · ` : ''}{summary.count ? `${summary.count} 段讲解` : '请选择讲解范围'}</span>{summary.count > 0 && <span className="tabular-nums">共 {sourceTime(summary.totalMs)}</span>}</span>
               {!!candidateCounts.get(p.id) && <span className="text-[11px] text-[var(--accent)]">{candidateCounts.get(p.id)} 条话术</span>}
             </button>
+            {audit?.needsReview && <div data-priced-zero-reason className="flex items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-[var(--text)]">
+              <span className="min-w-0 flex-1 leading-snug text-[var(--text-muted)]">{audit.reason || '已识别成交价但尚未出片'}</span>
+              {onCompose && rescueScope && <button
+                type="button"
+                className="shrink-0 rounded border border-blue-600/60 bg-blue-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-blue-700 active:scale-95"
+                onClick={(e) => { e.stopPropagation(); onSelectProduct(p.id); onCompose(rescueScope, true); }}
+              >
+                一键补拼
+              </button>}
+            </div>}
 
             {cardSelected && <div className="flex flex-wrap items-center gap-2 border-t border-[var(--accent)]/15 pt-2.5">
               {onReturnToProject ? <button type="button" className={btn} onClick={onReturnToProject}>返回工程分析</button> : recovered && allCandidates.length && !analysisRange?.joinedScopeIds?.length ? <button type="button" className={`${btn} min-h-9 flex-1`} onClick={showSavedAnalysis}>查看已有分析</button> : action}

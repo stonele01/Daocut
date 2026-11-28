@@ -1,6 +1,6 @@
 /** Pure composition of verified source ranges. No provider, filesystem or media operations. */
 import { createHash } from 'node:crypto';
-import { hasNumericPriceDigit, isHostHighEnergyClaim, isVerifiedPhysicalCut } from './speech-granularity.mjs';
+import { hasNumericPriceDigit, isHostConfirmedSpeech, isVerifiedPhysicalCut } from './speech-granularity.mjs';
 
 export const STRUCTURE_COMPOSITION_VERSION = 'structure-composition-v1';
 export const STRUCTURE_COMPOSITION_ROLES = Object.freeze(['hook', 'core', 'purchase', 'pain', 'offer', 'price', 'trust', 'story', 'intro', 'display']);
@@ -32,7 +32,7 @@ const HARD_PENDING_REVIEW_RE = /(?:商品归属不一致|尚不明确|语义不�
 export function isRescuableAdvisoryPendingPrice(candidate, review, vt) {
   if (!review || review.status !== 'pending') return false;
   if (review.subject?.kind === 'other' || review.subject?.kind === 'unknown') return false;
-  if (review.speakerRole === 'offscreen_assistant' && !isHostHighEnergyClaim(candidate, review, vt)) return false;
+  if (review.speakerRole === 'offscreen_assistant' && !isHostConfirmedSpeech(candidate, review, vt)) return false;
   if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
   if (!Array.isArray(review.roles) || !review.roles.includes('price')) return false;
   if (!Array.isArray(review.requires) || !review.conditions || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
@@ -119,7 +119,7 @@ function prepare(input = {}, { aiComposition = false } = {}) {
     }
     if (input.semanticReview?.version !== undefined && input.semanticReview.version !== 1) issue('SEMANTIC_VERSION_UNSUPPORTED', '语义核对记录版本无法识别，已有原话保留。', candidate);
     const vt = candidate?.details?.visualTag ?? input.localVisualTags?.[candidate.id];
-    const rescuedHostClaim = isHostHighEnergyClaim(candidate, review, vt);
+    const rescuedHostClaim = isHostConfirmedSpeech(candidate, review, vt);
     const rescuedAdvisoryPrice = isRescuableAdvisoryPendingPrice(candidate, review, vt);
     const crossRejectIds = input.crossProductFilter?.rejectIds;
     if (Array.isArray(crossRejectIds) && crossRejectIds.includes(candidate.id)) {

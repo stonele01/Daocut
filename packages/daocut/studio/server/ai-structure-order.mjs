@@ -7,7 +7,7 @@ import {
   buildSiblingExclusionPool,
   validateSiblingVariantExclusion,
 } from './structure-composition.mjs';
-import { analyzeSpeakers, canSafelyMoveOrDropClip, hasDanglingTrailingConjunction, hasHardOrderControlDirective, hasHeadlessCausalResultPrefix, hasIncompleteCausalSetup, hasLiveDemoPromise, hasNumericPriceDigit, hasTrailingBecauseClause, hasTrailingStutterClause, healSemanticBreathingBlocks, isAttachedSpecOfferPatch, isHeadlessNumericQuote, isHostHighEnergyClaim, isLiveDemoShowcase, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation, mergeAdjacentCleanClips, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
+import { analyzeSpeakers, canSafelyMoveOrDropClip, hasDanglingTrailingConjunction, hasHardOrderControlDirective, hasHeadlessCausalResultPrefix, hasIncompleteCausalSetup, hasLiveDemoPromise, hasNumericPriceDigit, hasTrailingBecauseClause, hasTrailingStutterClause, healSemanticBreathingBlocks, isAttachedSpecOfferPatch, isHeadlessNumericQuote, isHostConfirmedSpeech, isLiveDemoShowcase, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation, mergeAdjacentCleanClips, MIN_CUT_DURATION_MS, UNSAFE_MOVE_PREFIX_RE } from './speech-granularity.mjs';
 import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
 
 export { computePostHookOverlap, buildSiblingExclusionPool, validateSiblingVariantExclusion };
@@ -107,7 +107,7 @@ export function inspectAiOrderInput(engineInput) {
     };
     if (counts.get(item.candidateId) !== 1) add('AI_ORDER_DUPLICATE_ID', '话术编号重复，不能确认取用的是哪一段。');
     const vt = candidate?.details?.visualTag ?? engineInput.localVisualTags?.[item.candidateId];
-    if (item.review?.speakerRole === 'offscreen_assistant' && !isHostHighEnergyClaim(candidate, item.review, vt)) {
+    if (item.review?.speakerRole === 'offscreen_assistant' && !isHostConfirmedSpeech(candidate, item.review, vt)) {
       add('AI_ORDER_OFFSCREEN_SPEAKER', '助播/场控插话（offscreen_assistant），不能作为主讲述话术或开头进入成片。');
     }
     if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) {
@@ -357,8 +357,8 @@ function checkedSequences(input, sequences, inspected, options = {}) {
             .replace(/[\s，,。！？!?；;、"'”’（）()]/gu, '')
             .replace(/(?:上\s*\d+|再贴\s*\d*\s*单|买完了|在公屏|公屏上?|告诉我|刷新去拍|刷新|直接去拍|赶紧抢|手速|准备|倒数|321|一号链接|小黄车|链接|你?们?|大家|家人们?|姐妹们?|老铁们?|把|去|的|了|吧|吗|啊)/gu, '');
           const isPureCtaControl = !hasSubstantiveRole || residualBody.length < 4;
-          // 2-cut closing zone (`part === length - 2` immediately followed by the final closing `purchase` after core selling points) is allowed.
-          const inTwoCutClosingZone = part === activeEntries.length - 2 && activeEntries.at(-1)?.item?.review?.roles?.includes('purchase');
+          // 2-cut closing zone (`part === length - 2` immediately followed by the final closing `purchase` or a closing-micro-bound quote) is allowed.
+          const inTwoCutClosingZone = part === activeEntries.length - 2 && Boolean(activeEntries.at(-1)?.item?.review?.roles?.includes('purchase') || activeEntries.at(-1)?.closingMicroBoundWithPrevPurchase === true);
           const hasPriorCore = activeEntries.slice(0, part).some(prev => prev?.item?.review?.roles?.includes('core'));
           if (isPureCtaControl && !(inTwoCutClosingZone && hasPriorCore)) {
             reject('AI_PREMATURE_PURCHASE_CTA', '正片前中段（除最后 1~2 刀收尾区外）严禁插入纯促单/控场喊话（如“上300/买完了告诉我”），请把购买逼单统一放在结尾收尾。', entry.origPart, id); return;
@@ -402,6 +402,7 @@ function checkedSequences(input, sequences, inspected, options = {}) {
         roles: [...review.roles], coreIds, cueRange: [...entry.cueRange], parentCueRange: [...candidate.cueRange], conditions: { ...review.conditions },
         ...(vt ? { visualTag: vt } : {}),
         ...(entry.trimmed ? { audioTrimmed: true } : {}),
+        ...(entry.closingMicroBoundGapMs ? { closingMicroBoundGapMs: entry.closingMicroBoundGapMs } : {}),
         speed: SPEED, semanticReview: 'ai-selected-unit', continuousActionVerified: false, speechVerified: false });
       chosen.push(item);
     }
@@ -508,10 +509,28 @@ function checkedSequences(input, sequences, inspected, options = {}) {
         }
         return blockKeyByClip;
       };
+      const hasStage3JumpViolation = (list, blockMap) => {
+        const closed = new Set();
+        let active = null;
+        let lastEnd = -Infinity;
+        for (const c of list) {
+          const bk = blockMap.get(c);
+          if (bk !== active) {
+            if (closed.has(bk)) return true;
+            if (active !== null) closed.add(active);
+            active = bk;
+            lastEnd = c.endMs;
+          } else {
+            if (c.startMs < lastEnd) return true;
+            lastEnd = Math.max(lastEnd, c.endMs);
+          }
+        }
+        return false;
+      };
       let { stage3Clips, stage3PartIdx } = collectStage3();
       if (stage3Clips.length > 1) {
         let blockKeyByClip = buildBlockMap(stage3Clips);
-        if (stage3Clips.length >= 3) {
+        if (stage3Clips.length === 3) {
           let swapped = false;
           for (let s = 1; s < stage3Clips.length; s++) {
             const left = stage3Clips[s - 1], right = stage3Clips[s];
@@ -535,6 +554,97 @@ function checkedSequences(input, sequences, inspected, options = {}) {
           if (swapped) {
             ({ stage3Clips, stage3PartIdx } = collectStage3());
             blockKeyByClip = buildBlockMap(stage3Clips);
+          }
+        } else if (stage3Clips.length >= 4 && hasStage3JumpViolation(stage3Clips, blockKeyByClip)) {
+          const firstStage4Idx = clips.findIndex((c, idx) => idx > 0 && isPureStage4OfferOrPrice(c));
+          const stage3Boundary = firstStage4Idx >= 0 ? firstStage4Idx : clips.length;
+          const healableStage3 = stage3Clips.filter(c => stage3PartIdx.get(c) < stage3Boundary);
+          if (healableStage3.length >= 2) {
+            const slotIndices = healableStage3.map(c => stage3PartIdx.get(c));
+            const blockOrder = [];
+            const byBlock = new Map();
+            for (const c of healableStage3) {
+              const bk = blockKeyByClip.get(c);
+              if (!byBlock.has(bk)) { byBlock.set(bk, []); blockOrder.push(bk); }
+              byBlock.get(bk).push(c);
+            }
+            const reorderedStage3 = [];
+            for (const bk of blockOrder) {
+              const group = byBlock.get(bk).slice().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+              reorderedStage3.push(...group);
+            }
+            const changedOrder = reorderedStage3.some((c, k) => c !== healableStage3[k]);
+            if (changedOrder) {
+              const origIndexByClip = new Map(clips.map((c, idx) => [c, idx]));
+              const trialClips = clips.slice();
+              const trialChosen = chosen.slice();
+              const trialEntries = activeEntries.slice();
+              for (let k = 0; k < slotIndices.length; k++) {
+                const srcIdx = origIndexByClip.get(reorderedStage3[k]);
+                const dstIdx = slotIndices[k];
+                trialClips[dstIdx] = clips[srcIdx];
+                trialChosen[dstIdx] = chosen[srcIdx];
+                trialEntries[dstIdx] = activeEntries[srcIdx];
+              }
+              const trialPosById = new Map(trialClips.map((c, idx) => [c.candidateId, idx]));
+              const requiresSafe = trialClips.every((c, ti) => (reviews.get(c.candidateId)?.review?.requires ?? []).every(reqId => {
+                const reqPos = trialPosById.get(reqId);
+                return reqPos === undefined || reqPos < ti;
+              }));
+              const causalPrefixSafe = trialClips.every((c, ti) => {
+                if (ti === 0) return true;
+                const txt = String(c.text ?? '').trim();
+                if (!UNSAFE_MOVE_PREFIX_RE.test(txt) && !hasHeadlessCausalResultPrefix(txt)) return true;
+                const origIdx = origIndexByClip.get(c);
+                const prevTrial = trialClips[ti - 1];
+                if (origIdx > 0 && prevTrial === clips[origIdx - 1]) return true;
+                return prevTrial.sourceId === c.sourceId && c.startMs >= prevTrial.endMs && (c.startMs - prevTrial.endMs) <= 6000;
+              });
+              const trailingBecauseSafe = clips.every((c, origIdx) => {
+                if (!hasTrailingBecauseClause(c.text)) return true;
+                const origNext = clips[origIdx + 1];
+                const hadImmediate = origNext && origNext.sourceId === c.sourceId && origNext.startMs >= c.endMs && (origNext.startMs - c.endMs) <= 1500;
+                if (!hadImmediate) return true;
+                const ti = trialPosById.get(c.candidateId);
+                const trialNext = trialClips[ti + 1];
+                return Boolean(trialNext && trialNext.sourceId === c.sourceId && trialNext.startMs >= c.endMs && (trialNext.startMs - c.endMs) <= 1500);
+              });
+              const atomicPairSafe = activeEntries.every((e, ei) => {
+                const nextE = activeEntries[ei + 1];
+                if (!e?.atomicCorrectionPair || !nextE?.atomicCorrectionPair) return true;
+                const ti = trialEntries.indexOf(e);
+                return ti >= 0 && trialEntries[ti + 1] === nextE;
+              });
+              const demoPromiseSafe = clips.every((c, origIdx) => {
+                if (!hasLiveDemoPromise(c.text)) return true;
+                const isShowcaseAfter = (cand) => Boolean(cand && cand.sourceId === c.sourceId && cand.startMs >= c.endMs && (cand.startMs - c.endMs) <= 35000 && isLiveDemoShowcase(cand.text, cand.visualTag));
+                const hadShowcase = isShowcaseAfter(clips[origIdx + 1]) || isShowcaseAfter(clips[origIdx + 2]);
+                if (!hadShowcase) return true;
+                const ti = trialPosById.get(c.candidateId);
+                return isShowcaseAfter(trialClips[ti + 1]) || isShowcaseAfter(trialClips[ti + 2]);
+              });
+              if (requiresSafe && causalPrefixSafe && trailingBecauseSafe && atomicPairSafe && demoPromiseSafe) {
+                const collectTrialStage3 = () => {
+                  const list = [];
+                  for (let idx = 1; idx < trialClips.length; idx++) {
+                    const clip = trialClips[idx];
+                    if (isPureIntro(clip)) continue;
+                    if (idx === trialClips.length - 1 && clip.roles.includes('purchase')) continue;
+                    if (clip.roles.some(r => ['core', 'pain', 'trust', 'story'].includes(r))) list.push(clip);
+                  }
+                  return list;
+                };
+                const trialStage3 = collectTrialStage3();
+                const trialBlockMap = buildBlockMap(trialStage3);
+                if (!hasStage3JumpViolation(trialStage3, trialBlockMap)) {
+                  clips.splice(0, clips.length, ...trialClips);
+                  chosen.splice(0, chosen.length, ...trialChosen);
+                  activeEntries.splice(0, activeEntries.length, ...trialEntries);
+                  ({ stage3Clips, stage3PartIdx } = collectStage3());
+                  blockKeyByClip = buildBlockMap(stage3Clips);
+                }
+              }
+            }
           }
         }
         const closedBlocks = new Set();
@@ -577,7 +687,10 @@ function checkedSequences(input, sequences, inspected, options = {}) {
         || (item.review.roles.includes('intro') && item.review.roles.includes('core')
           && !/(?:去拍|下单|锁单|抢|秒|倒数|下架|手慢|库存|小黄车)[。！？!~～\s]*$/u.test(String(item.text ?? '')))))).length;
     const needsPurchase = !engine.flexibleClosing || validPurchaseCount > 0;
-    const endsWithPurchase = Boolean(clips.at(-1)?.roles.includes('purchase'));
+    const endsWithPurchase = Boolean(
+      clips.at(-1)?.roles.includes('purchase')
+      || (activeEntries.at(-1)?.closingMicroBoundWithPrevPurchase === true && clips.at(-2)?.roles.includes('purchase')),
+    );
     if (engine.editorGradeRules && needsPurchase && !endsWithPurchase) {
       reject('AI_MISSING_CLOSING_PURCHASE', '每条成片的最后 1 刀必须用购买逼单（purchase）收尾，严禁停在卖点或好评上直接结束。', clips.length - 1, clips.at(-1)?.candidateId); return;
     }
@@ -737,9 +850,9 @@ function checkedSequences(input, sequences, inspected, options = {}) {
       siblingsByOpening.get(healedSequence[0]).push([...healedSequence]);
     }
     const visualContinuityScore = engine.editorGradeRules ? scorePlanVisualContinuity(clips) : undefined;
-    const rawCleanClips = clips.map(({ visualTag, ...rest }) => rest);
+    const rawCleanClips = clips.map(({ visualTag, closingMicroBoundGapMs, ...rest }) => rest);
     const cleanClips = engine.editorGradeRules
-      ? mergeAdjacentCleanClips(rawCleanClips, {
+      ? mergeAdjacentCleanClips(clips.map(({ visualTag, ...rest }) => rest), {
         words: engine.words ?? [],
         cues: engine.cues ?? [],
         speakerStats: analyzeSpeakers(engine.cues ?? []),

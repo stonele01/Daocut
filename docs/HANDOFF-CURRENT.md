@@ -1,5 +1,34 @@
 # Daocut 当前交接
 
+## 2026-11-28 0.2.98 根因修复（主讲声纹误杀 / 短句粘合 / 顺排自愈）、有价零方案工作流闭环与全量定向 03 放量发布
+
+分支 `feat/whole-live-pipeline-0.2.91`，基于 `9dba17f`，版本升至 `0.2.98`（覆盖 `packages/daocut/package.json`、`apps/desktop/package.json` 及五语种 `studio/ui/src/lib/whats-new.ts`）。按用户要求跳过 Codex CLI，以全套单元测试、工作区类型检查/构建、双场全量定向 `03` 实测、NAS 核验及隔离空白客户端零请求回读完成全链路验收。
+
+- **两大根因修复与“有价未出片”工作流闭环**：
+  1. **根因 1：不再把画面核验通过的主讲人当场外助播误杀（`speech-granularity.mjs` / `structure-composition.mjs` / `ai-structure-order.mjs` / `ai-structure-priced.mjs`）**：导出 `isVisuallyVerifiedHostSpeech` 与 `isHostConfirmedSpeech` 替代仅限高能词的 `isHostHighEnergyClaim`，允许单说话人换麦位拆分且画面审片明确通过（非 `visualReject`、非 `non_host_or_offscreen`）、不含 `OFFSCREEN_EXCLUSION_RE` 排外词及阻塞复核说明的候选恢复参选；同时放宽单说话人情绪钩子在 `classifyCandidateSpeaker` 的误判。
+  2. **根因 2A：`<1.0s` 唯一收尾逼单与中段短句自动粘合 + 冗余碎句安全剔除（`speech-granularity.mjs` / `ai-structure-order.mjs`）**：`healSemanticBreathingBlocks` 支持 `<1.0s`（`<=4` 字）收尾 `purchase` 短句（如 `011 一码通内衣` `690ms` “抓紧时间。”）与其紧邻（`<=1.5s`）`price`/`offer` 报价句粘合，并将中段 `<1.0s && <=4` 字短句升级为 `preItem`/`nextItem` 双向紧邻粘合（`price` 放宽至 `<=1.5s` 并优先绑定非 Stage ③/④ 冲突句，救回 `041 微喇加绒裤` `"149。"`），同时允许满足因果锁的冗余非报价超短补丁安全剔除。
+  3. **根因 2B：`11.25 #14 挂挡内衣` 替代报价校对解封（`ai-structure-priced.mjs`）**：导出 `canAdmitUnmarkedCurrentQuote` 并在 `checkedPrices` 支持 `02` 仅标 `钩子` 但原话含明确现价数字且被 `superseded.replacedBy` 引用的候选（解封 `¥58 -> ¥39`）。
+  4. **根因 2C：`AI_INTERLEAVED_TIME_JUMP` Stage ③ 自动合并顺排自愈（`ai-structure-order.mjs`）**：在保持 `stage3Clips.length === 3` 原有逻辑同时，对 `stage3Clips.length >= 4` 支持同卖点块就近合并并按原片时间重排（严格校验 `requiresSafe`、`causalPrefixSafe`、`trailingBecauseSafe`、`atomicPairSafe`、`demoPromiseSafe` 与 `!hasStage3JumpViolation`）。
+  5. **“有价未出片”工作流闭环（`product-final-price.mjs` / `product-analysis.mjs` / `ai-structure-plans.mjs` / `whole-live-pipeline.mjs` / `ProductPanel.tsx` / `studio/ui/src/lib/product-analysis.ts`）**：新增 `summarizeZeroPlanBlockers` 与 `computeProjectPlanAudit` 并随 `product-analysis` 接口下发 `planAudit`；`ai-structure-plans.mjs` 新增 `collectFeedbackForOpenings` 与 `extraFeedback` 传递；`whole-live-pipeline.mjs` 对有价 0 方案品自动触发 1 次带卡点反馈的 `fillMissingOpenings` 补拼并输出 `pricedZeroPlanAudit`；前端 `ProductPanel.tsx` 顶部新增「全部 / 待复核·有价0方案」筛选胶囊、人话卡点原因条与一键 `补拼` 入口。
+- **双场定向 `03`（`deepseek-flash`）全量放量实测（严禁重跑 ASR / 01 / 02 / 视觉）**：
+  - **11.24 整场（`464 -> 608` 条，+144 条，6,722 刀，459 闭环，233 五段，NAS 63 文件/15 变更 SHA-256 一致）**：
+    - `#11 一码通内衣`：`0 -> 8`（`status: priced`）；
+    - `#41 微喇加绒裤`：`1 -> 18`（`¥149`）；`#50 虾肉`：`5 -> 11`（`¥29.9`）；`#16 素维打底衫`：`3 -> 8`（`¥59`）；`#25 保温杯`：`1 -> 12`（`¥79`）；`#18 瘦瘦裤`：`5 -> 51`（`¥149`）；`#42 小弯刀加绒裤`：`2 -> 17`（`¥89`）；`#07 微喇加绒裤`：`2 -> 13`；`#10 羽绒服`：`5 -> 12`（`¥240`）；`#44 加厚针织连帽外套`：`5 -> 18`（`¥99`）；`#48 双头快充线`：`4 -> 9`（`¥28.8`）。
+    - 8 个硬控 0 方案对照（`017/022/024/026/052/053/054/056`）全部严格保持 **0** 条，`isScopedLiveCacheExpansion === true`。
+  - **11.25 整场（`496 -> 557` 条，+61 条，共 11 次 `03` 请求，6,571 刀，380 闭环，214 五段，NAS 76 文件/11 变更 SHA-256 一致）**：
+    - `#14 挂挡内衣`：`0 -> 8`（仅 1 次 `03` 请求，`¥39`）；
+    - `#02 刺绣加绒牛仔裤（配植绒腰带）`：`4 -> 37`（4 次请求，`¥139`）；
+    - `#06 南极人羊毛无痕保暖裤`：`4 -> 18`（4 次请求，`¥29.9`）；
+    - `#13 小神贴打底衫`：`4 -> 10`（2 次请求，`¥38`）；
+    - `#21 驼绒裤（男款）` 假实验对照严格保持 **0** 条（`待核价`），`pricedZeroAudit: []`，`isScopedLiveCacheExpansion === true`。
+- **全量验证门禁、`0.2.98` 内网发布与空白客户端零请求回读终验**：
+  - 最终代码后 `npx pnpm@9.15.9 typecheck` 零错，`npx pnpm@9.15.9 build` 通过（`daocut@0.2.98`、`@daocut/desktop@0.2.98`），12 套单元测试（含 `rescue-0298.test.mjs`、`rescue-0296.test.mjs`、`upgrade-0294.test.mjs`、`ai-structure-priced.test.mjs`、`ai-structure-order.test.mjs`、`ai-structure-plans.test.mjs`、`existing-analysis-publication.test.mjs`、`structure-composition.test.mjs`、`structure-local-plans.test.mjs`、`text-structure.test.mjs`、`product-analysis.test.mjs`、`whats-new.test.ts`）**200/200** 全部通过。
+  - Windows NSIS 安装包构建完成（`ASAR integrity: verified`，输出目录 `apps/desktop/.release/win-x64-1795843038298/out-1795866547804`），原 `latest.yml` 已备份至 `.tmp/latest.before-employee-298.yml`，已发布至 `D:\Daocut\CompanyData\updates\win\x64` 并经 HTTPS（`https://192.168.10.32:4715/updates/win/x64/latest.yml`）校验：`Daocut-Setup-0.2.98-x64.exe`（`278,341,560` bytes，SHA-512 `dYoeQxluz7Nzz974U6Ai/vkaYnRG6yEkJTJrmf4v2gqISZH4hTeKkEx/nyGKVTaAhXvpSF2xJoziwMqHF8P9Kw==`）及 `.blockmap`（`290,536` bytes，SHA-512 `aNgDtDBCPmWlqWNVdyK42hp2H2V+P4hjEYxkjlrzjqk4zV3WjhIPRcAl5BLREMwTXYZbgYxr9BbLjzY+4VuBpQ==`）一致。
+  - 公共共享缓存单调扩展发布（`.tmp/local-client-0298`，`requestCount: 0`）：
+    - `11.24整场`：`taskKey = 1f54081858b5fc7eeaebdb63bd9230c7f21411dc01d6c355d0b0df52c19e51dc`，`coverage = { products: 57, intervals: 67, selectedProducts: 57, plans: 608, candidates: 2447 }`。
+    - `11.25最新分析`：`taskKey = 3fefe2ce14e505ca1876381efdb512eae5a12e83a60b413776be2276a29bbdef`，`coverage = { products: 22, intervals: 31, selectedProducts: 22, plans: 557, candidates: 1547 }`。
+  - **空白隔离客户端终验（`.tmp/clean-reader-unauth-0298` & `.tmp/clean-reader-0298`，0 模型请求）**：未登录只读挂盘双场均返回 `200 ready`（无 `409`）；已登录空白端回读 `11.24` 完整恢复 `57` 品 / `608` 条方案 / `6,722` 刀（`一码通内衣 = 8`、`微喇加绒裤 = 18`、`瘦瘦裤 = 51`，8 个 hard-zero 均为 `0`，`finalPrices` / `planAudit` / `exportHistoryOk: true` 全通过），`11.25` 完整恢复 `22` 品 / `557` 条方案 / `6,571` 刀（`挂挡内衣 = 8 / ¥39`、`刺绣加绒牛仔裤 = 37 / ¥139`、`南极人羊毛无痕保暖裤 = 18 / ¥29.9`、`小神贴打底衫 = 10 / ¥38`，`驼绒裤（男款） = 0 / 待核价`，`exportHistoryOk: true`）。
+
 ## 2026-11-28 0.2.97 永久根因修复、7 品定向 03 救援与上线
 
 分支 `feat/whole-live-pipeline-0.2.91`，源码提交 `b4371fa` + `b2a569d`，版本升至 `0.2.97`（覆盖 `packages/daocut/package.json`、`apps/desktop/package.json` 及五语种 `studio/ui/src/lib/whats-new.ts`）。应用户指示（Codex 额度耗尽），本轮跳过 Codex CLI 只读审查，改为单元测试、类型检查、前后端构建与隔离客户端实测验收。

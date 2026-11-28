@@ -17,6 +17,40 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.98', date: '2026-11-28', notes: {
+      en: [
+        { kind: 'fixed', text: 'Visually verified on-camera host speech split by mic or posture shifts is no longer dropped as offscreen assistant chatter.' },
+        { kind: 'fixed', text: 'Sub-second sole closing CTA patches fuse cleanly with adjacent price quotes, and unmarked numeric deal quotes resolve superseded prices.' },
+        { kind: 'improved', text: 'V12 self-healing coalesces and chronologically orders multi-clip selling-point blocks while preserving causal and demo locks.' },
+        { kind: 'new', text: 'Batch runs automatically retry priced zero-plan items once with blocker context, and the product panel adds a Priced Zero-Plan filter with one-click rescue.' },
+      ],
+      'zh-CN': [
+        { kind: 'fixed', text: '修复主播换麦位导致的声纹拆分在画面审片明确通过后仍被误判为场外助播而砍掉的问题。' },
+        { kind: 'fixed', text: '支持不足 1 秒的唯一收尾逼单短词与紧邻报价句自动粘合，并放行明确数字现价用于旧价替代核对。' },
+        { kind: 'improved', text: '优化 V12 同块卖点横跳与倒序的自动顺排自愈，在严守因果锁前提下挽救被误拒的合规方案。' },
+        { kind: 'new', text: '批跑流程自动为有价 0 方案商品带卡点反馈补拼 1 次；商品面板新增「待复核/有价0方案」筛选胶囊、卡点原因与一键补拼入口。' },
+      ],
+      ja: [
+        { kind: 'fixed', text: '映像審査を通過した配信者の発話がマイク位置の変化で別話者として除外されないよう修正しました。' },
+        { kind: 'fixed', text: '1 秒未満の単独クロージング誘導と隣接する価格発話を自動結合し、明示的な数値成約価格の置換照合を改善しました。' },
+        { kind: 'improved', text: 'V12 の同一ブロック内順序乱れや挟み込みの自動整列を強化し、因果制約を守りながら有効案を救済します。' },
+        { kind: 'new', text: '価格確定済みで 0 案の商品に対する自動補完と、商品パネルの専用フィルタ・原因表示・ワンクリック補完を追加しました。' },
+      ],
+      ko: [
+        { kind: 'fixed', text: '화면 검수를 통과한 진행자의 발화가 마이크 이동으로 인해 보조 화자로 오인 제외되지 않도록 수정했습니다.' },
+        { kind: 'fixed', text: '1초 미만의 단독 마무리 멘트를 인접 가격 문장과 자동 결합하고, 명시적 숫자 실거래가의 대체 가격 검증을 개선했습니다.' },
+        { kind: 'improved', text: 'V12 동일 블록 내 순서 역전 및 끼어들기 자동 정렬을 강화해 인과 제약을 지키면서 유효 구성을 복구합니다.' },
+        { kind: 'new', text: '가격이 확정됐으나 구성이 0건인 상품의 자동 보완과 상품 패널 전용 필터·원인 표시·원클릭 보완을 추가했습니다.' },
+      ],
+      es: [
+        { kind: 'fixed', text: 'El habla del presentador verificada visualmente deja de descartarse como voz auxiliar tras cambios de micrófono.' },
+        { kind: 'fixed', text: 'Los cierres únicos menores a 1 segundo se fusionan con su oferta adyacente y se admiten precios reales numéricos explícitos en reemplazos.' },
+        { kind: 'improved', text: 'La autocorrección V12 reagrupa y ordena cronológicamente bloques de venta manteniendo los bloqueos causales.' },
+        { kind: 'new', text: 'El lote reintenta automáticamente una vez los productos con precio y 0 planes, y el panel añade filtro, motivo y rescate en un clic.' },
+      ],
+    },
+  },
+  {
     version: '0.2.97', date: '2026-11-28', notes: {
       en: [
         { kind: 'fixed', text: 'Overlapping window merges now preserve confirmed pricing when only evidence cue lists differ instead of marking real prices pending.' },

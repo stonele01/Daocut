@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { writeAtomic } from './atomic.mjs';
 import { HttpError, json, readJson } from './http.mjs';
 import { readProductAnalysis, updateProductAnalysis } from './product-analysis.mjs';
+import { computeProjectFinalPrices, findPricedZeroPlanProducts, resolveProductFinalPrice, summarizeZeroPlanBlockers } from './product-final-price.mjs';
 
 const PROGRESS_FILE = '.film/whole-live-progress.json';
 const RESET_FILM_ENTRIES = [
@@ -368,10 +369,52 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
           current = gen;
         }
       }
+      let autoRescue;
+      if ((current.plans?.length ?? 0) === 0 && !pauseRequests.has(root)) {
+        const [{ analysis }, priorProgress] = await Promise.all([
+          readProductAnalysis(root).catch(() => ({ analysis: null })),
+          readProgress(root),
+        ]);
+        const prodCands = (analysis?.candidates ?? []).filter(c => c.productId === product.id && !c.archived);
+        const fp = resolveProductFinalPrice({ productId: product.id, candidates: prodCands });
+        const isPricedZero = fp?.status === 'priced' || prodCands.some(c => c.details?.composition?.price?.kind === 'current');
+        const alreadyRescued = priorProgress?.products?.[product.id]?.compose?.autoRescue?.attempted === true;
+        if (isPricedZero && !alreadyRescued) {
+          const blocker = summarizeZeroPlanBlockers(current.issues ?? [], current.coverage);
+          if (current.status === 'failed' && current.retryable) {
+            const preview = await structurePlans.retry(root, { ...composeReq, taskKey: current.taskKey, rulesVersion: current.version });
+            if (preview.confirmation?.enabled) {
+              await structurePlans.retry(root, { ...composeReq, taskKey: current.taskKey, rulesVersion: current.version, confirmed: true, confirmationId: preview.confirmation.id });
+              await structurePlans.wait();
+              current = await structurePlans.status(root, composeReq);
+            }
+          } else if (current.status === 'complete' && current.confirmation?.enabled !== true) {
+            const fill = await structurePlans.status(root, { ...composeReq, taskKey: current.taskKey, rulesVersion: current.version, fillMissingOpenings: true, extraFeedback: blocker.retryFeedback });
+            if (fill.confirmation?.enabled) {
+              const gen = await structurePlans.generate(root, { ...composeReq, rulesVersion: fill.version, taskKey: fill.taskKey, fillMissingOpenings: true, extraFeedback: blocker.retryFeedback, confirmed: true, confirmationId: fill.confirmation.id });
+              if (gen.status === 'running') {
+                await structurePlans.wait();
+                current = await structurePlans.status(root, composeReq);
+              } else {
+                current = gen;
+              }
+            }
+          }
+          autoRescue = {
+            attempted: true,
+            beforePlans: 0,
+            afterPlans: current.plans?.length ?? 0,
+            reason: blocker.reason,
+            blockerCodes: blocker.blockerCodes,
+          };
+        }
+      }
       await updateProgress(root, s => {
+        const prevRescue = s.products[product.id]?.compose?.autoRescue;
         s.products[product.id].compose = {
           status: current.status === 'complete' || (current.plans?.length ?? 0) > 0 ? 'complete' : 'failed',
           planCount: current.plans?.length ?? 0,
+          ...(autoRescue ?? prevRescue ? { autoRescue: autoRescue ?? prevRescue } : {}),
           ...(current.status !== 'complete' && current.issues?.length ? { error: current.issues[0].message } : {}),
         };
       });
@@ -463,8 +506,29 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
           }
           const wasPaused = pauseRequests.has(root);
           pauseRequests.delete(root);
+          let pricedZeroPlanAudit = [];
+          if (!wasPaused) {
+            try {
+              const [{ analysis }, snap] = await Promise.all([readProductAnalysis(root), readProgress(root)]);
+              const finalPrices = await computeProjectFinalPrices(root, analysis);
+              const plansByPid = new Map();
+              for (const [pid, entry] of Object.entries(snap?.products ?? {})) {
+                const cnt = Number(entry?.compose?.planCount) || 0;
+                if (cnt > 0) plansByPid.set(pid, Array.from({ length: cnt }));
+              }
+              pricedZeroPlanAudit = findPricedZeroPlanProducts(analysis, finalPrices, plansByPid).map(item => {
+                const entry = snap?.products?.[item.productId]?.compose;
+                return {
+                  ...item,
+                  ...(entry?.autoRescue ? { autoRescue: entry.autoRescue } : {}),
+                  ...(entry?.error ? { reason: entry.error } : {}),
+                };
+              });
+            } catch { /* non-fatal audit summary */ }
+          }
           await updateProgress(root, s => {
             delete s.pauseRequested;
+            s.pricedZeroPlanAudit = pricedZeroPlanAudit;
             if (wasPaused) {
               s.status = 'paused';
               s.resumable = true;

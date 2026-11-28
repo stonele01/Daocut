@@ -11,7 +11,7 @@ import {
   SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL,
   SIBLING_MAX_POST_HOOK_OVERLAP_SHORT,
 } from './structure-composition.mjs';
-import { classifyCoreTiers, hasNumericPriceDigit, isHostHighEnergyClaim, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation } from './speech-granularity.mjs';
+import { classifyCoreTiers, hasNumericPriceDigit, isHostConfirmedSpeech, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation } from './speech-granularity.mjs';
 
 export const AI_STRUCTURE_PRICED_VERSION = 'ai-structure-plans-v8';
 export const AI_STRUCTURE_PRICED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v8.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
@@ -254,23 +254,57 @@ function hasAbortedPriceTeaseWithoutCurrent(engineInput, decisions) {
   return /(?:还没想好要不要破价|没想好破不破价|拿\s*\d+\s*单宠|价格谈下来了|改价格(?!.*只要\d))/u.test(textPool);
 }
 
+/** Allow whole-lecture 03 audit to admit an unmarked candidate when it states a concrete numeric deal price (e.g. "三十九。"). */
+export function canAdmitUnmarkedCurrentQuote(cand, item, decision, indexSet, referencedAsReplacement) {
+  if (!cand || !item || decision?.kind !== 'current') return false;
+  if (item.review?.subject?.kind === 'other' || item.review?.subject?.kind === 'unknown') return false;
+  const text = String(cand.text ?? '').trim();
+  if (!text || !hasNumericPriceDigit(text)) return false;
+  if (PROMOTE_ANCHOR_RE.test(text) || PROMOTE_FUTURE_RE.test(text)) return false;
+  if (!Array.isArray(decision.evidence) || !decision.evidence.length || decision.evidence.some(idx => !Number.isSafeInteger(idx) || !indexSet.has(idx))) return false;
+  const range = cand.cueRange;
+  if (!Array.isArray(range) || !decision.evidence.some(cue => cue >= range[0] && cue <= range[1])) return false;
+  return Boolean(
+    referencedAsReplacement?.has(decision.id)
+    || PROMOTE_LAUNCH_RE.test(text)
+    || /(?:[一二两三四五六七八九]?十[一二三四五六七八九]?|\d+(?:\.\d{1,2})?)(?:块钱?|元|块[零一二三四五六七八九\d]?)?[。！!]?$/u.test(text),
+  );
+}
+
 function checkedPrices(input, prices, inspected) {
   const eligible = inspected.reviewItems.filter(item => !item.issues.length);
+  const eligibleById = new Map(eligible.map(item => [item.candidateId, item]));
   const priceItems = eligible.filter(item => item.review.roles.includes('price') || (input.engineInput.flexibleClosing && item.tags?.includes('价格机制')));
   const byId = new Map(priceItems.map(item => [item.candidateId, item]));
   const ordinaryIds = input.engineInput.editorGradeRules && new Set(eligible.filter(item => !byId.has(item.candidateId)).map(item => item.candidateId));
   const indices = input.engineInput.cueIndices ?? input.engineInput.cues.map((_, index) => index);
   const indexSet = new Set(indices);
   const candidateById = new Map(input.engineInput.candidates.map(item => [item.id, item]));
-  const decisions = new Map(), unconfirmed = new Set(), ignoredOrdinaryIds = new Set(), issues = [];
+  const decisions = new Map(), unconfirmed = new Set(), ignoredOrdinaryIds = new Set(), admittedQuoteIds = new Set(), issues = [];
   if (!Array.isArray(prices)) invalid('缺少整段讲解的报价核对，未接受仅凭旧现价标签生成的方案');
+  const referencedAsReplacement = new Set();
+  for (const row of prices) {
+    if (record(row) && row.kind === 'superseded' && Array.isArray(row.replacedBy)) {
+      for (const repId of row.replacedBy) if (typeof repId === 'string') referencedAsReplacement.add(repId);
+    }
+  }
   for (const rawDecision of prices) {
     const decision = record(rawDecision)
       ? { ...rawDecision, ...(Array.isArray(rawDecision.evidence) ? { evidence: [...rawDecision.evidence] } : {}), ...(Array.isArray(rawDecision.replacedBy) ? { replacedBy: [...rawDecision.replacedBy] } : {}) }
       : rawDecision;
     if (!record(decision) || Object.keys(decision).some(key => !['id', 'kind', 'evidence', 'replacedBy'].includes(key))) invalid('报价核对必须逐项引用本次讲解的真实话术和字幕编号，不得遗漏或重复');
-    // A known ordinary unit may be quoted for context, but cannot acquire a price role from this reply.
-    if (ordinaryIds && ordinaryIds.has(decision.id)) { ignoredOrdinaryIds.add(decision.id); continue; }
+    // A known ordinary unit may be quoted for context, but cannot acquire a price role from this reply
+    // unless it explicitly states a concrete numeric deal price verified by cue evidence.
+    if (ordinaryIds && ordinaryIds.has(decision.id)) {
+      if (input.engineInput.flexibleClosing && !decisions.has(decision.id)
+        && canAdmitUnmarkedCurrentQuote(candidateById.get(decision.id), eligibleById.get(decision.id), decision, indexSet, referencedAsReplacement)) {
+        admittedQuoteIds.add(decision.id);
+        decisions.set(decision.id, decision);
+        continue;
+      }
+      ignoredOrdinaryIds.add(decision.id);
+      continue;
+    }
     if (!byId.has(decision.id) || decisions.has(decision.id)
       || !['current', 'reference', 'future', 'superseded', 'uncertain'].includes(decision.kind)
       || !Array.isArray(decision.evidence) || !decision.evidence.length
@@ -286,7 +320,7 @@ function checkedPrices(input, prices, inspected) {
     if (decisions.has(id)) continue;
     const cand = candidateById.get(id);
     const vt = cand?.details?.visualTag ?? input.engineInput?.localVisualTags?.[id];
-    if ((isHostHighEnergyClaim(cand, item.review, vt) || isRescuableAdvisoryPendingPrice(cand, item.review, vt))
+    if ((isHostConfirmedSpeech(cand, item.review, vt) || isRescuableAdvisoryPendingPrice(cand, item.review, vt))
       && item.review?.price?.kind && Array.isArray(item.review.price.evidence) && item.review.price.evidence.length) {
       const synthesized = {
         id,
@@ -300,11 +334,11 @@ function checkedPrices(input, prices, inspected) {
   healSupersededPricePointers(decisions, candidateById, inspected);
   for (const decision of decisions.values()) {
     if (decision.kind === 'superseded') {
-      if (!Array.isArray(decision.replacedBy) || !decision.replacedBy.length || decision.replacedBy.some(id => id === decision.id || !byId.has(id))) invalid('已改价话术必须指向库中实际的替代报价');
+      if (!Array.isArray(decision.replacedBy) || !decision.replacedBy.length || decision.replacedBy.some(id => id === decision.id || (!byId.has(id) && !admittedQuoteIds.has(id)))) invalid('已改价话术必须指向库中实际的替代报价');
     } else if (decision.replacedBy?.length) invalid('仅已改价话术可以声明替代报价');
   }
-  if (decisions.size !== byId.size) {
-    const missingIds = [...byId.keys()].filter(id => !decisions.has(id));
+  const missingIds = [...byId.keys()].filter(id => !decisions.has(id));
+  if (missingIds.length > 0) {
     throw Object.assign(Error('报价核对未覆盖全部价格话术，未接受不完整的价格判断'), {
       code: 'AI_STRUCTURE_INVALID_RESPONSE',
       retryFeedback: { code: 'AI_PRICE_AUDIT_INCOMPLETE', missingIds,

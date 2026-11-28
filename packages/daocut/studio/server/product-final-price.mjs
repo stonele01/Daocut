@@ -382,3 +382,195 @@ export function findPricedZeroPlanProducts(analysis, finalPrices, plansByProduct
   }
   return flagged;
 }
+
+const BLOCKER_SUMMARY_MAP = [
+  ['AI_ISOLATED_MICRO_PATCH', '收尾逼单或补丁片段不足 1 秒且未与紧邻报价粘合'],
+  ['AI_MISSING_CLOSING_PURCHASE', '缺少有效的收尾购买逼单话术'],
+  ['AI_INTERLEAVED_TIME_JUMP', '部分卖点存在块间夹心横跳或同块倒序'],
+  ['AI_ORDER_OFFSCREEN_SPEAKER', '部分主播口播被误判为场外助播导致有效素材不足'],
+  ['AI_ORDER_VISUAL_REJECT', '候选片段画面审片未通过（低头/非主播）'],
+  ['AI_PRICE_NOT_CURRENT', '报价核对未确认当前成交实价'],
+  ['AI_PRICE_SUPERSEDED', '旧报价替代链路或成交价指向不明确'],
+  ['AI_PRICE_ROLE_UNCONFIRMED', '参考价/拟改价与当前成交价角色待核实'],
+  ['AI_ORDER_DURATION', '可用话术总时长未满足成片时长范围'],
+  ['UNCONFIRMED_PRODUCT_SCOPE', '商品讲解范围或归属尚待确认'],
+  ['PRIVATE_CANDIDATES', '本地话术与共享基线存在差异，需重新匹配'],
+  ['AI_MISSING_NUMERIC_CURRENT_PRICE', '原价钩子后缺少带明确数字的今日成交实价'],
+];
+
+/**
+ * Condense structure-plan validation issues and per-opening rejection states into
+ * a human-readable blocker explanation plus structured retry feedback for rescue runs.
+ */
+export function summarizeZeroPlanBlockers(issues = [], coverage = null) {
+  const codeSet = new Set();
+  const messages = [];
+  const retryFeedback = [];
+  const seenFeedback = new Set();
+
+  for (const issue of Array.isArray(issues) ? issues : []) {
+    if (!issue) continue;
+    if (typeof issue.code === 'string' && issue.code) codeSet.add(issue.code);
+    if (typeof issue.message === 'string' && issue.message.trim()) {
+      const key = `${issue.code ?? ''}:${issue.message}`;
+      if (!seenFeedback.has(key) && retryFeedback.length < 6) {
+        seenFeedback.add(key);
+        retryFeedback.push({
+          ...(issue.code ? { code: issue.code } : {}),
+          ...(issue.openingId ? { openingId: issue.openingId } : {}),
+          message: issue.message.trim(),
+        });
+      }
+      if (messages.length < 3) messages.push(issue.message.trim());
+    }
+  }
+
+  for (const item of Array.isArray(coverage?.perOpening) ? coverage.perOpening : []) {
+    if (!item || item.distinctCount > 0) continue;
+    if (item.status && item.status !== 'used' && typeof item.reason === 'string' && item.reason.trim()) {
+      const key = `opening:${item.openingId ?? ''}:${item.reason}`;
+      if (!seenFeedback.has(key) && retryFeedback.length < 6) {
+        seenFeedback.add(key);
+        retryFeedback.push({
+          code: `OPENING_${String(item.status).toUpperCase()}`,
+          ...(item.openingId ? { openingId: item.openingId } : {}),
+          message: item.reason.trim(),
+        });
+      }
+    }
+  }
+
+  const friendlyParts = [];
+  for (const [code, label] of BLOCKER_SUMMARY_MAP) {
+    if (codeSet.has(code) && !friendlyParts.includes(label)) friendlyParts.push(label);
+  }
+  let reason = friendlyParts.slice(0, 2).join('；');
+  if (!reason && messages.length) reason = messages[0];
+  if (!reason) reason = '已识别成交价但尚未生成合规方案，可点击一键补拼';
+  return {
+    reason,
+    blockerCodes: [...codeSet],
+    retryFeedback,
+  };
+}
+
+/**
+ * Compute per-product zero-plan audit status (`planCount`, `needsReview`, `reason`, `blockerCodes`)
+ * across scoped-live-cache, ai-structure-plans journals, and whole-live-progress without altering schemas.
+ */
+export async function computeProjectPlanAudit(root, analysis, finalPrices) {
+  const result = Object.create(null);
+  try {
+    if (!analysis || !Array.isArray(analysis.products) || !Array.isArray(analysis.candidates)) return result;
+    const publicIdToProductId = new Map();
+    const currentCountByProduct = new Map();
+    for (const c of analysis.candidates) {
+      if (!c?.productId || c.archived) continue;
+      if (c.details?.composition?.price?.kind === 'current') {
+        currentCountByProduct.set(c.productId, (currentCountByProduct.get(c.productId) ?? 0) + 1);
+      }
+      if (Array.isArray(c.cueRange) && Number.isFinite(c.startMs) && Number.isFinite(c.endMs)) {
+        const pubId = `cue-${sharedHash([c.cueRange, c.startMs, c.endMs, c.text]).slice(0, 24)}`;
+        publicIdToProductId.set(pubId, c.productId);
+      }
+      publicIdToProductId.set(c.id, c.productId);
+    }
+
+    const planIdsByProduct = new Map();
+    const addPlanId = (pid, planId) => {
+      if (!pid || !planId) return;
+      let set = planIdsByProduct.get(pid);
+      if (!set) { set = new Set(); planIdsByProduct.set(pid, set); }
+      set.add(planId);
+    };
+
+    const scopedDir = join(root, '.film', 'scoped-live-cache');
+    for (const file of await readdir(scopedDir).catch(() => [])) {
+      if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
+      const rec = await readJsonSafe(join(scopedDir, file));
+      const active = rec?.next ?? rec;
+      const payload = active?.payload;
+      if (!payload || !Array.isArray(payload.plans) || !Array.isArray(active.mapping)) continue;
+      const portableToLocal = new Map(active.mapping);
+      for (const plan of payload.plans) {
+        const localPid = portableToLocal.get(plan.productId);
+        if (localPid && plan.id) addPlanId(localPid, plan.id);
+      }
+    }
+
+    const issuesByProduct = new Map();
+    const journalsDir = join(root, '.film', 'ai-structure-plans');
+    for (const file of await readdir(journalsDir).catch(() => [])) {
+      if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
+      const journal = await readJsonSafe(join(journalsDir, file));
+      if (!journal || !Array.isArray(journal.rounds)) continue;
+      let pid = null;
+      for (const round of journal.rounds) {
+        for (const plan of round?.result?.plans ?? []) {
+          const cid = plan?.clips?.[0]?.candidateId ?? plan?.clips?.[0]?.candidateIds?.[0];
+          const found = publicIdToProductId.get(cid);
+          if (found) { pid = found; addPlanId(found, plan.id); }
+        }
+        if (!pid) {
+          for (const pr of round?.response?.prices ?? round?.result?.prices ?? []) {
+            const found = publicIdToProductId.get(pr?.id);
+            if (found) { pid = found; break; }
+          }
+        }
+        if (!pid && typeof round?.request?.input === 'string') {
+          try {
+            const parsed = JSON.parse(round.request.input);
+            for (const u of parsed?.units ?? []) {
+              const found = publicIdToProductId.get(u?.id);
+              if (found) { pid = found; break; }
+            }
+          } catch { /* ignore malformed input */ }
+        }
+      }
+      if (pid) {
+        const lastRound = journal.rounds.at(-1);
+        const rIssues = [...(lastRound?.result?.issues ?? [])];
+        if (typeof lastRound?.error === 'string' && lastRound.error.trim()) {
+          rIssues.push({ code: 'AI_STRUCTURE_FAILED', message: lastRound.error.trim() });
+        }
+        if (rIssues.length) issuesByProduct.set(pid, rIssues);
+      }
+    }
+
+    const progress = await readJsonSafe(join(root, '.film', 'whole-live-progress.json'));
+    const activeProductIds = new Set(
+      (analysis.intervals ?? [])
+        .filter(i => !i.sharedLayoutHidden && !i.joinedScopeIds?.length)
+        .map(i => i.productId),
+    );
+
+    for (const p of analysis.products) {
+      if (p.joinedInto || p.sharedLayoutHidden) continue;
+      if (activeProductIds.size > 0 && !activeProductIds.has(p.id)) continue;
+      const planCount = planIdsByProduct.get(p.id)?.size ?? 0;
+      const fp = finalPrices?.[p.id];
+      const hasCurrentCand = (currentCountByProduct.get(p.id) ?? 0) > 0;
+      const needsReview = planCount === 0 && (fp?.status === 'priced' || hasCurrentCand);
+      const pProg = progress?.products?.[p.id];
+      const pIssues = [...(issuesByProduct.get(p.id) ?? [])];
+      if (pProg?.compose?.error && !pIssues.some(i => i.message === pProg.compose.error)) {
+        pIssues.push({ code: 'AI_STRUCTURE_FAILED', message: pProg.compose.error });
+      }
+      if (needsReview) {
+        const summary = summarizeZeroPlanBlockers(pIssues);
+        result[p.id] = {
+          planCount: 0,
+          needsReview: true,
+          reason: summary.reason,
+          blockerCodes: summary.blockerCodes,
+          autoRescued: Boolean(pProg?.compose?.autoRescue?.attempted),
+        };
+      } else {
+        result[p.id] = { planCount, needsReview: false };
+      }
+    }
+  } catch {
+    return result;
+  }
+  return result;
+}
