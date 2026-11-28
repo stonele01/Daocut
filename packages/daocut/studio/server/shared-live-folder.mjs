@@ -60,7 +60,9 @@ async function metadataAt(/** @type {string} */ folder, retries = 0) {
 async function coordinatorIdentity(/** @type {Dependencies['coordinate']} */ coordinate, /** @type {string|null} */ expected) {
   if (typeof coordinate !== 'function') throw fail('请先连接公司服务，再初始化或读取共享直播');
   const result = await coordinate('status', { taskKey: identityProbe, ...(expected ? { expectedCoordinatorId: expected } : {}) });
-  if (!HEX.test(result?.coordinationId ?? '') || (expected && result.coordinationId !== expected)) throw fail('此直播属于另一公司服务，请连接原公司服务；没有重新分析');
+  if (!HEX.test(result?.coordinationId ?? '') || (expected && result.coordinationId !== expected)) {
+    throw Object.assign(fail('此直播属于另一公司服务，请连接原公司服务；没有重新分析'), { coordinationMismatch: true });
+  }
   return result.coordinationId;
 }
 /** @returns {Promise<FolderManifest>} */
@@ -126,11 +128,17 @@ export async function inspectLiveFolder({ folder: requested, initialize = false,
     if (present.some(file => file !== MANIFEST)) throw fail('此目录已有共享文件但缺少直播说明，请核对原编号；未创建新编号或重新分析');
   }
   if (!metadata && !initialize) return { ...details, status: 'needs-initialization', legacy: false, resultRoot: join(folder, DIRECTORY), warnings: [] };
+  const warnings = [];
   if (!metadata) {
     const coordinationId = await coordinatorIdentity(coordinate, null);
     metadata = await writeNewMetadata(folder, { version: 1, libraryId: randomUUID(), name, resultPath: DIRECTORY, coordinationId }, openFile);
   }
-  await coordinatorIdentity(coordinate, metadata.coordinationId);
+  try {
+    await coordinatorIdentity(coordinate, metadata.coordinationId);
+  } catch (error) {
+    if (initialize || /** @type {any} */ (error)?.coordinationMismatch === true) throw error;
+    warnings.push('当前未登录或离线，已按只读模式挂载共享目录；连接公司服务后可同步共享分析');
+  }
   const established = metadata;
   const old = readPrefs().sharedMediaLibraries.find(l => l.id === established.libraryId);
   if (old) {
@@ -138,7 +146,7 @@ export async function inspectLiveFolder({ folder: requested, initialize = false,
     if (root && root !== folder) throw fail('此直播编号已关联另一个仍存在的目录，请核对是否复制了整场文件夹；未改旧关联');
   }
   const library = register(metadata, folder);
-  return { ...details, status: 'ready', legacy: false, library, resultRoot: join(folder, DIRECTORY), warnings: [] };
+  return { ...details, status: 'ready', legacy: false, library, resultRoot: join(folder, DIRECTORY), warnings };
 }
 
 const pendingOpens = new Map();

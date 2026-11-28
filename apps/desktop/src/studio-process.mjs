@@ -67,6 +67,7 @@ try {
     port: Number.isInteger(port) ? port : 0,
     advertise: true,
     authorizeTask,
+    syncExportHistory: body => textBridge({ operation: 'team-export-history', body }),
     getCompanyUser: () => textBridge({ operation: 'company-user' }).catch(() => null),
     openBrowser: (url) => send({ type: 'open', url }),
     /* another app (or `daocut open`) asked this Studio to stop: the window still needs it, so it stays and says so */

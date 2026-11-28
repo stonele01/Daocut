@@ -1,0 +1,396 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { AI_STRUCTURE_VERSION, validateAiStructureResponse } from './ai-structure.mjs';
+import { flexibleInput } from './ai-structure-priced.mjs';
+import { createAiStructurePlans } from './ai-structure-plans.mjs';
+import { createExistingAnalysisPublication } from './existing-analysis-publication.mjs';
+import { inspectLiveFolder } from './shared-live-folder.mjs';
+import { buildScopedLiveCache, isScopedLiveCacheExpansion, validateScopedLiveCache } from './scoped-live-cache.mjs';
+import { isDominantConfirmedProductLecture, needsProductScopeConfirmation } from './structure-plans.mjs';
+import { resolveProductFinalPrice } from './product-final-price.mjs';
+import { canSafelyMoveOrDropClip, healSemanticBreathingBlocks, isHostHighEnergyClaim } from './speech-granularity.mjs';
+import { createTeamExportHistory } from './team-export-history.mjs';
+import { recordPlanExports, summarizeExportHistory } from './structure-export-history.mjs';
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+function makeTempBase() {
+  return resolve(import.meta.dirname, '../../../../.tmp/rescue-0296-tests');
+}
+
+function makeEditorInput({ cues, candidates, localVisualTags } = {}) {
+  const fullCues = cues ?? [
+    { startMs: 0, endMs: 4000, text: '平时专柜卖200多，今天来直播间直接破价。' },
+    { startMs: 4200, endMs: 12000, text: '它是高密精梳棉面料，吸汗透气不闷热，四季都能穿。' },
+    { startMs: 12200, endMs: 18000, text: '肩线立体裁剪不挑肩型，单穿内搭都显瘦利落。' },
+    { startMs: 18500, endMs: 24500, text: '今天清仓破价只要59块，直接带走两件装。' },
+    { startMs: 25000, endMs: 31000, text: '一号链接库存只剩30单，家人们现在抓紧时间去拍！' },
+  ];
+  const fullCandidates = candidates ?? [
+    { id: 'c0', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 0, endMs: 4000, text: fullCues[0].text, cueRange: [0, 0], tags: ['钩子', '价格机制'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['hook', 'price'], subject: { kind: 'self', evidence: [0] }, price: { kind: 'reference', evidence: [0] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'c1', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 4200, endMs: 12000, text: fullCues[1].text, cueRange: [1, 1], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'primary', subject: { kind: 'self', evidence: [1] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'c2', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 12200, endMs: 18000, text: fullCues[2].text, cueRange: [2, 2], tags: ['卖点'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['core'], coreTier: 'secondary', subject: { kind: 'self', evidence: [2] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'c3', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 18500, endMs: 24500, text: fullCues[3].text, cueRange: [3, 3], tags: ['价格机制'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['price'], subject: { kind: 'self', evidence: [3] }, price: { kind: 'current', evidence: [3] }, conditions: {}, requires: [], excludes: [] } } },
+    { id: 'c4', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 25000, endMs: 31000, text: fullCues[4].text, cueRange: [4, 4], tags: ['行动指令'], details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['purchase'], subject: { kind: 'self', evidence: [4] }, conditions: {}, requires: [], excludes: [] } } },
+  ];
+  return flexibleInput({
+    source: { id: 'src-1', assetPath: 'assets/live.mp4' },
+    context: { sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1' },
+    engineInput: {
+      sourceIdentity: 'src-id-1',
+      scope: { sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 0, endMs: 120000 },
+      cues: fullCues,
+      cueIndices: fullCues.map((_, i) => i),
+      candidates: fullCandidates,
+      ...(localVisualTags ? { localVisualTags } : {}),
+    },
+  }, AI_STRUCTURE_VERSION);
+}
+
+test('NAS .daocut-shared/exports fallback enables peer visibility, latestVideo summary and safe resolveArtifactPath without company-service', async t => {
+  const base = makeTempBase();
+  await mkdir(base, { recursive: true });
+  const dir = await mkdtemp(join(base, 'nas-export-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  const oldHome = process.env.DAOCUT_STUDIO_HOME;
+  process.env.DAOCUT_STUDIO_HOME = join(dir, 'studio-home');
+  t.after(() => { if (oldHome === undefined) delete process.env.DAOCUT_STUDIO_HOME; else process.env.DAOCUT_STUDIO_HOME = oldHome; });
+
+  const resultRoot = join(dir, 'shared-nas', '.daocut-shared');
+  const rootA = join(dir, 'emp-a');
+  const rootB = join(dir, 'emp-b');
+  await mkdir(join(dir, 'studio-home'), { recursive: true });
+  await mkdir(join(rootA, 'assets'), { recursive: true });
+  await mkdir(join(rootB, 'assets'), { recursive: true });
+  await mkdir(resultRoot, { recursive: true });
+
+  await writeFile(join(dir, 'studio-home', 'prefs.json'), JSON.stringify({
+    sharedAnalysis: { enabled: true, resultRoots: [{ libraryId: 'library-nas-001', root: resultRoot, coordinationId: 'c'.repeat(64) }] },
+  }));
+  const mediaItem = {
+    mode: 'reference', libraryId: 'library-nas-001', libraryName: 'NAS', relativePath: 'live.mp4', size: 1000, mtimeMs: 1000, sha256: 'a'.repeat(64),
+  };
+  await writeFile(join(rootA, 'assets', '.daocut-source-media.json'), JSON.stringify({ version: 1, items: { 'assets/live.mp4': mediaItem } }));
+  await writeFile(join(rootB, 'assets', '.daocut-source-media.json'), JSON.stringify({ version: 1, items: { 'assets/live.mp4': mediaItem } }));
+
+  const renderedMp4 = join(dir, 'rendered-plan.mp4');
+  await writeFile(renderedMp4, Buffer.from('00000020667479706d703432', 'hex'));
+
+  // Company service completely unavailable (no sync handler / offline getUser returns null)
+  const teamA = createTeamExportHistory({ getUser: async () => ({ name: 'Alice', username: 'alice' }), sync: async () => { throw Error('offline'); } });
+  const teamB = createTeamExportHistory({ getUser: async () => ({ name: 'Bob', username: 'bob' }), sync: async () => { throw Error('offline'); } });
+  t.after(() => { teamA.close(); teamB.close(); });
+
+  const plan = {
+    id: 'ai-plan-1',
+    version: AI_STRUCTURE_VERSION,
+    speed: 1.3,
+    clips: [{ startMs: 0, endMs: 5000, text: '测试片段' }],
+  };
+  const pub = await teamA.publishArtifact(rootA, {
+    assetPath: 'assets/live.mp4',
+    plan,
+    localFilePath: renderedMp4,
+    exporter: { exporterName: 'Alice', exporterAccount: 'alice' },
+    exportedAt: new Date().toISOString(),
+  });
+  assert.ok(pub?.kind === 'mp4');
+  assert.match(pub.relPath, /^exports\/[a-f0-9]{16}\/ai-plan-1\/[a-f0-9]{16}\.mp4$/);
+
+  const eventRow = {
+    id: 'evt-nas-1',
+    planId: 'ai-plan-1',
+    exporterName: 'Alice',
+    exporterAccount: 'alice',
+    exportedAt: new Date().toISOString(),
+    method: 'video',
+    methodLabel: '成片',
+    artifact: pub,
+  };
+  await recordPlanExports(rootA, [eventRow]);
+
+  // Employee B (zero company-service connection!) reads NAS exports directly via fallback
+  const readB = await teamB.read(rootB, { assetPath: 'assets/live.mp4', planIds: ['ai-plan-1'] });
+  const summaryB = summarizeExportHistory(readB.doc, ['ai-plan-1']);
+  assert.equal(summaryB['ai-plan-1'].count, 1);
+  assert.equal(summaryB['ai-plan-1'].latestVideo?.artifact?.relPath, pub.relPath);
+  const resolved = await teamB.resolveArtifactPath(rootB, { planId: 'ai-plan-1' });
+  assert.ok(resolved.endsWith('.mp4'));
+  await assert.rejects(teamB.resolveArtifactPath(rootB, { planId: '../escape' }), /暂无可用/);
+});
+
+test('resolveProductFinalPrice extracts single current final deal price only and falls back cleanly', () => {
+  const lizhi = resolveProductFinalPrice({
+    productId: 'p-lizhi',
+    candidates: [
+      { id: 'u1', productId: 'p-lizhi', text: '平时卖129一条的荔枝裤', startMs: 0, endMs: 3000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [0] } } } },
+      { id: 'u2', productId: 'p-lizhi', text: '今天清仓改79块9带走', startMs: 4000, endMs: 7000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [1] } } } },
+    ],
+    auditPricesByCandidateId: new Map([
+      ['u1', { id: 'u1', kind: 'superseded', replacedBy: ['u2'], evidence: [0, 1] }],
+      ['u2', { id: 'u2', kind: 'current', replacedBy: [], evidence: [1] }],
+    ]),
+  });
+  assert.equal(lizhi.status, 'priced');
+  assert.equal(lizhi.amount, 79.9);
+  assert.equal(lizhi.display, '¥79.9');
+
+  const suwei = resolveProductFinalPrice({
+    productId: 'p-suwei',
+    candidates: [
+      { id: 's1', productId: 'p-suwei', text: '专柜200多平时一直99', startMs: 0, endMs: 3000, details: { composition: { roles: ['price'], price: { kind: 'reference', evidence: [0] } } } },
+      { id: 's2', productId: 'p-suwei', text: '清货只要59一件', startMs: 4000, endMs: 7000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [1] } } } },
+    ],
+    auditPricesByCandidateId: new Map([
+      ['s1', { id: 's1', kind: 'reference', replacedBy: [], evidence: [0] }],
+      ['s2', { id: 's2', kind: 'current', replacedBy: [], evidence: [1] }],
+    ]),
+  });
+  assert.equal(suwei.status, 'priced');
+  assert.equal(suwei.display, '¥59');
+
+  const pending = resolveProductFinalPrice({
+    productId: 'p-aborted',
+    candidates: [
+      { id: 'a1', productId: 'p-aborted', text: '这个面料平时89，今天还没想好破不破价', startMs: 0, endMs: 4000, details: { composition: { roles: ['price'], price: { kind: 'future', evidence: [0] } } } },
+    ],
+  });
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.display, '待核价');
+});
+
+test('V12 self-heal fixes intro-after-intro-core, reference anchor, mid-offer specs, mouth-slips, trailing because, 1.2s blocks, dedup and superseded pointers without breaking hard lines', () => {
+  // 1) 054 intro-after-[intro,core] + 051 reference anchor & mid-offer + 046 mouth-slip pair + <1200ms block + trailing "因为" + redundant repeat dedup
+  const cues = [
+    { startMs: 0, endMs: 4000, text: '夜市一个25块钱的糖葫芦今天来看价格。' }, // 0: reference price anchor
+    { startMs: 4200, endMs: 9000, text: '这是我们正宗手工熬糖的奶皮子糖葫芦。' }, // 1: intro+core
+    { startMs: 9200, endMs: 13500, text: '配料干净小朋友都能吃，' }, // 2: pure intro
+    { startMs: 14000, endMs: 19000, text: '顺丰冷链直接给你送到家，' }, // 3: core
+    { startMs: 19200, endMs: 22200, text: '买回去都说好，因为这批专柜尾货' }, // 4: trailing because
+    { startMs: 22800, endMs: 27000, text: '全网回购率99%以上而且无差评。' }, // 5: 600ms immediate completion
+    { startMs: 27500, endMs: 32500, text: '今天清仓只要59块钱，只收包装钱！' }, // 6: current price
+    { startMs: 32600, endMs: 33400, text: '69四条' }, // 7: 800ms mouth-slip
+    { startMs: 34400, endMs: 35600, text: '哎呀，说错话了，发五条！' }, // 8: 1000ms later self-correction
+    { startMs: 36000, endMs: 39500, text: '今天依然只收包装钱给到家人们。' }, // 9: redundant repeat to auto-drop cleanly
+    { startMs: 40000, endMs: 44000, text: '一号链接库存只剩30单，赶紧去拍！' }, // 10: purchase
+  ];
+  const comp = (roles, extra = {}) => ({
+    contract: 'complete-speech-v1',
+    status: 'confirmed',
+    roles,
+    subject: { kind: 'self', evidence: [0] },
+    conditions: {},
+    requires: [],
+    excludes: [],
+    ...(extra.opening ? { openingPolicy: 'curated-openings-v1' } : {}),
+    ...extra,
+  });
+  const cands = cues.map((cue, idx) => ({
+    id: `h${idx}`, sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1',
+    startMs: cue.startMs, endMs: cue.endMs, text: cue.text, cueRange: [idx, idx], tags: [],
+    details: { composition: comp(
+      idx === 0 ? ['hook', 'price'] :
+      idx === 1 ? ['intro', 'core'] :
+      idx === 2 ? ['intro'] :
+      idx === 3 ? ['core'] :
+      idx === 4 ? ['core'] :
+      idx === 5 ? ['trust'] :
+      idx === 6 ? ['price'] :
+      idx === 7 ? ['offer'] :
+      idx === 8 ? ['offer'] :
+      idx === 9 ? ['offer'] :
+      ['purchase'],
+      idx === 0 ? { price: { kind: 'reference', evidence: [0] }, opening: { group: '价格锚点开场', followup: '接产品介绍和卖点' } } :
+      idx === 6 ? { price: { kind: 'current', evidence: [6] } } : {},
+    ) },
+  }));
+  const fx = makeEditorInput({ cues, candidates: cands });
+  const prices = [
+    { id: 'h0', kind: 'reference', evidence: [0] },
+    { id: 'h6', kind: 'current', evidence: [6] },
+  ];
+  // Omitting h5 (leaving trailing because h4 dangling), omitting h8 (leaving mouth slip h7 uncorrected), and including redundant h9 -> self-heal repairs cleanly!
+  const healed = validateAiStructureResponse(fx, {
+    schema: AI_STRUCTURE_VERSION,
+    prices,
+    plans: [['h0', 'h1', 'h2', 'h3', 'h4', 'h6', 'h7', 'h9', 'h10']],
+  });
+  assert.equal(healed.plans.length, 1, JSON.stringify(healed.issues));
+  assert.deepEqual(healed.sequences[0], ['h0', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8', 'h10']);
+
+  // 2) Mouth-slip whose correction cue was visually rejected must be blocked (never ship "69四条" alone!)
+  const blockedSlipFx = makeEditorInput({
+    cues,
+    candidates: cands,
+    localVisualTags: { h8: { visualReject: true, vlmLabel: 'head_down_reject' } },
+  });
+  const blockedSlip = validateAiStructureResponse(blockedSlipFx, {
+    schema: AI_STRUCTURE_VERSION,
+    prices,
+    plans: [['h0', 'h1', 'h2', 'h3', 'h6', 'h7', 'h10']],
+  });
+  assert.equal(blockedSlip.plans.length, 0);
+  assert.ok(blockedSlip.issues.some(i => i.code === 'AI_UNCORRECTED_MOUTH_SLIP'));
+
+  // 3) Causal safety lock: never move/drop a clip starting with "所以/而且"
+  const locked = [
+    { id: 'a', text: '它是高密精梳棉的，' },
+    { id: 'b', text: '所以穿在身上完全不扎皮肤。' },
+  ];
+  assert.equal(canSafelyMoveOrDropClip(locked, 1, new Map()), false);
+  assert.equal(healSemanticBreathingBlocks([{ id: 'x', text: '随便' }]).ok, true);
+
+  // 4) healPriceAuditPointers auto-links same-SKU superseded->current when empty, rejects cross-SKU, keeps aborted price tease at 0 plans
+  const priceHealCues = [
+    { startMs: 0, endMs: 5000, text: '平时专柜这条荔枝裤卖129块，' },
+    { startMs: 6000, endMs: 14000, text: '高弹力冰丝凉感垂顺显瘦，穿两年不变形。' },
+    { startMs: 15000, endMs: 20000, text: '今天清仓改价79块9两条带走！' },
+    { startMs: 21000, endMs: 26000, text: '一号链接库存有限，姐妹们直接去拍！' },
+  ];
+  const priceHealFx = makeEditorInput({
+    cues: priceHealCues,
+    candidates: [
+      { id: 'p0', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 0, endMs: 5000, text: priceHealCues[0].text, cueRange: [0, 0], tags: ['钩子', '价格机制'], details: { composition: comp(['hook', 'price'], { price: { kind: 'superseded', evidence: [0] }, opening: { group: '原价对比开场', followup: '接卖点' } }) } },
+      { id: 'p1', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 6000, endMs: 14000, text: priceHealCues[1].text, cueRange: [1, 1], tags: ['卖点'], details: { composition: comp(['core'], { coreTier: 'primary' }) } },
+      { id: 'p2', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 15000, endMs: 20000, text: priceHealCues[2].text, cueRange: [2, 2], tags: ['价格机制'], details: { composition: comp(['price'], { price: { kind: 'current', evidence: [2] } }) } },
+      { id: 'p3', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 21000, endMs: 26000, text: priceHealCues[3].text, cueRange: [3, 3], tags: ['行动指令'], details: { composition: comp(['purchase']) } },
+    ],
+  });
+  const healedSuperseded = validateAiStructureResponse(priceHealFx, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: [
+      { id: 'p0', kind: 'superseded', evidence: [0], replacedBy: [] },
+      { id: 'p2', kind: 'current', evidence: [2] },
+    ],
+    plans: [['p0', 'p1', 'p2', 'p3']],
+  });
+  assert.equal(healedSuperseded.plans.length, 1);
+  assert.deepEqual(healedSuperseded.prices.find(p => p.id === 'p0')?.replacedBy, ['p2']);
+
+  // Aborted price tease with no current price -> strictly 0 plans
+  const abortedFx = makeEditorInput({
+    cues: [
+      { startMs: 0, endMs: 5000, text: '平时卖89，今天还没想好要不要破价呢！' },
+      { startMs: 6000, endMs: 15000, text: '纯棉高弹面料质感特别好，显瘦又透气。' },
+      { startMs: 16000, endMs: 21000, text: '一号链接库存只剩30单，赶紧去拍！' },
+    ],
+    candidates: [
+      { id: 'ab0', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 0, endMs: 5000, text: '平时卖89，今天还没想好要不要破价呢！', cueRange: [0, 0], tags: ['钩子'], details: { composition: comp(['hook'], { opening: { group: '铺垫开场', followup: '接卖点' } }) } },
+      { id: 'ab1', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 6000, endMs: 15000, text: '纯棉高弹面料质感特别好，显瘦又透气。', cueRange: [1, 1], tags: ['卖点'], details: { composition: comp(['core'], { coreTier: 'primary' }) } },
+      { id: 'ab2', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 16000, endMs: 21000, text: '一号链接库存只剩30单，赶紧去拍！', cueRange: [2, 2], tags: ['行动指令'], details: { composition: comp(['purchase']) } },
+    ],
+  });
+  const abortedRes = validateAiStructureResponse(abortedFx, { schema: AI_STRUCTURE_VERSION, prices: [], plans: [['ab0', 'ab1', 'ab2']] });
+  assert.equal(abortedRes.plans.length, 0);
+  assert.ok(abortedRes.issues.some(i => i.code === 'AI_PRICE_NOT_CURRENT'));
+
+  // Host high-energy claim rescues 79.9 while blocking genuine assistant chatter
+  assert.equal(isHostHighEnergyClaim(
+    { text: '改七十九块九。七十九块九。' },
+    { speakerRole: 'offscreen_assistant', roles: ['price'], requires: [], conditions: {}, emotion: 'angry', acousticBoost: 12 },
+    {},
+  ), true);
+  assert.equal(isHostHighEnergyClaim(
+    { text: '先不上，恢复到79吧' },
+    { speakerRole: 'offscreen_assistant', roles: ['price'], requires: [], conditions: {}, acousticBoost: 15 },
+    {},
+  ), false);
+});
+
+test('isDominantConfirmedProductLecture unblocks prop/callback dominant lectures (048/050) while blocking mixed no-price segments (026)', () => {
+  const interval = { id: 'i1', sourceId: 's1', productId: 'p1', startMs: 0, endMs: 100000, scopeStatus: 'uncertain' };
+  const product = { id: 'p1', name: '双头快充线' };
+  const goodCands = Array.from({ length: 10 }, (_, i) => ({
+    sourceId: 's1', productId: 'p1', intervalId: 'i1', startMs: i * 10000, endMs: i * 10000 + 8000,
+    text: `这根双头快充线第${i}段`,
+    details: { composition: { subject: { kind: i === 0 ? 'comparison' : 'self' }, ...(i === 8 ? { price: { kind: 'current', evidence: [8] } } : {}) } },
+  }));
+  assert.equal(isDominantConfirmedProductLecture(product, interval, goodCands), true);
+  assert.equal(needsProductScopeConfirmation(product, interval, goodCands), false);
+
+  const noPriceCands = goodCands.map(c => ({ ...c, details: { composition: { subject: c.details.composition.subject } } }));
+  assert.equal(isDominantConfirmedProductLecture(product, interval, noPriceCands), false);
+  assert.equal(needsProductScopeConfirmation(product, interval, noPriceCands), true);
+});
+
+test('shared-live-folder allows unauthenticated read-only mount (keeps mismatch 409) and multi-step scoped-live-cache expansion upgrades chained clients', async t => {
+  const base = makeTempBase();
+  await mkdir(base, { recursive: true });
+  const dir = await mkdtemp(join(base, 'shared-409-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  const oldHome = process.env.DAOCUT_STUDIO_HOME;
+  const oldShared = process.env.DAOCUT_SHARED_HOME;
+  process.env.DAOCUT_STUDIO_HOME = join(dir, 'home');
+  process.env.DAOCUT_SHARED_HOME = join(dir, 'home');
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.DAOCUT_STUDIO_HOME; else process.env.DAOCUT_STUDIO_HOME = oldHome;
+    if (oldShared === undefined) delete process.env.DAOCUT_SHARED_HOME; else process.env.DAOCUT_SHARED_HOME = oldShared;
+  });
+  await mkdir(join(dir, 'home'), { recursive: true });
+  await writeFile(join(dir, 'home', 'prefs.json'), '{}');
+
+  const liveFolder = join(dir, 'live-1124');
+  await mkdir(join(liveFolder, '.daocut-shared'), { recursive: true });
+  await writeFile(join(liveFolder, '11.24.mp4'), 'synthetic-video');
+  const coordA = 'a'.repeat(64);
+  await writeFile(join(liveFolder, '.daocut-shared', 'manifest.json'), JSON.stringify({
+    version: 1, libraryId: 'lib-test-001', name: '11.24整场', resultPath: '.daocut-shared', coordinationId: coordA,
+  }));
+
+  // 1) Offline / logged-out client (coordinate undefined or throws 401) still mounts read-only!
+  const ro = await inspectLiveFolder(
+    { folder: liveFolder, initialize: false },
+    { coordinate: async () => { throw Object.assign(Error('请先登录公司账号'), { status: 401 }); } },
+  );
+  assert.equal(ro.status, 'ready');
+  assert.equal(ro.library?.id, 'lib-test-001');
+  assert.ok(ro.warnings.some(w => w.includes('只读模式')));
+
+  // 2) Different company coordinationId still strictly rejects with 409
+  await assert.rejects(
+    inspectLiveFolder({ folder: liveFolder, initialize: false }, { coordinate: async () => ({ coordinationId: 'b'.repeat(64) }) }),
+    /另一公司服务/,
+  );
+
+  // 3) Multi-step superset expansion chain (base -> ext1 -> ext2) upgrades clients cleanly
+  const source = { sha256: 'e'.repeat(64), size: 5000, durationMs: 60000, identityKind: 'sha256' };
+  const makePayload = (plans) => validateScopedLiveCache({
+    schema: 'daocut.scoped-live-cache.v1',
+    source,
+    coverage: { products: 2, intervals: 2, selectedProducts: 2, plans: plans.length },
+    selectedProductIds: ['p-1', 'p-2'],
+    products: [{ id: 'p-1', name: '品1' }, { id: 'p-2', name: '品2' }],
+    intervals: [{ id: 'i-1', productId: 'p-1', startMs: 0, endMs: 25000 }, { id: 'i-2', productId: 'p-2', startMs: 26000, endMs: 55000 }],
+    candidates: [
+      { id: 'c-1', intervalId: 'i-1', startMs: 1000, endMs: 8000, text: '品1卖点59块', tags: ['卖点'], cueRange: [0, 0] },
+      { id: 'c-2', intervalId: 'i-2', startMs: 27000, endMs: 35000, text: '品2卖点79块', tags: ['卖点'], cueRange: [1, 1] },
+    ],
+    plans,
+  });
+  const planA = {
+    id: 'ai-plan-a', version: AI_STRUCTURE_VERSION, productId: 'p-1', intervalId: 'i-1',
+    startMs: 0, endMs: 25000, durationMs: 5384, sourceDurationMs: 7000, speed: 1.3, durationVariant: 'short',
+    clips: [{ candidateIds: ['c-1'], startMs: 1000, endMs: 8000, text: '品1卖点59块', roles: ['core'], tags: ['卖点'], coreIds: ['core-1'] }],
+    priceReview: [], coreIds: ['core-1'], coreLabels: { 'core-1': '品1' },
+  };
+  const planB = {
+    ...planA, id: 'ai-plan-b', productId: 'p-2', intervalId: 'i-2', startMs: 26000, endMs: 55000,
+    clips: [{ candidateIds: ['c-2'], startMs: 27000, endMs: 35000, text: '品2卖点79块', roles: ['core'], tags: ['卖点'], coreIds: ['core-2'] }],
+    coreIds: ['core-2'], coreLabels: { 'core-2': '品2' },
+  };
+  const planC = { ...planB, id: 'ai-plan-c', durationVariant: 'standard' };
+  const basePayload = makePayload([planA]);
+  const ext1 = makePayload([planA, planB]);
+  const ext2 = makePayload([planA, planB, planC]);
+  assert.ok(isScopedLiveCacheExpansion(basePayload, ext1));
+  assert.ok(isScopedLiveCacheExpansion(ext1, ext2));
+
+  // Verify publish() in ai-structure-plans handles publish-pending missing descriptor or 409s safely when unconfirmed/missing
+  const plansSvc = createAiStructurePlans({});
+  await assert.rejects(plansSvc.publish(dir, { confirmed: true, taskKey: 'f'.repeat(64), sourceId: 'missing' }), /没有可补保存/);
+});

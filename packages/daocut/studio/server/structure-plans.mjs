@@ -11,7 +11,7 @@ import { inspectCompositionInput, enumerateStructureCompositions, STRUCTURE_COMP
 import { mediaReviewCandidatesHash, validateProductMediaReview } from './product-media-review.mjs';
 import { visualReviewCandidatesHash, validateProductVisualReview } from './product-visual-review.mjs';
 import { structureTranscriptHash, withSavedVisualPayoff } from './live-analysis.mjs';
-import { isVerifiedPhysicalCut } from './speech-granularity.mjs';
+import { hasNumericPriceDigit, isVerifiedPhysicalCut } from './speech-granularity.mjs';
 import { combineTextStructureWindows } from './text-structure.mjs';
 
 const schema = 'daocut.structure-plans.v1';
@@ -333,12 +333,76 @@ export async function readRecoveredProductResults(root, analysis, readTranscript
   return recoveredResults;
 }
 
+const PROP_PRICE_CN_RE = /(?:[零一二两三四五六七八九十百千万]+\s*[块元])/u;
+
+function extractDistinctProductTerms(name) {
+  return String(name ?? '')
+    .replace(/(?:抖音|工厂|清仓|清货|爆款|热卖|新款|特价|福利|推荐|同款|男女|通用|装|件|条|套|支|盒|瓶|袋)/gu, ' ')
+    .match(/[\u4e00-\u9fa5]{2,4}|[a-z0-9]{2,}/giu) ?? [];
+}
+
+/**
+ * Unblock `scopeStatus === 'uncertain'` lectures that are genuinely dominated by the current product
+ * (>= 8 self units, >= 75% self ratio, valid current price, coherent halves), while keeping mixed no-price segments blocked.
+ */
+export function isDominantConfirmedProductLecture(product, interval, candidates = []) {
+  if (!product || !interval || interval.scopeStatus !== 'uncertain') return false;
+  const scoped = (candidates ?? []).filter(c => c.sourceId === interval.sourceId && c.intervalId === interval.id && c.productId === product.id);
+  if (scoped.length < 8) return false;
+  const selfUnits = scoped.filter(c => c.details?.composition?.subject?.kind === 'self');
+  const attributed = scoped.filter(c => ['self', 'comparison', 'other'].includes(c.details?.composition?.subject?.kind));
+  if (selfUnits.length < 8 || !attributed.length || (selfUnits.length / attributed.length) < 0.75) return false;
+  const hasCurrent = scoped.some(c => ['self', 'comparison'].includes(c.details?.composition?.subject?.kind)
+    && c.details?.composition?.price?.kind === 'current'
+    && Array.isArray(c.details.composition.price.evidence) && c.details.composition.price.evidence.length > 0);
+  if (!hasCurrent) return false;
+  const mid = interval.startMs + Math.floor((interval.endMs - interval.startMs) / 2);
+  const firstHalfSelf = selfUnits.filter(c => c.startMs < mid);
+  const secondHalfSelf = selfUnits.filter(c => c.startMs >= mid);
+  if (firstHalfSelf.length >= 2 && secondHalfSelf.length >= 2) {
+    const terms = extractDistinctProductTerms(product.name);
+    if (terms.length) {
+      const firstHits = firstHalfSelf.some(c => terms.some(t => String(c.text ?? '').includes(t)));
+      const secondHits = secondHalfSelf.some(c => terms.some(t => String(c.text ?? '').includes(t)));
+      if (!firstHits && !secondHits) return true;
+      return firstHits && secondHits;
+    }
+  }
+  return true;
+}
+
+function buildUncertainCrossProductRejectIds(product, interval, candidates, analysis) {
+  if (interval?.scopeStatus !== 'uncertain') return [];
+  const ownTerms = new Set(extractDistinctProductTerms(product?.name));
+  const adjacentIntervals = (analysis?.intervals ?? [])
+    .filter(item => item.sourceId === interval.sourceId && item.productId !== product.id && item.endMs <= interval.startMs && (interval.startMs - item.endMs) <= 120_000)
+    .sort((a, b) => b.endMs - a.endMs);
+  const adjNames = adjacentIntervals.map(item => analysis.products?.find(p => p.id === item.productId)?.name).filter(Boolean);
+  const adjTerms = [...new Set(adjNames.flatMap(extractDistinctProductTerms).filter(t => t.length >= 2 && !ownTerms.has(t)))];
+  const boundaryMs = interval.startMs + 35_000;
+  const rejectIds = [];
+  for (const cand of candidates) {
+    const subj = cand.details?.composition?.subject?.kind;
+    const text = String(cand.text ?? '');
+    if (subj === 'unknown' && (hasNumericPriceDigit(text) || PROP_PRICE_CN_RE.test(text))) {
+      rejectIds.push(cand.id);
+      continue;
+    }
+    if (cand.startMs < boundaryMs && adjTerms.length && adjTerms.some(t => text.includes(t)) && ![...ownTerms].some(t => text.includes(t))) {
+      rejectIds.push(cand.id);
+    }
+  }
+  return rejectIds;
+}
+
 /** Public inputs stay hash-pinned. A completed local result can compose locally, never authorize publication. */
-export function needsProductScopeConfirmation(product, interval) {
+export function needsProductScopeConfirmation(product, interval, candidates = []) {
   // A saved interval already represents an assigned lecture (legacy discovery
   // kept mixed/uncertain ranges in unassigned). Product identity uncertainty
   // controls naming/merging, not whether this lecture may be composed locally.
-  return !product || !interval || interval.scopeStatus === 'uncertain';
+  if (!product || !interval) return true;
+  if (interval.scopeStatus !== 'uncertain') return false;
+  return !isDominantConfirmedProductLecture(product, interval, candidates);
 }
 
 export function createStructurePlanInputReader({ readAnalysis = readProductAnalysis, readTranscript = readProductTranscript, liveAnalysis } = {}) {
@@ -439,10 +503,13 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       return readInput(root, { ...request, intervalId: saved.id, productId: saved.productId }, detached, cache);
     }
     if (!interval || !product) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', '请先选择一个已保存的商品讲解段');
-    if (needsProductScopeConfirmation(product, interval)) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', '这段讲解的商品归属尚未确认，请核对商品范围；现有话术已保留。' + ((product.review ?? []).filter(note => !note.includes('仅依据转写')).join('；')));
+    const scopeCandidates = index.candidatesByScope.get(`${source.id}\0${product.id}\0${interval.id}`) ?? [];
+    if (needsProductScopeConfirmation(product, interval, scopeCandidates)) return unavailable('UNCONFIRMED_PRODUCT_SCOPE', '这段讲解的商品归属尚未确认，请核对商品范围；现有话术已保留。' + ((product.review ?? []).filter(note => !note.includes('仅依据转写')).join('；')));
     const scope = { ...context, ...bounds(interval) };
+    const candidates = scopeCandidates;
     const ownIntervalCandidates = index.candidatesByInterval.get(`${source.id}\0${interval.id}`) ?? [];
     const hasWholeAnalysis = !!live?.analyses?.[interval.id] || ownIntervalCandidates.length > 0;
+    const crossRejectLocalIds = interval.scopeStatus === 'uncertain' ? buildUncertainCrossProductRejectIds(product, interval, scopeCandidates, analysis) : [];
     if (!hasWholeAnalysis && !interval.kind && !interval.joinedScopeIds?.length && !interval.savedResultScopeId) {
       // Reading another machine's result can give it a history ID while the
       // product card keeps its discovery ID. Only follow one exact, pinned copy.
@@ -506,7 +573,6 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
         engineInput: { sourceIdentity: sharedHash(parts.map(part => part.engineInput.sourceIdentity)), scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: allCandidates, cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(analysisIssues.length ? { analysisIssues } : {}) },
         localCandidateIds: Object.assign({}, ...parts.map(part => part.localCandidateIds)), issues: parts.flatMap(part => part.issues ?? []) };
     }
-    const candidates = index.candidatesByScope.get(`${source.id}\0${product.id}\0${interval.id}`) ?? [];
     const entry = live?.analyses?.[interval.id];
     const liveRef = entry?.sharedRef?.sha256 ?? (interval.kind === 'historical-analysis' ? entry?.historicalRef?.sha256 : undefined);
     const { byLecture, corruptFiles } = await loadSharedReceipts(root, cache);
@@ -641,9 +707,12 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       return vt && pubId && !excluded.has(pubId) ? [[pubId, vt]] : [];
     })) : undefined;
     const hasLightVisual = Boolean(lightVisualTags && Object.keys(lightVisualTags).length);
+    const crossRejectPubIds = crossRejectLocalIds
+      .map(id => candidateMap.get(id))
+      .filter(pubId => pubId && !excluded.has(pubId));
     return { source, scope, context, ...mediaFields, ...visualFields, ...(hasLightVisual ? { lightVisualTags } : {}), visibility, analysisVersion: baseline.result.sha256, semanticVersion, baselineDescriptor: baseline.descriptor,
       compositionEvidence: { mediaReview: snapshot.payload.mediaReview, visualReview: snapshot.payload.visualReview },
-      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates.filter(candidate => !excluded.has(candidate.id)), cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
+      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates.filter(candidate => !excluded.has(candidate.id)), cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
       localCandidateIds: Object.fromEntries(candidates.flatMap(c => { const id = candidateMap.get(c.id); return excluded.has(id) ? [] : [[id, c.id]]; })),
       issues: excluded.size ? [issue('LOCAL_INVALID_PHYSICAL_CUT', `已跳过 ${excluded.size} 条无法通过逐字切点校验或依赖这些切点的本地话术，原结果已保留`)] : [] };
   };

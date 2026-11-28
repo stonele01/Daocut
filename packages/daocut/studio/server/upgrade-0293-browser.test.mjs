@@ -188,7 +188,7 @@ test('0.2.93 browser E2E: whole-live placement, zero UI overlap across viewports
         exportHistory,
       },
     }));
-    await page.route(`**/api/projects/${project.id}/structure-export-history`, route => route.fulfill({ json: { history: exportHistory } }));
+    await page.route(`**/api/projects/${project.id}/structure-export-history`, route => route.fulfill({ json: { history: exportHistory, teamStatus: 'current' } }));
     await page.route(`**/api/projects/${project.id}/structure-exports**`, route => {
       const req = route.request();
       if (req.method() === 'GET') {
@@ -262,6 +262,13 @@ test('0.2.93 browser E2E: whole-live placement, zero UI overlap across viewports
     assert.match(badge1Text, /已导出 · 张三（\d{2}-\d{2} \d{2}:\d{2}）/);
     assert.match(badge1Text, /共2次/);
     assert.equal(await panel.locator('[data-structure-plan="plan-unexported-2"] [data-plan-exported="true"]').count(), 0);
+
+    // A teammate completes another export while the same cards stay open.
+    const exported = exportHistory['plan-exported-1'];
+    const latest = { ...exported.latest, id: 'other-client', exporterName: '同事乙', exportedAt: '2026-11-25T11:30:00.000Z' };
+    exportHistory['plan-exported-1'] = { count: 3, latest, records: [latest, ...exported.records] };
+    await badge1.filter({ hasText: '同事乙' }).waitFor({ timeout: 7000 });
+    assert.match(await badge1.innerText(), /共3次/);
 
     // Check plan 1 (exported) + plan 2 (unexported), test "skip exported"
     await panel.locator('[data-structure-plan="plan-exported-1"]').getByRole('checkbox', { name: '选择方案 1 导出' }).check();

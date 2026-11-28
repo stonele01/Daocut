@@ -1,5 +1,101 @@
 # Daocut 当前交接
 
+## 2026-11-28 0.2.96 团队协作功能、V12 防误杀自愈与双场救援发布
+
+分支 `feat/whole-live-pipeline-0.2.91`，版本升至 `0.2.96`（覆盖 `packages/daocut/package.json`、`apps/desktop/package.json` 及五语种 `studio/ui/src/lib/whats-new.ts`；放宽 `scripts/publish-live-cache.mjs` 版本号检查至 `>= 0.2.94`）。应用户指示（Codex 额度耗尽），本轮跳过 Codex CLI 只读审查，改为工作区全量类型检查、前后端构建、单元测试与隔离真实数据校验。
+
+- **3 项团队协作 UI 新功能**：
+  1. **导出结果全员可见与一键播放/定位**：`apps/company-service/src/export-history.mjs` 增量迁移 `artifactJson` 列并向 peers 回传 `artifact` 元数据；`studio/server/team-export-history.mjs` 与 `structure-workspace.mjs`、`server.mjs` 增加 `.daocut-shared/exports/<media16>/<safePlanId>/<rev16>.mp4` 原子写入与 sidecar 扫描兜底（`read()` 2s TTL 缓存合并，只读权限或公司服务未重启时亦可生效）及 `POST structure-export-history/open-artifact`；`StructureWorkspace.tsx` 为已导出方案提供 `[播放]` / `[定位]` 入口。
+  2. **商品卡片唯一最终成交价**：新增 `studio/server/product-final-price.mjs`、`product-analysis.mjs` 下发 `finalPrices` 与 UI `productFinalPrice`，仅提取最终经核实 `current` 成交价（剥离专柜/平时参考价及已作废旧价，修复 `"79块9"` 正则优先级，无价残品标 `待核价`）。
+  3. **顶部外层搜索栏**：`studio/ui/src/lib/product-filter.ts` 与 `ProductPanel.tsx` 将 `searchQuery` 提升至 `ProductPanel` 外层防止切卡清空，支持品名/别名、最终成交价数字（仅匹配 `finalPrices`）及开始时间秒筛。
+- **V12 自愈层、前置解封与两处 409 修复（死守 4 条绝对硬底线）**：
+  - `speech-granularity.mjs`、`structure-composition.mjs`、`ai-structure-order.mjs`、`ai-structure-variants.mjs`、`ai-structure-priced.mjs`：区分 `reference` 锚点价与 `current` 成交价、允许前段合理 `intro,core` / `intro,story` / `offer` 顺承、同卖点窗口 `SAME_BLOCK_TOPIC_WINDOW_MS` 收紧至 10s 并扩充泛词停用表 + 安全块内逆序顺排、`healSemanticBreathingBlocks` 口误更正成对绑定（“69四条”+“哎呀，说错话了，发五条”）与 `<1.2s` 呼吸块粘合/“因为…”半截话补齐、同义重复安全去重（受 `canSafelyMoveOrDropClip` 因果锁保护）、同规格 `superseded -> replacedBy` 自动补链、`hasAbortedPriceTeaseWithoutCurrent` 严格拦截无现价残品。
+  - `structure-plans.mjs` & `text-structure.mjs` & `ai-structure-plans.mjs`：新增 `isDominantConfirmedProductLecture` 与交界回马枪/搭配道具独立报价滤网（解封 `048`/`050` 且保持 `026` 拦截）、主讲高能口播 `isHostHighEnergyClaim`（解封 `008`/`014`）、`429/502/503/504` 退避与 `retry_pending` 隔离、无 `descriptor` 的离线重验轮不再误置 `publish-pending` 且 `publish()` 支持零模型补领描述符。
+  - `shared-live-folder.mjs`、`scoped-live-cache.mjs`、`existing-analysis-publication.mjs`：空白或未登录客户端只读打开含 `manifest.json` 共享目录允许挂盘并发只读提示（coordinationId 冲突仍严格 409）；支持单调超集扩展链（`previousExtensionIdentity`）连续扩增发布与任意基线客户端无损升级。
+- **双场救援实测结果**：
+  - **11.25（0 API 离线重验）**：`430 -> 465` 条（**+35**，含 `蓝色喇叭裤` `0 -> 1` 破零），`21 驼绒裤（男款）` 假实验保持 **0** 条，`buildScopedLiveCache` `{ products: 22, intervals: 31, selectedProducts: 22, plans: 465 }` 且 `isScopedLiveCacheExpansion === true`；NAS `11.25最新分析` 69 份交付文件 SHA-256 核验通过。
+  - **11.24（离线重验 + 13 次定向 `03` 文本拼结构，0 次 ASR/01/02/视觉）**：`365 -> 459` 条（**+94**，相对初始 `356` 新增 `103`），其中 `046 提臀收腹内裤 0 -> 2`、`007 微喇加绒裤 0 -> 2`、`008 打底衫 0 -> 8`、`014 荔枝裤 0 -> 24`、`048 双头快充线 0 -> 4`、`050 虾肉 0 -> 5`、`051 奶皮子糖葫芦 0 -> 7`；客观无价残品与混品 `017/022/024/026/052/053/056` 全部严格保持 **0** 条；`buildScopedLiveCache` `{ products: 57, intervals: 67, selectedProducts: 57, plans: 459 }` 且 `isScopedLiveCacheExpansion === true`；NAS `11.24整场` 63 份交付文件 SHA-256 核验通过。
+- **隔离测试记录**：`npx pnpm@9.15.9 typecheck` 通过；`npx pnpm@9.15.9 build` 通过；`whats-new.test.ts` 5/5 通过；`rescue-0296.test.mjs` + `upgrade-0294.test.mjs` + `ai-structure-priced.test.mjs` + `ai-structure-order.test.mjs` + 核心服务端测试全部通过；`apps/company-service test` 48/48 通过。（注：`product-list-virtual-browser.test.mjs:67` 在 `fd80087` 基线已因默认选中 `'product'` 全部讲解范围而存在既定断言滞后，未改动该既有语义。）
+
+## 2026-11-27 跨员工导出记录开发验收（未上线）
+
+分支 `feat/whole-live-pipeline-0.2.91`，基线 `fd80087`。用户本轮选择先完成开发和验证。线上仍为 0.2.94，本阶段未打包、未发布、未连接生产服务或共享盘。
+
+- 公司服务增加带员工认证的增量导出记录接口。用已登记的原片指纹与方案 ID 关联个人工程，分别导出、合并导出和个人草稿导出成功后写入，服务端按登录身份署名。重复交付同一事件幂等。共用同一指纹的不同目录副本可以互读。
+- Studio 在导出开始时固定发起人和素材绑定，完成时原子保存本机收据与待发记录。网络上传在后台合并处理。已知的同事记录在同一公司连接临时中断时继续显示，恢复认证时补传当前员工的收据。原账号打开可核验的旧共享工程后可补存已有署名历史。
+- 方案页可见时每 3 秒查询增量，恢复可见时立即查询。本机导出完成沿用工程事件触发刷新。UI 继续显示员工、时间、方式和重复导出提醒。
+- 独立只读审查发现并修复直接导出途中换号误记、掉线时远端徽标消失、网络超时阻塞批量导出，以及恢复身份后的首次补传遗漏。复核通过。验收采用两套员工凭证、两个独立个人工程、同指纹的不同库副本及不同原片对照。浏览器测试在卡片打开后改变同事的记录并等待自动更新，使用模拟数据；跨账号数据传输另外使用隔离的真实公司 HTTP 服务验证。
+- 工作树隔离脚本 `.tmp/team-export-gates.ps1` 实测：`types`（Corepack pnpm 9.15.9 工作区类型检查）、`ui`（Studio 构建及 1 项浏览器测试）、`exports`（39 项导出/桌面桥回归）、`company`（48 项公司服务测试）均通过。共 88 项测试，0 跳过。模型请求为 0。后续上线需部署含新接口的公司服务及新版桌面客户端。
+
+## 2026-11-27 瘦瘦裤 149 元补拼
+
+11.24 第三次讲解复用了原有转写、话术和审片缓存。两次新的 DeepSeek 03 请求没有得到通过校验的成片。本机编辑用 3 个开头排出 5 个版本，按原字幕恢复“149上吧。”末尾的 140 毫秒，所有版本均经正式 V12 校验并保存，来源记为 local-editor。5 条均有原声实价和购买收尾，共 32 刀，1.3 倍速约 13.1 至 20.8 秒。
+
+共享盘「11.24整场」五份交付文件在更新后逐一回读，57 品、67 段、2447 条话术、365 条方案。另附单品逐刀台词。实际登录的 0.2.94 客户端打开同一文件夹显示 360 条；再次正式发布返回 HTTP 409「此原片已有其他扩展版本，保留现有共享缓存」。客户端显示的 360 条与文件交付的 365 条须分别统计。
+
+## 2026-11-27 公司稳定通道正式发布 0.2.94
+
+基线 `e8fdc32`，功能分支 `feat/whole-live-pipeline-0.2.91`，发布提交 `fd8008780ae1e058686f34df84b29ba122d814c3`。提交仅包含 40 个正式源码、测试、提示词、迁移脚本及更新说明文件。两个包版本在基线中均已是 0.2.94。
+
+| 同事打开的目录 | 商品 | 讲解段 | 候选话术 | V12 方案 | 刀数 |
+|---|---:|---:|---:|---:|---:|
+| 11.24整场 | 57 | 67 | 2447 | 360 | 3841 |
+| 11.24最新分析 | 57 | 67 | 2447 | 360 | 3841 |
+| 11.25最新分析 | 22 | 31 | 1547 | 430 | 5012 |
+
+通过实际公司身份调用 `scripts/publish-live-cache.mjs`。11.24整场在原 356 条基础上扩展，11.24最新分析补入 19,619,766,795 字节整场原片并沿用既有目录编号。11.25 使用 UNC 原片与 9 个成功批次的离线校验底稿，重建 96 条独立续跑记录，核对输入指纹、回执正文和逐方案内容。双场迁移与验收均为零模型请求。使用正式包、空工程与空素材库，通过 P 盘在同一台 Windows 电脑模拟员工入口，逐品比对所有候选台词、时间、方案 ID 和逐刀内容，并验证重复初始化沿用库编号。三个读回回执在 `.tmp/clean-reader-release294/readback-*.json`。
+
+独立只读审查确认并发初始化等待正在写入的 manifest；视觉 429/503 只在适配器重试，单批 401 仅请求一次。使用工作树隔离目录，Corepack pnpm 9.15.9 工作区类型检查与 Studio / shell 构建均通过，278 项相关测试通过，0 失败、0 跳过。自动接缝测试核对两侧原话，测试数据跳转到工作树内。独立审查确认目录包与 20 份相关源码、提示词逐字节一致。
+
+正式构建命令 `node apps/desktop/scripts/build-daocut.mjs --nsis` 使用已准备运行时、生产依赖、公司公开配置与内网更新地址。产物在 `apps/desktop/.release/0.2.94-local-validation/out-1795768483596`。通过 `publish-lan-update.mjs` 从线上实读的 0.2.89 切换至 0.2.94，旧清单保存在 `.tmp/latest.before-employee-294.yml`。从正式 HTTPS 端点 `https://192.168.10.32:4715/updates/win/x64/latest.yml` 校验证书并实读清单、完整安装包及 blockmap。清单与本地逐字节一致，安装包 278,246,709 字节，SHA-512（Base64）为 `5X/HELz8QmZO7gouH+KbrfMv13NV18OFfeN8ckni83g6u5XQ29gmuIPNRSd03aH54vAifDN6Id1YTVm1yd73Cg==`。blockmap 289,740 字节，SHA-512 与本地一致。机器可读验收记录在 `.tmp/release294-https-verified.json`。员工各电脑的实际安装状态未采集。
+
+## 2026-11-27 科丝美诗油霜单品补拼
+
+在 11.24 的 00:08:45.170 讲解上复用 39 条话术及已有视觉结果，实际发送一次 DeepSeek 03 请求。首轮 HTTP 200 产出 4 条已通过 V12 校验的方案，36 刀，成片长度约 30.4–32.7 秒。调用次数限制拦住引擎的后续请求，本品按部分完成保存。四条均未标记为成交闭环或完整五段。独立共享文件夹的逐品 JSON、汇总、逐刀表等 5 份更新文件已回读比对。此前 356 条与新增后 360 条逐项比对保留。艾地苯面霜仅在本机重验旧回包，仍为 0 条。
+
+## 2026-11-27 独立的 11.24 整场文件夹
+
+为同卷副本首发全量记录使用 `scripts/publish-live-cache.mjs --all-products`。独立初始化保留旧库登记，受管理的父子库只按同一库编号和库内相对路径匹配个人工程。发布的暂存工程不参与日常选片匹配。临时转写随新副本重绑前核验原片指纹，并比对迁移前后的完整公开内容。共享目录回归 26 项通过，Studio 服务和 UI 类型检查通过。
+
+微喇加绒裤 00:14:23.670 的 03 在单品授权下补跑一次，HTTP 200，正式校验完成，方案为 0。全场 57 品、67 段、2,447 条话术、356 份方案、3,805 刀。独立交付中 57 份逐品文件与 6 份汇总和转写文件已在共享盘逐个核对 SHA-256。
+
+## 2026-11-27 11.24 扩展至全部 57 品
+
+以 `scripts/publish-live-cache.mjs --expansion` 复用原始缓存，在同一原片目录正式发布扩展，共享任务键 `17bd23e4a65f3d13bd5c43625ee265eea1b6e34b7a99bc0fb353377f88d222a5`。扩展依附基础公共记录，并逐项验证原 50 品与原 345 条方案。更新后的本地 0.2.94 目录包位于 `apps/desktop/.release/0.2.94-local-validation/out-1795762618330/win-unpacked`。正式公司客户端通过打开原片验证了已载入旧结果的工程和全新个人工程，两者都读到 57 品、67 段、2,447 条话术和 356 条方案。新工程经 57 个商品入口逐一检查 356 个唯一 V12 ID，模型请求为零。公司更新通道未推送。
+
+## 2026-11-27 离线缓存发布与 0.2.94 同事读取
+
+在 `feat/whole-live-pipeline-0.2.91`（基线 `e8fdc32`）增加 `scripts/publish-live-cache.mjs`。默认仅在跑批目录下暂存并核验。发布参数为 `--publish --studio-home <已登录的0.2.94客户端StudioData>`。命令用客户端的本机运行记录连接 Studio，由公司服务协调登记已有结果，不调模型。公司服务程序无需更新。
+
+```powershell
+node scripts/publish-live-cache.mjs --job .tmp/e2e-real-1124 --media 'P:\往期录播\小米直播素材\11.24.mp4'
+node scripts/publish-live-cache.mjs --job .tmp/e2e-real-1125 --media 'P:\往期录播\小米直播素材\11.25最新分析\11.25.mp4'
+```
+
+两条命令均以共享盘真实原片完成离线预检。11.24 对应 57 个原始商品、67 段，其中选定 50 品、2,265 条候选、345 条 V12 方案。11.25 为 22 品、31 段、1,547 条候选、11 条方案。原始素材和跑批工程保持原位。11.25 的复核归并由本机归档的原回包、窗口及字幕核对。公共记录只含经验证的拆品、候选和方案。
+
+37 份旧结构记录缺少协调描述符，旧 `ai-structure-plans.mjs` 补保存分支要求 `publish-pending` 状态及对应描述符。新入口 `product-workflow/publish-scoped-live-cache` 从正式完成日志验证方案，通过现有协调服务领取和完成公共任务。未登录时 `shared-live-folder.mjs` 的协调身份检查会返回 409。已初始化的同一目录沿用原编号，同时创建时复用成功写入的说明文件。原片、公司或个人工程布局冲突继续交由使用者确认。
+
+隔离 SQLite 与 Studio 联调覆盖已授权发布、重复和并发发布、空白客户端读入、空工程刷新及保留私人修改。真实 11.24 台词和方案另经空工程 API 核对 345 个唯一 ID，其中 33 条跨段。0.2.94 多语言更新说明测试 5/5 通过。此处的离线与隔离结果独立于正式公司账户发布验收。
+
+正式公司账户已通过本机 0.2.94 打包客户端成功发布 11.24。共享任务键 `da855d8b2da430313d7160fe9c474e44cc23561940ffee321a9bf7316eb61a3b`，结果目录在原片父目录的 `.daocut-shared`。发布回执为 57 品 / 67 段 / 选定 50 品 / 2,265 条话术 / 345 条方案，模型请求数为 0。工作区类型检查通过；本地目录包与源码、前端资源逐项核对。未发布软件更新。11.25 仅预检。
+
+## 2026-11-27 原回包兼容与切点隔离
+
+11.24 最终按用户确认列名的 20 品恢复，16 品从零产出，新增 199 条方案。50 品从 146 条增至 345 条，240 条通过成交闭环核验，106 条通过顺序完整五段核验。逐品结果和全部逐刀台词已同步，D/P 两份总览 SHA-256 一致。满天星恢复阶段仅使用缓存，缺少完整视觉记录，未重新抽帧。正式方案数为引擎输出，未渲染成片。
+
+- `feat/whole-live-pipeline-0.2.91`，基线 `e8fdc32`。三修前的工作树差异已保存在 `.tmp/backup-before-3fixes.patch`。
+- `structure-plans.mjs` 只在候选可与已完成本地模型记录精确匹配时隔离坏切点，并排除依赖它的话术。独立审查复现了叠窗合并字段与单窗不同的情况，现已按正式合并输出和视觉延长记录核验。`structure-local-plans.test.mjs` 覆盖该回归。`live-analysis.mjs` 导出已有视觉延长核验函数。
+- `text-structure.mjs` 在归属类别和原字幕证据都有效时移除混入标签的同类别词。`ai-structure-priced.mjs` 从 V12 报价表排除已知、无报价资格的普通候选；保留其普通候选身份及真报价证据、覆盖、去重、替代关系校验。两模块均已补回归测试。
+- 六个相关测试文件（structure-local-plans、structure-plans、text-structure、ai-structure-priced、upgrade-0294、live-analysis）共 108 项通过；Corepack pnpm 9.15.9 执行 `pnpm -r --if-present typecheck` 通过。满天星用原五窗数据恢复 111 个候选，七品的 03 原回包离线重验后五品新增 31 条正式方案。
+
+## 2026-11-27 视觉延长底稿同步与 11.24 断点续跑
+
+- 工作树 `D:\CodexWork\Daocut\.feat-0291`，分支 `feat/whole-live-pipeline-0.2.91`，HEAD `e8fdc32`。在原有 23 个已验收文件改动上增量更新 `live-analysis.mjs` 和对应测试，保留原并发、弱逼单与块间换序规则。
+- 分析完成后把视觉延长候选的完整快照保存至原分析记录。导出底稿、归档与采用共享草稿时应用经过原始候选比对的延长。共享导入还原延长时复核原话和切点，并限制在讲解范围内。
+- 历史记录只有延长标志，无法证明精确切点。11.24 隔离工程中仅对金钻一号、荔枝裤的两条已独立核验候选补录快照，更新前备份原分析记录。既有转写、拆品、话术窗口与视觉记录均复用。
+- 实测 `node --test packages/daocut/studio/server/live-analysis.test.mjs packages/daocut/studio/server/upgrade-0294.test.mjs` 通过 34 项，`corepack pnpm -r --if-present typecheck` 通过。旧进程已结束，新进程继续 24 个商品的细拆，对 22 个有已存细拆的零方案商品仅补拼结构。本轮仍在运行，余额和最终出片情况以本场结果为准。
+
 ## 2026-11-26 拼结构收口硬化：结尾逼单防早泄、数字实价闭环、4.6s 完整钩子与口误残尾裁切（`feat/whole-live-pipeline-0.2.91`，基于 `9dec777`，包版本保持 `0.2.94`）
 
 - **约束遵守**：未打包 Windows NSIS `.exe`、未改动版本号（`packages/daocut/package.json` 与 `apps/desktop/package.json` 仍为 `0.2.94`）、未推送、未触碰 `D:\Daocut\`、`D:\OpenFilm\`、`G:\` 原目录及 `.fix286` / `.fix278` / `.p29`；双品端到端直接复用 `.tmp/e2e-real-1123/` 已有豆包 2.0 ASR 与 `deepseek-flash` V4.1 视觉缓存。

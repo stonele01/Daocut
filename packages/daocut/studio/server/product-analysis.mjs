@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { writeAtomic } from './atomic.mjs';
 import { probe } from './derived.mjs';
 import { HttpError, json, readJson } from './http.mjs';
+import { computeProjectFinalPrices } from './product-final-price.mjs';
 import { TOOL_DIR } from './projects.mjs';
 
 export const PRODUCT_ANALYSIS_FILE = `${TOOL_DIR}/product-analysis.json`;
@@ -158,10 +159,12 @@ export async function productAnalysisRoute(req, res, root, rest, { afterSave, re
       : { recoveredResults: await readRecoveredResults?.(root, state.analysis), recoveryNotices: undefined };
     const recoveredResults = recovery?.recoveredResults;
     const recoveryNotices = recovery?.recoveryNotices;
+    const finalPrices = await computeProjectFinalPrices(root, state.analysis);
     json(res, 200, {
       ...state,
       ...(recoveredResults && Object.keys(recoveredResults).length ? { recoveredResults } : {}),
       ...(recoveryNotices && Object.keys(recoveryNotices).length ? { recoveryNotices } : {}),
+      ...(finalPrices && Object.keys(finalPrices).length ? { finalPrices } : {}),
     });
   };
   if (req.method === 'GET') { await respond(await readProductAnalysis(root)); return true; }

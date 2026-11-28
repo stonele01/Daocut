@@ -7,7 +7,10 @@ export type UnassignedProductRange = { id: string; sourceId: string; startMs: nu
 export type ProductManualEdit = { id: string; createdAt: string; action: string; sourceIds: string[]; before: { products: Product[]; intervals: ProductInterval[]; unassigned?: UnassignedProductRange[] }; after: { products: Product[]; intervals: ProductInterval[]; unassigned?: UnassignedProductRange[] } };
 export type ProductAnalysis = { version: 1; sources: ProductSource[]; products: Product[]; intervals: ProductInterval[]; candidates: ProductCandidate[]; scopes?: (ProductInterval & { kind: 'confirmed-inspection' | 'historical-analysis'; confirmed: true })[]; unassigned?: UnassignedProductRange[]; manualEdits?: ProductManualEdit[]; archivedCandidates?: ProductCandidate[]; discoveryApplied?: { sourceId: string; runId: string }[] };
 export type ProductRecoveryNotice = { code: string; message: string };
-export type ProductAnalysisState = { sharingWarning?: string; analysis: ProductAnalysis; history: ProductAnalysis | null; recoveredResults?: Record<string, string>; recoveryNotices?: Record<string, ProductRecoveryNotice> };
+export type ProductFinalPrice =
+  | { status: 'priced'; amount: number; display: string; candidateId?: string; startMs?: number; source?: string }
+  | { status: 'pending'; amount: null; display: '待核价'; reason?: string };
+export type ProductAnalysisState = { sharingWarning?: string; analysis: ProductAnalysis; history: ProductAnalysis | null; recoveredResults?: Record<string, string>; recoveryNotices?: Record<string, ProductRecoveryNotice>; finalPrices?: Record<string, ProductFinalPrice> };
 
 export const isRecoveredProduct = (product: Product) => /^已有话术（商品待核对） \d+–\d+秒$|^已有拼结构 \d+–\d+秒$/.test(product.name);
 
@@ -35,6 +38,7 @@ const candidateContent = (c: ProductCandidate) => JSON.stringify(canonicalConten
 const resultIndexes = new WeakMap<ProductAnalysis, ReturnType<typeof buildResultIndex>>();
 const recoveredResults = new WeakMap<ProductAnalysis, Record<string, string>>();
 const recoveryNotices = new WeakMap<ProductAnalysis, Record<string, ProductRecoveryNotice>>();
+const finalPricesByAnalysis = new WeakMap<ProductAnalysis, Record<string, ProductFinalPrice>>();
 function buildResultIndex(analysis: ProductAnalysis) {
   const all = [...analysis.intervals, ...(analysis.scopes ?? [])];
   const byId = new Map(all.map(r => [r.id, r]));
@@ -92,6 +96,16 @@ export function productResultCandidates(analysis: ProductAnalysis, productId: st
 export function productRecoveryNotice(analysis: ProductAnalysis, intervalId?: string): ProductRecoveryNotice | undefined {
   return intervalId ? recoveryNotices.get(analysis)?.[intervalId] : undefined;
 }
+export function productFinalPrice(analysis: ProductAnalysis, productId: string): ProductFinalPrice {
+  try {
+    const entry = finalPricesByAnalysis.get(analysis)?.[productId];
+    if (entry && entry.status === 'priced' && typeof entry.amount === 'number' && Number.isFinite(entry.amount) && typeof entry.display === 'string' && entry.display) {
+      return entry;
+    }
+    if (entry && entry.status === 'pending') return entry;
+  } catch { /* fallback safely */ }
+  return { status: 'pending', amount: null, display: '待核价' };
+}
 
 /** Viewing an original part does not replace the product's current complete lecture. */
 export function productAnalysisRange(analysis: ProductAnalysis, productId: string, viewing?: ProductInterval): ProductInterval | undefined {
@@ -118,6 +132,7 @@ async function request(projectId: string, analysis?: ProductAnalysis, expected?:
   if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
   if (body.recoveredResults) recoveredResults.set(body.analysis, body.recoveredResults);
   if (body.recoveryNotices) recoveryNotices.set(body.analysis, body.recoveryNotices);
+  if (body.finalPrices) finalPricesByAnalysis.set(body.analysis, body.finalPrices);
   return body as ProductAnalysisState;
 }
 export const readProductAnalysis = (id: string) => request(id);

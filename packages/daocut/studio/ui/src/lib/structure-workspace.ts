@@ -22,6 +22,14 @@ export interface WholeLiveProgress {
   products: Record<string, { productId: string; name: string; sourceId: string; intervalIds: string[]; analyze: { status: string; completedIntervals: string[]; failedIntervals: Record<string, string> }; compose: { status: string; planCount: number; error?: string } }>;
 }
 
+export interface SharedExportArtifact {
+  kind: 'mp4';
+  relPath: string;
+  size: number;
+  sha256: string;
+  planRevision: string;
+  durationMs?: number;
+}
 export interface StructurePlanExportRecord {
   id: string;
   exporterName: string;
@@ -29,10 +37,12 @@ export interface StructurePlanExportRecord {
   exportedAt: string;
   method: string;
   methodLabel: string;
+  artifact?: SharedExportArtifact | null;
 }
 export interface StructurePlanExportSummary {
   count: number;
   latest: StructurePlanExportRecord;
+  latestVideo?: StructurePlanExportRecord | null;
   records: StructurePlanExportRecord[];
 }
 export interface StructureScope { sourceId: string; productId: string; intervalId: string; startMs?: number; endMs?: number }

@@ -1,7 +1,9 @@
 import React from 'react';
+import { Search, X } from 'lucide-react';
 import { api, type LiveAnalysisState, type ProductWorkflowStatus, type SharedProjectOpen } from '@/api';
 import { resumeSharedWithSingleFlight } from '@/lib/sharedResume';
-import { productId, sourceTime, visibleProducts, savedStructureRange, structureRequestRange, productAnalysisRange, productResultRanges, productResultCandidates, productRecoveryNotice, isRecoveredProduct, type ProductAnalysis, type ProductInterval } from '@/lib/product-analysis';
+import { productId, productFinalPrice, sourceTime, visibleProducts, savedStructureRange, structureRequestRange, productAnalysisRange, productResultRanges, productResultCandidates, productRecoveryNotice, isRecoveredProduct, type ProductAnalysis, type ProductInterval } from '@/lib/product-analysis';
+import { filterProducts } from '@/lib/product-filter';
 import { structureColor } from '@/lib/structure-colors';
 import { displayStructureTag, displayStructureTags, hasStructureTag, productStructureTags } from '@/lib/product-structure-tags';
 import type { WorkspaceResource } from '@/lib/workspace-resources';
@@ -183,6 +185,7 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
 }
 
 export function ProductPanel(props: ProductPanelProps) {
+  const [searchQuery, setSearchQuery] = React.useState('');
   const [sharedOpen, setSharedOpen] = React.useState<SharedProjectOpen | null>(null);
   const [sharedError, setSharedError] = React.useState('');
   const [refresh, setRefresh] = React.useState(0);
@@ -292,11 +295,11 @@ export function ProductPanel(props: ProductPanelProps) {
       {sharedError && <p>读取已有分析状态失败：{sharedError} <button type="button" className={btn} onClick={() => setRefresh(value => value + 1)}>重试读取</button></p>}
     </div>}
         {wholeRequest && <ProductWorkflowConfirmation key={wholeRequest.intervalId} projectId={props.projectId} request={{ ...wholeRequest, action: 'analysis' }} onClose={() => setWholeRequest(null)} onDone={async () => { setWholeRequest(null); await props.onAnalysisComplete(); setRefresh(n => n + 1); }} />}
-    <ProductPanelContent panelRefresh={refresh} wholeVideoAction={wholeVideoAction} key={props.selectedProductId ?? ''} {...props} />
+    <ProductPanelContent panelRefresh={refresh} wholeVideoAction={wholeVideoAction} searchQuery={searchQuery} onSearchQueryChange={setSearchQuery} key={props.selectedProductId ?? ''} {...props} />
   </>;
 }
 
-function ProductPanelContent({ panelRefresh, wholeVideoAction, files, currentSourcePath, analysis, selectedProductId, rangeSelection: selected, onRangeSelectionChange: setSelection, onSelectProduct, onSave, onLocate, onAddCandidate, onDragCandidate, onDragCandidateEnd, sharedAdd, projectId, onAnalysisComplete, candidateUnavailable, tag, onTagChange, canDragCandidate, onCompose, onReturnToProject }: ProductPanelProps & { panelRefresh: number; wholeVideoAction: WholeVideoAction }) {
+function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSearchQueryChange, files, currentSourcePath, analysis, selectedProductId, rangeSelection: selected, onRangeSelectionChange: setSelection, onSelectProduct, onSave, onLocate, onAddCandidate, onDragCandidate, onDragCandidateEnd, sharedAdd, projectId, onAnalysisComplete, candidateUnavailable, tag, onTagChange, canDragCandidate, onCompose, onReturnToProject }: ProductPanelProps & { panelRefresh: number; wholeVideoAction: WholeVideoAction; searchQuery: string; onSearchQueryChange: (value: string) => void }) {
   const [error, setError] = React.useState('');
   const [renaming, setRenaming] = React.useState(false);
   const [transcriptRefresh, setTranscriptRefresh] = React.useState(0);
@@ -369,7 +372,8 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, files, currentSou
   const isDemo = candidates.some((candidate) => candidate.origin === 'demo-data');
   const products = React.useMemo(() => visibleProducts(analysis), [analysis]);
   const pendingProducts = products.filter(isRecoveredProduct);
-  const shownProducts = showRecovered ? pendingProducts : products.filter(p => !isRecoveredProduct(p));
+  const baseShownProducts = showRecovered ? pendingProducts : products.filter(p => !isRecoveredProduct(p));
+  const shownProducts = React.useMemo(() => filterProducts(baseShownProducts, searchQuery, analysis), [baseShownProducts, searchQuery, analysis]);
   const toggleRecovered = () => {
     if (showRecovered && product && isRecoveredProduct(product)) { const first = products.find(p => !isRecoveredProduct(p)); if (first) onSelectProduct(first.id); }
     setShowRecovered(value => !value);
@@ -378,10 +382,30 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, files, currentSou
   return <LiveAnalysis wholeVideoAction={wholeVideoAction} refreshKey={transcriptRefresh + panelRefresh} projectId={projectId} sources={analysis.sources.filter((s) => product?.sourceIds.includes(s.id))} ranges={analysisRanges} sourceId={analysisRange?.sourceId ?? selected.sourceId} intervalId={analysisRange?.id ?? ''} onSelectSource={selectSource} onSelectRange={id => { const range = ranges.find(range => range.id === id); if (range) selectRange(range); else setSelection({ sourceId: selected.sourceId, intervalId: '' }); }} onLocate={onLocate} onAnalysisComplete={onAnalysisComplete} onWorkflowStarted={() => setTranscriptRefresh(value => value + 1)} onReviewTranscript={(discovery = false) => setTranscriptReviewRequest(previous => ({ sourceId: selected.sourceId, id: (previous?.id ?? 0) + 1, kind: discovery ? 'discovery' : 'transcript' }))}>{({ action, transcription, feedback, details }) => <div className="flex min-h-0 flex-1 flex-col overflow-y-auto text-[12px] text-[var(--text)]">
     {!onReturnToProject && transcription}
     <div className="shrink-0 border-b border-[var(--border)] px-3 pb-3 pt-3">
-      <div className="mb-2 flex flex-wrap items-center gap-2"><strong className="flex-1">{showRecovered ? '待确认的已有分析' : '商品'}</strong>{pendingProducts.length > 0 && <button type="button" className={btn} aria-expanded={showRecovered} onClick={toggleRecovered}>{showRecovered ? '返回商品列表' : `待确认的已有分析 ${pendingProducts.length}`}</button>}</div>{showRecovered && <p className="mb-2 text-[11px] text-[var(--text-muted)]">这些原分析尚未对应到当前商品，内容已保留，可查看原话后确认归属。</p>}
-      <VirtualList items={shownProducts} itemKey={p => p.id} estimateHeight={p => p.id === selectedProductId ? 160 : 100} label="商品列表" maxHeight={320} pinnedKey={selectedProductId ?? undefined} revealKey={selectedProductId ?? undefined} renderItem={p => {
+      <div className="mb-2 flex flex-wrap items-center gap-2"><strong className="flex-1">{showRecovered ? '待确认的已有分析' : '商品'}</strong>{baseShownProducts.length > 0 && <span className="text-[10.5px] tabular-nums text-[var(--text-muted)]">{shownProducts.length}/{baseShownProducts.length}</span>}{pendingProducts.length > 0 && <button type="button" className={btn} aria-expanded={showRecovered} onClick={toggleRecovered}>{showRecovered ? '返回商品列表' : `待确认的已有分析 ${pendingProducts.length}`}</button>}</div>{showRecovered && <p className="mb-2 text-[11px] text-[var(--text-muted)]">这些原分析尚未对应到当前商品，内容已保留，可查看原话后确认归属。</p>}
+      {baseShownProducts.length > 0 && <div className="mb-2 flex items-center gap-1.5">
+        <label className="relative min-w-0 flex-1">
+          <span className="sr-only">搜索商品</span>
+          <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)]" />
+          <input
+            type="search"
+            aria-label="搜索商品"
+            value={searchQuery}
+            onChange={(e) => onSearchQueryChange(e.target.value)}
+            placeholder="搜品名 / 成交价 / 开始时间（如 79.9 或 01:06）"
+            className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] pl-8 pr-7 text-[12px] text-[var(--text)] outline-none placeholder:text-[var(--text-faint)] focus:border-[var(--accent)]"
+          />
+          {searchQuery && <button type="button" aria-label="清空商品搜索" onClick={() => onSearchQueryChange('')} className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"><X size={12} /></button>}
+        </label>
+      </div>}
+      {searchQuery.trim() && baseShownProducts.length > 0 && !shownProducts.length ? <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+        <p>没有匹配「{searchQuery.trim()}」的商品</p>
+        <button type="button" onClick={() => onSearchQueryChange('')} className={`${btn} mt-2`}>清空筛选</button>
+      </div> : <VirtualList items={shownProducts} itemKey={p => p.id} estimateHeight={p => p.id === selectedProductId ? 160 : 100} label="商品列表" maxHeight={320} pinnedKey={selectedProductId ?? undefined} revealKey={selectedProductId ?? undefined} renderItem={p => {
         const cardSelected = p.id === selectedProductId;
         const summary = productRangeSummary(analysis, p.id);
+        const fp = productFinalPrice(analysis, p.id);
+        const firstStartMs = summary.ranges.length ? Math.min(...summary.ranges.map(r => r.startMs)) : null;
         const displayName = isRecoveredProduct(p) ? '已有分析（商品待确认）' : p.name;
         const original = isRecoveredProduct(p) ? [...analysis.intervals, ...(analysis.scopes ?? [])].find(range => range.productId === p.id) : undefined;
         return <div key={p.id} data-product-card={p.id} className={`flex min-h-24 min-w-0 shrink-0 flex-col gap-3 rounded-lg border p-3 transition duration-200 motion-safe:animate-[daocut-rise_180ms_ease-out] ${cardSelected ? 'border-[var(--accent)] bg-[var(--accent)]/10' : 'border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)]/40 hover:bg-[var(--bg-hover)]'}`}>
@@ -394,8 +418,8 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, files, currentSou
             </details>
           </> : <>
             <button type="button" aria-pressed={cardSelected} className="flex w-full min-w-0 flex-1 flex-col justify-center gap-2.5 text-left transition active:scale-[.99]" onClick={() => onSelectProduct(p.id)}>
-              <span className="w-full break-words text-[14px] font-medium leading-5" title={`${displayName} · ${p.sourceIds.length} 个视频 · ${status(p)}`}>{displayName}</span>{original && <span className="text-[11px] text-[var(--text-muted)]">{sourceTime(original.startMs)} – {sourceTime(original.endMs)}</span>}
-              <span className="flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] leading-4 text-[var(--text-muted)]"><span>{summary.count ? `${summary.count} 段讲解` : '请选择讲解范围'}</span>{summary.count > 0 && <span className="tabular-nums">共 {sourceTime(summary.totalMs)}</span>}</span>
+              <span className="flex w-full items-start justify-between gap-2 text-[14px] font-medium leading-5" title={`${displayName} · ${fp.display} · ${p.sourceIds.length} 个视频 · ${status(p)}`}><span className="min-w-0 flex-1 break-words">{displayName}</span><span data-product-final-price={fp.status} className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums leading-4 ${fp.status === 'priced' ? 'bg-[var(--accent)]/12 text-[var(--accent)]' : 'bg-[var(--surface-2)] font-normal text-[var(--text-muted)]'}`}>{fp.display}</span></span>{original && <span className="text-[11px] text-[var(--text-muted)]">{sourceTime(original.startMs)} – {sourceTime(original.endMs)}</span>}
+              <span className="flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] leading-4 text-[var(--text-muted)]"><span>{firstStartMs !== null ? `${sourceTime(firstStartMs)} · ` : ''}{summary.count ? `${summary.count} 段讲解` : '请选择讲解范围'}</span>{summary.count > 0 && <span className="tabular-nums">共 {sourceTime(summary.totalMs)}</span>}</span>
               {!!candidateCounts.get(p.id) && <span className="text-[11px] text-[var(--accent)]">{candidateCounts.get(p.id)} 条话术</span>}
             </button>
 
@@ -407,7 +431,7 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, files, currentSou
             </div>}
           </>}
         </div>;
-      }} />
+      }} />}
       {feedback}
     </div>
     {notice && <p role="status" className="shrink-0 mx-3 my-2 text-[var(--text-muted)]">{notice}</p>}

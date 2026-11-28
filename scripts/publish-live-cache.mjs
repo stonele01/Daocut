@@ -103,7 +103,11 @@ async function checkOrPublish({ job, media, source, cached, stage, input }) {
     return result;
   }
   const health = await api('/api/health');
-  if (health.product !== 'daocut-studio' || health.version !== '0.2.94') throw Error('请使用本次构建的 Daocut 0.2.94');
+  const [maj, min, pat] = String(health.version ?? '').split('.').map(Number);
+  if (health.product !== 'daocut-studio' || !Number.isInteger(maj) || !Number.isInteger(min) || !Number.isInteger(pat)
+    || maj < 0 || (maj === 0 && (min < 2 || (min === 2 && pat < 94)))) {
+    throw Error(`请使用 0.2.94 及以上版本的 Daocut 客户端（当前 ${health.version ?? '未知'}）`);
+  }
   const sourceMoved = await realpath(media) !== await productSourcePath(stage, source.assetPath);
   const transcript = sourceMoved ? await readProductTranscript(stage, source) : null;
   const live = await api('/api/shared-media/live-folder', { folder: dirname(media), initialize: true, ...(values['all-products'] ? { independent: true } : {}) });

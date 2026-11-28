@@ -319,6 +319,7 @@ test('0.2.93 exportHistory atomic store, batch/direct recording, and API endpoin
       const draft = await ensureStructureDraft(projPath, { parentProjectId: project.id, plan: plan2 });
       const draftProject = await openProject(draft.root);
       const expRes = await api(`/api/projects/${draftProject.id}/exports`, 'POST', { kind: 'nle', format: 'jianying', media: 'link', folder: join(scratch, 'direct-nle') });
+      currentUser = { id: 'other', username: 'other', name: '另一位员工' };
       for (let i = 0; i < 60; i++) {
         const jobs = await api(`/api/projects/${draftProject.id}/exports`);
         const match = jobs.exports.find(j => j.id === expRes.export.id);

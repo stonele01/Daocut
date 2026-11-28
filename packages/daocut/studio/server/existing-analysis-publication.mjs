@@ -128,12 +128,26 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
       if (otherBases.length) throw new HttpError(409, '此原片已有多个整场基础缓存，发布前需核对原记录');
       let provenance = { kind: scopedKind };
       if (expansion === true) {
-        if (!base || payload.coverage.selectedProducts !== payload.coverage.products || !isScopedLiveCacheExpansion(await readScopedArtifact(root, source, base), payload)) {
+        if (!base || payload.coverage.selectedProducts !== payload.coverage.products) {
           throw new HttpError(409, '扩展必须完整覆盖商品、保留基础缓存，并新增商品交付或方案');
         }
-        provenance = { kind: expansionKind, originalCacheIdentity: base.result.sha256 };
-        if (extensions.length > 1 || extensions.length === 1 && (extensions[0].catalog.provenance.originalCacheIdentity !== base.result.sha256
-          || sharedHash(await readScopedArtifact(root, source, extensions[0])) !== sharedHash(payload))) throw new HttpError(409, '此原片已有其他扩展版本，保留现有共享缓存');
+        const basePayload = await readScopedArtifact(root, source, base);
+        const chain = await resolveExpansionChain(root, source, base, basePayload, extensions);
+        const tip = chain.at(-1);
+        const tipHash = sharedHash(tip.payload);
+        const targetHash = sharedHash(payload);
+        if (tip.row && tipHash === targetHash) {
+          provenance = tip.row.catalog.provenance;
+        } else {
+          if (!isScopedLiveCacheExpansion(tip.payload, payload)) {
+            throw new HttpError(409, '扩展必须完整覆盖商品、保留基础缓存，并新增商品交付或方案');
+          }
+          provenance = {
+            kind: expansionKind,
+            originalCacheIdentity: base.result.sha256,
+            ...(tip.row ? { previousExtensionIdentity: tip.row.result.sha256 } : {}),
+          };
+        }
       } else if (base && sharedHash(await readScopedArtifact(root, source, base)) !== sharedHash(payload)) {
         throw new HttpError(409, '此原片已有整场基础缓存，请用扩展入口保留旧版读取');
       }
@@ -153,6 +167,26 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
     })().finally(() => scopedPublications.delete(key));
     scopedPublications.set(key, work);
     return work;
+  }
+  async function resolveExpansionChain(root, source, base, basePayload, extensions) {
+    const chain = [{ row: null, payload: basePayload }];
+    if (!extensions.length) return chain;
+    const pool = [...extensions];
+    while (pool.length) {
+      const prevRow = chain.at(-1).row;
+      const matches = prevRow
+        ? pool.filter(row => row.catalog.provenance?.originalCacheIdentity === base.result.sha256 && row.catalog.provenance?.previousExtensionIdentity === prevRow.result.sha256)
+        : pool.filter(row => row.catalog.provenance?.originalCacheIdentity === base.result.sha256 && !row.catalog.provenance?.previousExtensionIdentity);
+      if (matches.length !== 1) throw new HttpError(409, '扩展的基础版本不明确');
+      const next = matches[0];
+      pool.splice(pool.indexOf(next), 1);
+      const nextPayload = await readScopedArtifact(root, source, next);
+      if (nextPayload.coverage.selectedProducts !== nextPayload.coverage.products || !isScopedLiveCacheExpansion(chain.at(-1).payload, nextPayload)) {
+        throw new HttpError(409, '扩展未完整保留基础缓存');
+      }
+      chain.push({ row: next, payload: nextPayload });
+    }
+    return chain;
   }
   async function readScopedArtifact(root, source, row) {
     const { snapshot, descriptor } = await shared.historicalArtifact(root, source, row.taskKey, row.result.sha256);
@@ -194,11 +228,20 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
       return { ...local, warning: '基础共享缓存暂不能核验，保留本机已有版本' };
     }
     if (!extension) return adopt(basePayload);
-    let expanded;
+    let expanded, adoptBase = basePayload;
     try {
-      if (otherExtensions.length || extension.catalog.provenance.originalCacheIdentity !== base.result.sha256) throw new HttpError(409, '扩展的基础版本不明确');
-      expanded = await readScopedArtifact(root, source, extension);
-      if (expanded.coverage.selectedProducts !== expanded.coverage.products || !isScopedLiveCacheExpansion(basePayload, expanded)) throw new HttpError(409, '扩展未完整保留基础缓存');
+      const chain = await resolveExpansionChain(root, source, base, basePayload, [extension, ...otherExtensions]);
+      expanded = chain.at(-1).payload;
+      if (local?.payloadHash) {
+        const tipHash = sharedHash(expanded);
+        if (local.payloadHash === tipHash) {
+          await unchanged();
+          return local;
+        }
+        const matchedBase = chain.slice(0, -1).find(item => sharedHash(item.payload) === local.payloadHash);
+        if (!matchedBase) throw new HttpError(409, '本机已采用的扩展版本与最新扩展链不兼容');
+        adoptBase = matchedBase.payload;
+      }
     } catch (error) {
       await unchanged();
       const kept = local ?? await adopt(basePayload);
@@ -206,7 +249,7 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
     }
     await unchanged();
     if (local?.payloadHash === sharedHash(expanded)) return local;
-    return adopt(expanded, basePayload);
+    return adopt(expanded, adoptBase);
   }
   async function catalog(root, sourceId, { verifyCounts = true } = {}) {
     const { source } = await sourceFor(root, sourceId); if (!shared) throw new HttpError(409, '共享协调服务未接通');

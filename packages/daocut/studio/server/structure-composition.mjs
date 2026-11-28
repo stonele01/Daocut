@@ -1,6 +1,6 @@
 /** Pure composition of verified source ranges. No provider, filesystem or media operations. */
 import { createHash } from 'node:crypto';
-import { hasNumericPriceDigit, isVerifiedPhysicalCut } from './speech-granularity.mjs';
+import { hasNumericPriceDigit, isHostHighEnergyClaim, isVerifiedPhysicalCut } from './speech-granularity.mjs';
 
 export const STRUCTURE_COMPOSITION_VERSION = 'structure-composition-v1';
 export const STRUCTURE_COMPOSITION_ROLES = Object.freeze(['hook', 'core', 'purchase', 'pain', 'offer', 'price', 'trust', 'story', 'intro', 'display']);
@@ -91,7 +91,13 @@ function prepare(input = {}, { aiComposition = false } = {}) {
       else issue('BOUNDARY_UNVERIFIED', '原话边界无法对应本段完整字幕或已确认逐词边界，请先核对。', candidate);
     }
     if (input.semanticReview?.version !== undefined && input.semanticReview.version !== 1) issue('SEMANTIC_VERSION_UNSUPPORTED', '语义核对记录版本无法识别，已有原话保留。', candidate);
-    if (!record(review) || !(review.status === 'confirmed' || review.confirmed === true)) {
+    const vt = candidate?.details?.visualTag ?? input.localVisualTags?.[candidate.id];
+    const rescuedHostClaim = isHostHighEnergyClaim(candidate, review, vt);
+    const crossRejectIds = input.crossProductFilter?.rejectIds;
+    if (Array.isArray(crossRejectIds) && crossRejectIds.includes(candidate.id)) {
+      issue('CROSS_PRODUCT_CALLBACK_REJECT', '交界回马枪问答或搭配道具独立报价，已隔离出当前主品候选池。', candidate);
+    }
+    if (!record(review) || !(review.status === 'confirmed' || review.confirmed === true || rescuedHostClaim)) {
       issue('SEMANTICS_UNREVIEWED', '缺少已确认的结构作用、核心卖点、上下文依赖及条件信息；不会自动请求模型。', candidate);
     } else {
       if (!strings(review.roles) || review.roles.some(role => !STRUCTURE_COMPOSITION_ROLES.includes(role))) issue('ROLES_UNREVIEWED', '请核对这段承担的结构作用；购买逼单需明确针对观众购买。', candidate);

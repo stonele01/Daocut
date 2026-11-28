@@ -10,6 +10,7 @@ import { betterAuth } from 'better-auth';
 import { getMigrations } from 'better-auth/db/migration';
 import { admin, bearer, username } from 'better-auth/plugins';
 import { CompanyDataError, createCompanyData, validateFeedbackExtras } from './company-data.mjs';
+import { createExportHistory } from './export-history.mjs';
 import { createSharedAnalysis } from './shared-analysis.mjs';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
@@ -84,6 +85,7 @@ export async function createCompanyService(options = {}) {
   ); CREATE INDEX IF NOT EXISTS company_feedback_user ON company_feedback(userId, createdAt);`);
   const companyData = createCompanyData(db, { now: options.now });
   const sharedAnalysis = createSharedAnalysis(db, { now: options.now });
+  const exportHistory = createExportHistory(db);
   let setupBusy = false;
   const setupRequired = () => db.prepare('SELECT COUNT(*) AS count FROM user').get().count === 0;
   const authHeaders = (req) => {
@@ -246,6 +248,10 @@ export async function createCompanyService(options = {}) {
         const actor = await session(req); const body = await readJson(req);
         const action = { reserve: companyData.reserveQuota, settle: companyData.settleQuota, release: companyData.releaseQuota }[quotaAction[1]];
         return json(res, 200, { ...action(actor.user.id, body), timeZone: 'Asia/Shanghai' });
+      }
+      if (pathname === '/api/company/exporthistory' && method === 'POST') {
+        const actor = await session(req);
+        return json(res, 200, exportHistory(actor.user, await readJson(req, 64 * 1024)));
       }
       const sharedAnalysisAction = pathname.match(/^\/api\/company\/shared-analysis\/(status|claim|submitted|complete|fail|retry|versions|catalog)$/);
       if (sharedAnalysisAction && method === 'POST') {

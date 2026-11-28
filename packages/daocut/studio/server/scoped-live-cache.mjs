@@ -99,12 +99,19 @@ async function sourceIdentity(root, source, expectedKind) {
 
 const checkedCandidate = candidate => ({ ...times(candidate), text: candidate.text, tags: candidate.tags, cueRange: candidate.cueRange });
 const publicCandidateId = candidate => `cue-${sharedHash([candidate.cueRange, candidate.startMs, candidate.endMs, candidate.text]).slice(0, 24)}`;
-const projectPlan = (plan, productId, intervalId, mapCandidate) => ({
-  id: plan.id, version: plan.version, productId, intervalId, ...times(plan.scope), durationMs: plan.durationMs, sourceDurationMs: plan.sourceDurationMs,
-  speed: plan.speed, durationVariant: plan.durationVariant, coreIds: plan.coreIds ?? [], coreLabels: plan.coreLabels ?? {},
-  clips: plan.clips.map(clip => ({ candidateIds: clipIds(clip).map(mapCandidate), ...times(clip), text: clip.text, roles: clip.roles, tags: clip.tags ?? [], coreIds: clip.coreIds ?? [] })),
-  priceReview: (plan.priceReview ?? []).map(item => ({ id: mapCandidate(item.id), kind: item.kind, evidence: item.evidence, replacedBy: (item.replacedBy ?? []).map(mapCandidate) })),
-});
+const projectPlan = (plan, productId, intervalId, mapCandidate) => {
+  const reviewIds = new Set((plan.priceReview ?? []).map(item => mapCandidate(item.id)).filter(Boolean));
+  return {
+    id: plan.id, version: plan.version, productId, intervalId, ...times(plan.scope), durationMs: plan.durationMs, sourceDurationMs: plan.sourceDurationMs,
+    speed: plan.speed, durationVariant: plan.durationVariant, coreIds: plan.coreIds ?? [], coreLabels: plan.coreLabels ?? {},
+    clips: plan.clips.map(clip => ({ candidateIds: clipIds(clip).map(mapCandidate), ...times(clip), text: clip.text, roles: clip.roles, tags: clip.tags ?? [], coreIds: clip.coreIds ?? [] })),
+    priceReview: (plan.priceReview ?? []).map(item => {
+      const id = mapCandidate(item.id);
+      const mappedReplacedBy = (item.replacedBy ?? []).map(mapCandidate).filter(rep => rep && rep !== id && reviewIds.has(rep));
+      return { id, kind: item.kind, evidence: item.evidence, replacedBy: item.kind === 'superseded' ? mappedReplacedBy : [] };
+    }),
+  };
+};
 
 function reviewedOfflineDiscovery(source, proof) {
   const { runId, results, receipts, reviewed, policy } = proof;
@@ -284,7 +291,7 @@ function expansionMap(base, next) {
     candidateIds.set(group[0].id, candidate.id);
   }
   const oldPlans = new Map(next.plans.filter(plan => before.has(plan.productId)).map(plan => [plan.id, plan]));
-  if (addsProducts && oldPlans.size !== base.plans.length) return null;
+  if (oldPlans.size < base.plans.length) return null;
   const nextPlansByProduct = Map.groupBy(oldPlans.values(), plan => plan.productId);
   for (const [productId, plans] of Map.groupBy(base.plans, plan => plan.productId)) {
     const nextPlans = nextPlansByProduct.get(productId);

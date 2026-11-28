@@ -12,7 +12,7 @@ import { AI_STRUCTURE_VARIANTS_VERSION, inspectAiVariantsInput, getAiVariantsCov
 import { AI_STRUCTURE_CURATED_VERSION, inspectAiCuratedInput, getAiCuratedCoverage } from './ai-structure-curated.mjs';
 import { AI_STRUCTURE_REQUIRED_VERSION, inspectAiRequiredInput, getAiRequiredCoverage } from './ai-structure-required.mjs';
 import { EDITOR_GRADE_VERSION, FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
-import { isPartialRecovery, recoverDeepSeekTextResponse } from './text-structure.mjs';
+import { isPartialRecovery, recoverDeepSeekTextResponse, runWithRateLimitBackoff } from './text-structure.mjs';
 import { AI_STRUCTURE_VERSION, AI_STRUCTURE_VERSIONS, PREVIOUS_AI_STRUCTURE_VERSION, aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 import { readScopedLiveCache } from './scoped-live-cache.mjs';
 
@@ -229,15 +229,20 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   }
   const plansFor = m => [...(isVariants(m) ? m.seed?.plans ?? [] : []), ...(m.saved?.rounds ?? []).flatMap(round => effectiveResult(m, round)?.plans ?? [])];
   const previousFor = m => [...(isVariants(m) ? m.seed?.sequences ?? [] : []), ...(m.saved?.rounds ?? []).flatMap(round => effectiveResult(m, round)?.sequences ?? [])];
+  const isRateLimitError = error => {
+    const status = Number(error?.httpStatus ?? error?.status ?? 0);
+    return status === 429 || status === 502 || status === 503 || status === 504;
+  };
   const OPENING_STATUS_LABELS = {
     used: '已用',
     unsubmitted: '尚未提交',
     submitted_pending: '已提交未收到结果',
+    retry_pending: '限流待重试',
     request_failed: '请求失败',
     model_empty: '模型没给方案',
     rule_rejected: '提案被规则拒绝',
   };
-  const OPENING_REFILL_PRIORITY = { unsubmitted: 0, request_failed: 1, model_empty: 2, rule_rejected: 3, submitted_pending: 4, used: 5 };
+  const OPENING_REFILL_PRIORITY = { unsubmitted: 0, retry_pending: 1, request_failed: 2, model_empty: 3, rule_rejected: 4, submitted_pending: 5, used: 6 };
   function openingRoundMatch(round, openingId) {
     if (Array.isArray(round.openingIds)) return round.openingIds.includes(openingId);
     try {
@@ -266,6 +271,9 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         status = 'submitted_pending';
         reason = activeJob ? '正在等待模型返回结果'
           : canRecoverReply(lastRound) ? '已保存模型返回，待恢复校验' : '已提交至模型，但重启或中断后尚未收到结果';
+      } else if (lastRound.status === 'failed' && (lastRound.rateLimited || /\b429\b|\b50[234]\b/u.test(lastRound.error ?? ''))) {
+        status = 'retry_pending';
+        reason = lastRound.error || '模型限流/上游波动（429/5xx），已隔离等待重试';
       } else if (lastRound.status === 'failed') {
         status = 'request_failed';
         reason = lastRound.error || '服务请求失败';
@@ -631,7 +639,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     round.response = response; await persist(m.root, m.key, m.saved);
     round.result = validateRound(m, response, round.request);
     if (isVariants(m)) markProcessed(m, JSON.parse(round.request.input).openingIds);
-    round.status = m.input.visibility === 'shared' ? 'publish-pending' : 'complete'; delete round.error;
+    round.status = m.input.visibility === 'shared' && round.descriptor && round.attemptId ? 'publish-pending' : 'complete';
+    delete round.error; delete round.rateLimited;
     await persist(m.root, m.key, m.saved);
     if (round.status === 'publish-pending') {
       await sharedAnalysis.complete(m.root, round.descriptor, round.attemptId, publicRound(m.version, round, m.seed, m.key));
@@ -678,12 +687,14 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     await persistClaimedRound(m, round, prepared.descriptor, claim?.attemptId);
     const job = Promise.resolve().then(async () => {
       try {
-        const response = await modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
-          onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } });
+        const response = await runWithRateLimitBackoff(() => modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
+          onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } }));
         await finish(m, round, response);
       } catch (e) {
         if (round.status !== 'publish-pending') {
-          round.status = 'failed'; round.error = `AI 拼结构未完成：${failureMessage(e)}；已有分析和原返回保留，不会自动重发`;
+          round.status = 'failed';
+          round.rateLimited = isRateLimitError(e);
+          round.error = `AI 拼结构未完成：${failureMessage(e)}；已有分析和原返回保留，不会自动重发`;
           if (round.descriptor) await sharedAnalysis?.fail?.(round.descriptor, round.attemptId).catch(() => {});
         } else round.error = `公共保存未完成：${e.message}；本机 AI 返回已保留，请补存`;
         await persist(root, m.key, m.saved);
@@ -727,11 +738,12 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
           await persistClaimedRound(m, round, prepared.descriptor, claim?.attemptId);
         }
         try {
-          const response = await modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model, onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } });
+          const response = await runWithRateLimitBackoff(() => modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model, onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } }));
           await finish(m, round, response);
         } catch (error) {
           if (round.status !== 'publish-pending') {
             round.status = 'failed';
+            round.rateLimited = isRateLimitError(error);
             if (round.descriptor) await sharedAnalysis?.fail?.(round.descriptor, round.attemptId).catch(() => {});
           }
           round.error = `本批未完成：${failureMessage(error)}；已有方案和返回保留，不自动重发`;
@@ -809,12 +821,13 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
           }
           try {
             requestCount++;
-            const response = await modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
-              onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } });
+            const response = await runWithRateLimitBackoff(() => modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
+              onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } }));
             await finish(m, round, response);
           } catch (error) {
             if (round.status !== 'publish-pending') {
               round.status = 'failed';
+              round.rateLimited = isRateLimitError(error);
               if (round.descriptor) await sharedAnalysis?.fail?.(round.descriptor, round.attemptId).catch(() => {});
             }
             round.error = `本批未完成：${failureMessage(error)}；已有方案和返回保留，不自动重发`;
@@ -884,12 +897,13 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     await persistClaimedRound(m, round, prepared.descriptor, claim?.attemptId);
     const job = Promise.resolve().then(async () => {
       try {
-        const response = await modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
-          onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } });
+        const response = await runWithRateLimitBackoff(() => modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
+          onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } }));
         await finish(m, round, response);
       } catch (error) {
         if (round.status !== 'publish-pending') {
           round.status = 'failed';
+          round.rateLimited = isRateLimitError(error);
           if (round.descriptor) await sharedAnalysis?.fail?.(round.descriptor, round.attemptId).catch(() => {});
         }
         round.error = `本批未完成：${failureMessage(error)}；已有方案和返回保留，不自动重发`;
@@ -933,7 +947,33 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   async function publish(root, request) {
     if (request.confirmed !== true || !/^[a-f0-9]{64}$/.test(request.taskKey ?? '')) throw new HttpError(400, '请确认补存已有 AI 方案');
     const saved = await read(join(directory(root), `${request.taskKey}.json`)), round = saved?.rounds.at(-1);
-    if (saved?.sourceId !== request.sourceId || !AI_STRUCTURE_VERSIONS.includes(saved?.version) || round?.status !== 'publish-pending' || !round.descriptor) throw new HttpError(409, '没有可补保存的公共 AI 方案');
+    if (saved?.sourceId !== request.sourceId || !AI_STRUCTURE_VERSIONS.includes(saved?.version) || round?.status !== 'publish-pending') throw new HttpError(409, '没有可补保存的公共 AI 方案');
+    if (!round.descriptor) {
+      if (!sharedAnalysis?.prepareExisting || !sharedAnalysis?.acquire || !round.result) throw new HttpError(409, '没有可补保存的公共 AI 方案');
+      let m = null;
+      if (request.productId && request.intervalId) {
+        m = await material(root, { ...request, rulesVersion: saved.version });
+      }
+      if (!m?.input || m.blocked || m.input.visibility !== 'shared' || !m.input.baselineDescriptor) {
+        throw new HttpError(409, '没有可补保存的公共 AI 方案');
+      }
+      const artifact = publicRound(saved.version, round, saved.seed, saved.key);
+      const descriptor = await sharedAnalysis.prepareExisting(root, m.input.source, {
+        action: 'structure-plans',
+        scope: m.input.scope,
+        count: artifact.plans?.length ?? 0,
+        provenance: { kind: 'offline-recovery', inputRevision: m.input.analysisVersion },
+        payload: artifact,
+      });
+      if (descriptor?.mode === 'reuse') {
+        round.descriptor = descriptor; round.status = 'complete'; delete round.error; await persist(root, saved.key, saved);
+        return { status: 'complete', taskKey: saved.key, requestCount: 0 };
+      }
+      if (descriptor?.mode !== 'publish') throw new HttpError(409, '没有可补保存的公共 AI 方案');
+      const claim = await sharedAnalysis.acquire(descriptor);
+      round.descriptor = descriptor;
+      round.attemptId = claim.attemptId;
+    }
     await sharedAnalysis.complete(root, round.descriptor, round.attemptId, publicRound(saved.version, round, saved.seed, saved.key));
     round.status = 'complete'; delete round.error; await persist(root, saved.key, saved);
     return { status: 'complete', taskKey: saved.key, requestCount: 0 };

@@ -9,7 +9,7 @@ import { readProductAnalysis } from './product-analysis.mjs';
 import { readExportHistory, summarizeExportHistory } from './structure-export-history.mjs';
 import { withScopedLiveCacheRead } from './scoped-live-cache.mjs';
 
-export function createStructureWorkspace({ plans, batches, exports: directExports, readAnalysis = readProductAnalysis, register = openProject }) {
+export function createStructureWorkspace({ plans, batches, exports: directExports, history = { read: async root => ({ doc: await readExportHistory(root) }) }, readAnalysis = readProductAnalysis, register = openProject, openFile = () => {}, reveal = () => {} }) {
   const assertOwner = async project => { if (await structureDraftContext(project.path)) throw new HttpError(409, '请从原工程打开公共方案'); };
   const summaryCache = new Map();
   const dirStamp = async dir => {
@@ -143,12 +143,24 @@ export function createStructureWorkspace({ plans, batches, exports: directExport
     else if (req.method === 'GET' && rest === 'structure-plans') {
       await assertOwner(project);
       const state = await plans.status(project.path, query);
-      const historyDoc = await readExportHistory(project.path);
-      body = { ...state, exportHistory: summarizeExportHistory(historyDoc, (state.plans ?? []).map(plan => plan.id)) };
+      const planIds = (state.plans ?? []).map(plan => plan.id);
+      const { doc } = await history.read(project.path, { assetPath: state.plans?.[0]?.clips?.[0]?.assetPath, planIds });
+      body = { ...state, exportHistory: summarizeExportHistory(doc, planIds) };
     }
     else if (req.method === 'GET' && rest === 'structure-export-history') {
       await assertOwner(project);
-      body = { history: summarizeExportHistory(await readExportHistory(project.path)) };
+      const { doc, teamStatus } = await history.read(project.path);
+      body = { history: summarizeExportHistory(doc), teamStatus };
+    }
+    else if (req.method === 'POST' && rest === 'structure-export-history/open-artifact') {
+      await assertOwner(project);
+      if (typeof history.resolveArtifactPath !== 'function') throw new HttpError(404, '当前环境不支持打开共享成片');
+      const payload = await readJson(req);
+      const mode = payload?.mode === 'reveal' ? 'reveal' : 'open';
+      const file = await history.resolveArtifactPath(project.path, { planId: payload?.planId, recordId: payload?.recordId });
+      if (mode === 'reveal') reveal(file);
+      else openFile(file);
+      body = { ok: true, mode, path: file };
     }
     else if (req.method === 'POST' && rest === 'structure-plans/generate') { await assertOwner(project); await authorize(); body = await plans.generate(project.path, await readJson(req)); }
     else if (req.method === 'POST' && rest === 'structure-plans/retry') { await assertOwner(project); await authorize(); body = await plans.retry(project.path, await readJson(req)); }

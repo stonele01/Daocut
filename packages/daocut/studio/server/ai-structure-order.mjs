@@ -7,7 +7,7 @@ import {
   buildSiblingExclusionPool,
   validateSiblingVariantExclusion,
 } from './structure-composition.mjs';
-import { analyzeSpeakers, hasDanglingTrailingConjunction, hasHardOrderControlDirective, hasHeadlessCausalResultPrefix, hasIncompleteCausalSetup, hasLiveDemoPromise, hasNumericPriceDigit, hasTrailingBecauseClause, hasTrailingStutterClause, isAttachedSpecOfferPatch, isHeadlessNumericQuote, isLiveDemoShowcase, isLiveInteractionPurchaseFiller, isSoftAudienceRecommendation, mergeAdjacentCleanClips, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
+import { analyzeSpeakers, canSafelyMoveOrDropClip, hasDanglingTrailingConjunction, hasHardOrderControlDirective, hasHeadlessCausalResultPrefix, hasIncompleteCausalSetup, hasLiveDemoPromise, hasNumericPriceDigit, hasTrailingBecauseClause, hasTrailingStutterClause, healSemanticBreathingBlocks, isAttachedSpecOfferPatch, isHeadlessNumericQuote, isHostHighEnergyClaim, isLiveDemoShowcase, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation, mergeAdjacentCleanClips, MIN_CUT_DURATION_MS } from './speech-granularity.mjs';
 import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
 
 export { computePostHookOverlap, buildSiblingExclusionPool, validateSiblingVariantExclusion };
@@ -36,7 +36,7 @@ const genericNotes = new Set(['仅依据 ASR；画面、声音和句级边界待
 const notesFor = item => (item.details?.review ?? []).filter(note => nonempty(note) && !genericNotes.has(note));
 
 const TAIL_CTA_OPENING_RE = /(?:对[，,]*)?(?:刷新|直接)去拍|^(?:赶紧|快|马上)?去拍|不要占订单|下一个了|在小黄车.*?(?:拍|链接)/u;
-const TOPIC_STOPWORD_RE = /(?:我们|你们|大家|老铁|家人|姐妹|兄弟|宝贝|宝宝|这个|那个|这些|那些|这种|那种|一个|一样|一下|一点|什么|怎么|为什么|因为|所以|而且|但是|不过|如果|要是|就是|还是|或者|以及|并且|另外|然后|其实|真的|非常|特别|比较|有点|这么|那么|可以|能够|应该|必须|一定|自己|现在|今天|明天|以前|之后|时候|地方|东西|产品|商品|这里|那里|的话|知道|觉得|感觉|看看|你看)/gu;
+const TOPIC_STOPWORD_RE = /(?:我们|你们|大家|老铁|家人|姐妹|兄弟|宝贝|宝宝|这个|那个|这些|那些|这种|那种|一个|一样|一下|一点|什么|怎么|为什么|因为|所以|而且|但是|不过|如果|要是|就是|还是|或者|以及|并且|另外|然后|其实|真的|非常|特别|比较|有点|这么|那么|可以|能够|应该|必须|一定|自己|现在|今天|明天|以前|之后|时候|地方|东西|产品|商品|这里|那里|的话|知道|觉得|感觉|看看|你看|穿上去?|穿着|穿上|买回去?|拍回去?|回去|里面|外面|上面|下面|旁边|前面|后面|颜色|款式|尺码|价格|划算|便宜|好看|舒服|舒适|宝妈|孕妇|胖子|瘦子|身材|体重|身高|直播间)/gu;
 const CONTINUATION_START_RE = /^(?:因为|所以|而且|但是|但|不过|另外|还有|并且|以及|同时|它|这)/u;
 
 function extractTopicBigrams(text) {
@@ -58,7 +58,7 @@ function extractTopicBigrams(text) {
   return bigrams;
 }
 
-const SAME_BLOCK_TOPIC_WINDOW_MS = 20000;
+const SAME_BLOCK_TOPIC_WINDOW_MS = 10000;
 
 /** Two clips speak about the same selling-point topic when they share >= 3 content bigrams covering >= 30% of the smaller one. */
 function hasSameTopic(aBigrams, bBigrams) {
@@ -66,7 +66,7 @@ function hasSameTopic(aBigrams, bBigrams) {
   if (minSize < 3) return false;
   let intersect = 0;
   for (const bg of aBigrams) if (bBigrams.has(bg)) intersect += 1;
-  return intersect >= 3 && intersect / minSize >= 0.3;
+  return intersect >= 3 && intersect / minSize >= 0.35;
 }
 
 function hasSharedTopicBigram(aBigrams, bBigrams) {
@@ -106,8 +106,10 @@ export function inspectAiOrderInput(engineInput) {
       item.issues.push(issue); issues.push(issue);
     };
     if (counts.get(item.candidateId) !== 1) add('AI_ORDER_DUPLICATE_ID', '话术编号重复，不能确认取用的是哪一段。');
-    if (item.review?.speakerRole === 'offscreen_assistant') add('AI_ORDER_OFFSCREEN_SPEAKER', '助播/场控插话（offscreen_assistant），不能作为主讲述话术或开头进入成片。');
     const vt = candidate?.details?.visualTag ?? engineInput.localVisualTags?.[item.candidateId];
+    if (item.review?.speakerRole === 'offscreen_assistant' && !isHostHighEnergyClaim(candidate, item.review, vt)) {
+      add('AI_ORDER_OFFSCREEN_SPEAKER', '助播/场控插话（offscreen_assistant），不能作为主讲述话术或开头进入成片。');
+    }
     if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) {
       add('AI_ORDER_VISUAL_REJECT', `画面审片未通过（${vt.vlmLabel || 'visual_reject'}：${vt.visualReason || '助播出镜/场外画外音或全程低头废镜头'}），已一票否决剔除。`);
     }
@@ -302,11 +304,12 @@ function hasDistinctTier(leftConditions, rightConditions) {
   return false;
 }
 
-function checkedSequences(input, sequences, inspected) {
+function checkedSequences(input, sequences, inspected, options = {}) {
   const engine = input.engineInput, scope = engine.scope;
   const byId = new Map((engine.candidates ?? []).map(candidate => [candidate.id, candidate]));
   const reviews = new Map(inspected.reviewItems.map(item => [item.candidateId, item]));
   const eligibleItems = inspected.reviewItems.filter(item => !item.issues.length);
+  const priceDecisions = options.priceDecisions instanceof Map ? options.priceDecisions : null;
   const siblingsByOpening = new Map();
   const plans = [], accepted = [], issues = [], seen = new Set();
   const visual = visualFor(input);
@@ -320,6 +323,11 @@ function checkedSequences(input, sequences, inspected) {
       const dedup = dedupSequenceClips(sequence, byId, reviews, engine, inspected);
       if (!dedup.ok) { reject('AI_ORDER_OVERLAP', dedup.message, dedup.part, dedup.id); return; }
       if (dedup.items) { activeEntries = dedup.items; audioDeduped = dedup.audioDeduped; }
+    }
+    if (engine.editorGradeRules) {
+      const healed = healSemanticBreathingBlocks(activeEntries, { engine, byId, reviews, eligibleItems, maxTotalMs: MAX_SOURCE_MS });
+      if (!healed.ok) { reject(healed.code ?? 'AI_UNCORRECTED_MOUTH_SLIP', healed.message, healed.part, healed.id); return; }
+      activeEntries = healed.entries;
     }
     const clips = [], chosen = [];
     for (let part = 0; part < activeEntries.length; part++) {
@@ -371,6 +379,7 @@ function checkedSequences(input, sequences, inspected) {
         const tieredPair = engine.wholeLiveRules && hasDistinctTier(previous.review.conditions, review.conditions);
         const conflict = Object.entries(review.conditions).find(([key, value]) => {
           if (!Object.hasOwn(previous.review.conditions, key)) return false;
+          if (engine.wholeLiveRules && (key === 'priceStage' || key === '报价阶段')) return false;
           const old = previous.review.conditions[key];
           if (tieredPair && (TIER_CONDITION_KEYS.has(key) || key === 'price')) return false;
           // Presence of a coupon or gift does not contradict a more specific
@@ -397,63 +406,84 @@ function checkedSequences(input, sequences, inspected) {
       chosen.push(item);
     }
     if (engine.editorGradeRules) {
-      const isPureIntro = clip => clip.roles.includes('intro') && !clip.roles.some(r => ['core', 'pain', 'price', 'offer', 'purchase'].includes(r));
+      const isPureIntro = clip => clip.roles.includes('intro') && !clip.roles.some(r => ['core', 'pain', 'story', 'trust', 'price', 'offer', 'purchase'].includes(r));
+      const isAnchorReferenceClip = clip => {
+        const decision = priceDecisions?.get(clip.candidateId);
+        if (decision?.kind === 'reference') return true;
+        if (decision?.kind === 'current') return false;
+        return !clip.roles.includes('offer') && isPriceComparisonText(clip.text, clip.roles);
+      };
       const isPureStage4OfferOrPrice = clip => clip.roles.some(r => r === 'offer' || r === 'price')
-        && !clip.roles.some(r => ['core', 'pain', 'trust', 'story', 'intro', 'purchase'].includes(r));
+        && !clip.roles.some(r => ['core', 'pain', 'trust', 'story', 'intro', 'purchase'].includes(r))
+        && !isAnchorReferenceClip(clip);
       const isStage3 = clip => clip.roles.some(r => ['core', 'pain', 'trust', 'story'].includes(r)) && !isPureIntro(clip);
       for (let idx = 1; idx < clips.length; idx++) {
-        if (isPureIntro(clips[idx]) && clips.slice(1, idx).some(prev => !isPureIntro(prev))) {
-          reject(
-            'AI_MISPLACED_INTRO',
-            '产品介绍（intro）只能紧接在第 1 刀钩子之后、所有痛点与卖点之前，严禁后置到卖点后面或片子中后段。',
-            idx,
-            clips[idx].candidateId,
-          );
-          return;
-        }
-        if (isStage3(clips[idx]) && !(idx === clips.length - 1 && clips[idx].roles.includes('purchase'))) {
-          const earlierStage4 = clips.slice(1, idx).find(prev => isPureStage4OfferOrPrice(prev));
-          if (earlierStage4) {
+        if (isPureIntro(clips[idx])) {
+          const allPrevHaveIntro = !clips.slice(1, idx).some(prev => !prev.roles.includes('intro'));
+          const prevImmediateHookSetup = idx <= 2
+            && clips[idx - 1].sourceId === clips[idx].sourceId
+            && clips[idx].startMs >= clips[idx - 1].endMs
+            && (clips[idx].startMs - clips[idx - 1].endMs) <= 3000
+            && (clips[idx - 1].roles.includes('hook') || clips[idx - 1].roles.includes('pain') || clips[idx - 1].roles.includes('story'))
+            && !clips[idx - 1].roles.every(r => r === 'core');
+          if (!allPrevHaveIntro && !prevImmediateHookSetup) {
             reject(
-              'AI_MISPLACED_OFFER_OR_PRICE',
-              '福利与价格机制（offer/price）必须放在痛点与卖点（Stage ③）讲透之后集中交代，不能插在卖点之前。',
-              clips.indexOf(earlierStage4),
-              earlierStage4.candidateId,
+              'AI_MISPLACED_INTRO',
+              '产品介绍（intro）只能紧接在第 1 刀钩子之后、所有痛点与卖点之前，严禁后置到卖点后面或片子中后段。',
+              idx,
+              clips[idx].candidateId,
             );
             return;
           }
         }
-      }
-      const stage3Clips = [];
-      const stage3PartIdx = new Map();
-      for (let idx = 1; idx < clips.length; idx++) {
-        const clip = clips[idx];
-        if (isPureIntro(clip)) continue;
-        if (idx === clips.length - 1 && clip.roles.includes('purchase')) continue;
-        if (clip.roles.some(r => ['core', 'pain', 'trust', 'story'].includes(r))) {
-          stage3Clips.push(clip);
-          stage3PartIdx.set(clip, idx);
+        if (isStage3(clips[idx]) && !(idx === clips.length - 1 && clips[idx].roles.includes('purchase'))) {
+          const earlierStage4 = clips.slice(1, idx).find(prev => isPureStage4OfferOrPrice(prev));
+          if (earlierStage4) {
+            const offerIdx = clips.indexOf(earlierStage4);
+            const hasPriorSubstantive = clips.slice(0, offerIdx).some(c => c.roles.some(r => ['core', 'pain', 'trust'].includes(r)) && !isPureStage4OfferOrPrice(c));
+            const trailingStage3 = clips.slice(offerIdx + 1).filter(c => isStage3(c));
+            const chronologicalAfterOffer = trailingStage3.length <= 3 && trailingStage3.every(c => c.sourceId === earlierStage4.sourceId && c.startMs >= earlierStage4.startMs);
+            if (!(hasPriorSubstantive && chronologicalAfterOffer)) {
+              reject(
+                'AI_MISPLACED_OFFER_OR_PRICE',
+                '福利与价格机制（offer/price）必须放在痛点与卖点（Stage ③）讲透之后集中交代，不能插在卖点之前。',
+                offerIdx,
+                earlierStage4.candidateId,
+              );
+              return;
+            }
+          }
         }
       }
-      if (stage3Clips.length > 1) {
+      const collectStage3 = () => {
+        const list = [], partIdx = new Map();
+        for (let idx = 1; idx < clips.length; idx++) {
+          const clip = clips[idx];
+          if (isPureIntro(clip)) continue;
+          if (idx === clips.length - 1 && clip.roles.includes('purchase')) continue;
+          if (clip.roles.some(r => ['core', 'pain', 'trust', 'story'].includes(r))) {
+            list.push(clip);
+            partIdx.set(clip, idx);
+          }
+        }
+        return { stage3Clips: list, stage3PartIdx: partIdx };
+      };
+      const buildBlockMap = (list) => {
         const bySource = new Map();
-        for (const clip of stage3Clips) {
+        for (const clip of list) {
           const src = clip.sourceId ?? '__default__';
           if (!bySource.has(src)) bySource.set(src, []);
           bySource.get(src).push(clip);
         }
         const blockKeyByClip = new Map();
-        for (const [src, list] of bySource.entries()) {
-          const sorted = list.slice().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+        for (const [src, srcList] of bySource.entries()) {
+          const sorted = srcList.slice().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
           const parent = sorted.map((_, idx) => idx);
           const find = (x) => (parent[x] === x ? x : (parent[x] = find(parent[x])));
           const union = (x, y) => {
             const rx = find(x), ry = find(y);
             if (rx !== ry) parent[ry] = rx;
           };
-          // Same logical block = same/overlapping cues, an explicit `requires` link, an adjacent clip opening
-          // with a continuation connector, or a nearby (<= 20s) clip sharing enough topic bigrams.
-          // Sentence-final punctuation is NOT used: Doubao cues often lack it and splitting strips trailing commas.
           const bigramsOf = sorted.map(clip => extractTopicBigrams(clip.text));
           for (let i = 0; i < sorted.length; i++) {
             const prev = sorted[i];
@@ -474,8 +504,37 @@ function checkedSequences(input, sequences, inspected) {
               }
             }
           }
-          for (let i = 0; i < sorted.length; i++) {
-            blockKeyByClip.set(sorted[i], `${src}::${find(i)}`);
+          for (let i = 0; i < sorted.length; i++) blockKeyByClip.set(sorted[i], `${src}::${find(i)}`);
+        }
+        return blockKeyByClip;
+      };
+      let { stage3Clips, stage3PartIdx } = collectStage3();
+      if (stage3Clips.length > 1) {
+        let blockKeyByClip = buildBlockMap(stage3Clips);
+        if (stage3Clips.length >= 3) {
+          let swapped = false;
+          for (let s = 1; s < stage3Clips.length; s++) {
+            const left = stage3Clips[s - 1], right = stage3Clips[s];
+            const idxL = stage3PartIdx.get(left), idxR = stage3PartIdx.get(right);
+            if (idxR === idxL + 1 && blockKeyByClip.get(left) === blockKeyByClip.get(right)
+              && right.startMs < left.startMs && (left.endMs - right.startMs) <= 15000
+              && canSafelyMoveOrDropClip(clips, idxL, reviews) && canSafelyMoveOrDropClip(clips, idxR, reviews)) {
+              const trial = clips.slice();
+              [trial[idxL], trial[idxR]] = [trial[idxR], trial[idxL]];
+              const causalSafe = !trial.some((c, ti) => (ti > 0 && hasHeadlessCausalResultPrefix(c.text)
+                && !(trial[ti - 1].sourceId === c.sourceId && c.startMs >= trial[ti - 1].endMs && (c.startMs - trial[ti - 1].endMs) <= 6000))
+                || (hasTrailingBecauseClause(c.text) && (!trial[ti + 1] || trial[ti + 1].sourceId !== c.sourceId || trial[ti + 1].startMs < c.endMs || (trial[ti + 1].startMs - c.endMs) > 1500)));
+              if (causalSafe) {
+                [clips[idxL], clips[idxR]] = [clips[idxR], clips[idxL]];
+                [chosen[idxL], chosen[idxR]] = [chosen[idxR], chosen[idxL]];
+                [activeEntries[idxL], activeEntries[idxR]] = [activeEntries[idxR], activeEntries[idxL]];
+                swapped = true;
+              }
+            }
+          }
+          if (swapped) {
+            ({ stage3Clips, stage3PartIdx } = collectStage3());
+            blockKeyByClip = buildBlockMap(stage3Clips);
           }
         }
         const closedBlocks = new Set();
@@ -514,7 +573,9 @@ function checkedSequences(input, sequences, inspected) {
     }
     const coreIds = unique(clips.flatMap(clip => clip.coreIds));
     const validPurchaseCount = inspected.reviewItems.filter(item => !item.issues.length && item.candidateId !== sequence[0] && item.review.roles.includes('purchase')
-      && !(engine.editorGradeRules && (isSoftAudienceRecommendation(item.text) || isLiveInteractionPurchaseFiller(item.text)))).length;
+      && !(engine.editorGradeRules && (isSoftAudienceRecommendation(item.text) || isLiveInteractionPurchaseFiller(item.text)
+        || (item.review.roles.includes('intro') && item.review.roles.includes('core')
+          && !/(?:去拍|下单|锁单|抢|秒|倒数|下架|手慢|库存|小黄车)[。！？!~～\s]*$/u.test(String(item.text ?? '')))))).length;
     const needsPurchase = !engine.flexibleClosing || validPurchaseCount > 0;
     const endsWithPurchase = Boolean(clips.at(-1)?.roles.includes('purchase'));
     if (engine.editorGradeRules && needsPurchase && !endsWithPurchase) {
@@ -536,7 +597,10 @@ function checkedSequences(input, sequences, inspected) {
         }
         const dur = clip.endMs - clip.startMs;
         const cleanLen = String(clip.text ?? '').replace(/[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu, '').length;
-        const isContiguousSameSource = prev.sourceId === clip.sourceId && clip.startMs >= prev.endMs && (clip.startMs - prev.endMs) <= 500;
+        const nextClip = clips[idx + 1];
+        const isContiguousSameSource = (prev.sourceId === clip.sourceId && clip.startMs >= prev.endMs && (clip.startMs - prev.endMs) <= 1200)
+          || (Boolean(nextClip) && nextClip.sourceId === clip.sourceId && nextClip.startMs >= clip.endMs && (nextClip.startMs - clip.endMs) <= 1200)
+          || Boolean(activeEntries[idx]?.breathingBound);
         if (dur < 1000 && cleanLen <= 4 && !isContiguousSameSource) {
           reject('AI_ISOLATED_MICRO_PATCH', '严禁单独切出不足 1.0 秒且仅 3～4 字的孤立超短补丁词，避免听感跳针。', idx, clip.candidateId); return;
         }
@@ -579,12 +643,31 @@ function checkedSequences(input, sequences, inspected) {
         }
       }
       const redundantPhrasePatterns = [/包装钱/u, /拍一发二/u, /买一送一/u];
+      const isSoleNumericCurrent = (targetClip) => {
+        const dec = priceDecisions?.get(targetClip.candidateId);
+        if (dec?.kind !== 'current' || !hasNumericPriceDigit(targetClip.text)) return false;
+        return clips.filter(c => c !== targetClip && priceDecisions?.get(c.candidateId)?.kind === 'current' && hasNumericPriceDigit(c.text)).length === 0;
+      };
+      const tryDropRedundant = (dropIdx) => {
+        if (dropIdx <= 0 || dropIdx >= clips.length - 1) return false;
+        const dropClip = clips[dropIdx];
+        if (isSoleNumericCurrent(dropClip)) return false;
+        if (!canSafelyMoveOrDropClip(clips, dropIdx, reviews)) return false;
+        const remainMs = clips.reduce((sum, c, k) => (k === dropIdx ? sum : sum + c.endMs - c.startMs), 0);
+        const minMs = engine.editorGradeRules ? 5000 : (engine.wholeLiveRules ? SHORT_MIN_SOURCE_MS : STANDARD_MIN_SOURCE_MS);
+        if (remainMs < minMs) return false;
+        clips.splice(dropIdx, 1);
+        chosen.splice(dropIdx, 1);
+        activeEntries.splice(dropIdx, 1);
+        return true;
+      };
       for (let i = 0; i < clips.length; i++) {
         for (let j = i + 1; j < clips.length; j++) {
           const left = clips[i];
           const right = clips[j];
           const sharedPhrase = redundantPhrasePatterns.find(re => re.test(String(left.text ?? '')) && re.test(String(right.text ?? '')));
           if (sharedPhrase) {
+            if (tryDropRedundant(j)) { j -= 1; continue; }
             reject('AI_PLAN_REDUNDANT_REPEAT', '同一方案内存在车轱辘同义复述（如重复强调“收包装钱”），严禁同义反复，请删除重复句。', j, right.candidateId); return;
           }
           const leftOfferOrPrice = left.roles.some(r => r === 'offer' || r === 'price');
@@ -597,6 +680,7 @@ function checkedSequences(input, sequences, inspected) {
               let intersect = 0;
               for (const bg of bgA) if (bgB.has(bg)) intersect += 1;
               if (intersect / minSize >= 0.6) {
+                if (tryDropRedundant(j)) { j -= 1; continue; }
                 reject('AI_PLAN_REDUNDANT_REPEAT', '同一方案内福利/价格区存在车轱辘同义复述，严禁同义反复，请删除重复句。', j, right.candidateId); return;
               }
             }
@@ -631,11 +715,12 @@ function checkedSequences(input, sequences, inspected) {
     }
     const id = `ai-${hash([AI_STRUCTURE_ORDER_VERSION, engine.sourceIdentity ?? scope.sourceId, scope.startMs, scope.endMs, SPEED, playback])}`;
     if (seen.has(id)) return;
+    const healedSequence = activeEntries.map(entry => entry.id);
     if (engine.editorGradeRules) {
-      const priorSiblings = siblingsByOpening.get(sequence[0]) ?? [];
+      const priorSiblings = siblingsByOpening.get(healedSequence[0]) ?? [];
       if (priorSiblings.length) {
         const sibCheck = validateSiblingVariantExclusion({
-          sequence,
+          sequence: healedSequence,
           priorSiblings,
           eligibleItems,
           candidatesById: byId,
@@ -648,8 +733,8 @@ function checkedSequences(input, sequences, inspected) {
     }
     seen.add(id); clips[0].roles = unique(['hook', ...clips[0].roles]);
     if (engine.editorGradeRules) {
-      if (!siblingsByOpening.has(sequence[0])) siblingsByOpening.set(sequence[0], []);
-      siblingsByOpening.get(sequence[0]).push([...sequence]);
+      if (!siblingsByOpening.has(healedSequence[0])) siblingsByOpening.set(healedSequence[0], []);
+      siblingsByOpening.get(healedSequence[0]).push([...healedSequence]);
     }
     const visualContinuityScore = engine.editorGradeRules ? scorePlanVisualContinuity(clips) : undefined;
     const rawCleanClips = clips.map(({ visualTag, ...rest }) => rest);
@@ -665,13 +750,14 @@ function checkedSequences(input, sequences, inspected) {
     const finalSourceDurationMs = cleanClips.reduce((sum, clip) => sum + (clip.endMs - clip.startMs), 0);
     const finalDurationMs = finalSourceDurationMs / SPEED;
     const coreLabels = Object.fromEntries(cleanClips.flatMap(clip => clip.coreIds.map(coreId => [coreId, clip.text.length > 24 ? `${clip.text.slice(0, 24)}…` : clip.text])));
-    plans.push({ id, version: AI_STRUCTURE_ORDER_VERSION, generationMethod: 'ai', inputHash: inspected.inputHash, scope: { ...scope }, clips: cleanClips, coreIds, coreLabels,
+    const healedCoreIds = unique(cleanClips.flatMap(clip => clip.coreIds));
+    plans.push({ id, version: AI_STRUCTURE_ORDER_VERSION, generationMethod: 'ai', inputHash: inspected.inputHash, scope: { ...scope }, clips: cleanClips, coreIds: healedCoreIds, coreLabels,
       durationMs: finalDurationMs, sourceDurationMs: finalSourceDurationMs, speed: SPEED,
       ...(engine.wholeLiveRules ? { durationVariant, referenceDuration: durationVariant === 'short' ? 'short' : 'reference', ...(audioDeduped ? { audioDeduped: true } : {}), ...(cleanClips[0].candidateId !== sequence[0] ? { openingId: sequence[0] } : {}) } : { referenceDuration: 'reference' }),
       ...(visualContinuityScore !== undefined ? { visualContinuityScore } : {}),
       continuousActionVerified: false, speechVerified: false,
       structure: cleanClips.map(clip => ({ candidateId: clip.candidateId, roles: [...clip.roles], coreIds: [...clip.coreIds] })) });
-    accepted.push([...sequence]);
+    accepted.push(healedSequence);
   });
   return { plans, sequences: accepted, issues };
 }
@@ -685,9 +771,9 @@ function coverageFor(inspected, sequences) {
           : item.review.requires.length ? `需要前置话术：${item.review.requires.join('、')}` : '没有可作为开头的已确认结构作用。' })) };
 }
 
-export function validateAiStructureOrder(input, value) {
+export function validateAiStructureOrder(input, value, options = {}) {
   checkFormat(value);
-  const inspected = inspectAiOrderInput(input.engineInput), result = checkedSequences(input, value.plans, inspected);
+  const inspected = inspectAiOrderInput(input.engineInput), result = checkedSequences(input, value.plans, inspected, options);
   const coverage = coverageFor(inspected, result.sequences);
   return { ...result, modelComplete: coverage.total > 0 && coverage.remainingIds.length === 0, allValidCombinationsEnumerated: false };
 }

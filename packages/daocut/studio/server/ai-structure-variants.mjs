@@ -86,7 +86,7 @@ function checkFormat(value) {
   }
 }
 
-export function validateAiStructureVariants(input, value, { openingIds, previous = [], targetVariants, targetCounts } = {}) {
+export function validateAiStructureVariants(input, value, { openingIds, previous = [], targetVariants, targetCounts, priceDecisions } = {}) {
   checkFormat(value);
   const inspected = inspectAiVariantsInput(input.engineInput), targets = targetsFor(inspected, openingIds);
   const hasTargets = targetVariants !== undefined || targetCounts !== undefined;
@@ -101,12 +101,13 @@ export function validateAiStructureVariants(input, value, { openingIds, previous
     if (!targets.includes(sequence[0])) {
       reject('AI_VARIANT_OPENING_TARGET', '首条话术不属于本轮指定开头；不能用其他开头代替本轮目标。'); return;
     }
-    const checked = validateAiStructureOrder(input, { schema: AI_STRUCTURE_ORDER_VERSION, plans: [sequence] });
+    const checked = validateAiStructureOrder(input, { schema: AI_STRUCTURE_ORDER_VERSION, plans: [sequence] }, { priceDecisions });
     if (!checked.plans.length) {
       issues.push(...checked.issues.map(issue => ({ ...issue, row, message: issue.message.replace(/^AI 方案 1/, `AI 方案 ${row + 1}`) })));
       return;
     }
-    const route = routeFor(sequence, reviews);
+    const healedSeq = checked.sequences[0] ?? [...sequence];
+    const route = routeFor(healedSeq, reviews);
     const plan = checked.plans[0];
     if (seenRoutes.has(route) || seenPlayback.has(plan.id)) {
       reject('AI_VARIANT_NOT_DISTINCT', '与已有方案或本批已接受方案使用相同卖点、支撑材料和角色顺序；仅同角色话术互换或更换逼单不计新增版本。'); return;
@@ -114,7 +115,7 @@ export function validateAiStructureVariants(input, value, { openingIds, previous
     seenRoutes.add(route);
     seenPlayback.add(plan.id);
     plans.push({ ...plan, id: `ai-${hash([AI_STRUCTURE_VARIANTS_VERSION, plan.id])}`, version: AI_STRUCTURE_VARIANTS_VERSION, inputHash: inspected.inputHash });
-    sequences.push([...sequence]);
+    sequences.push([...healedSeq]);
   });
   const coverage = hasTargets ? getAiVariantsCoverage(input, [...history, ...sequences], { targetVariants, targetCounts, openingIds: targets }) : undefined;
   return { plans, sequences, issues, ...(coverage ? { coverage } : {}), modelComplete: Boolean(coverage?.total && !coverage.remainingIds.length), allValidCombinationsEnumerated: false };

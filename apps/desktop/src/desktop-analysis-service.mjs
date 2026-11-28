@@ -4,6 +4,11 @@ import { createProductVisionClient } from './product-vision-client.mjs';
 /** Called only by the trusted Studio utility process; no credential-returning renderer IPC. */
 export function createDesktopTextService({ roster, company = () => null, quota = () => null, fetch: fetchImpl = fetch, visualStream }) {
   return async message => {
+    if (message?.operation === 'team-export-history') {
+      const client = company();
+      if (!client) throw new Error('请先登录公司服务');
+      return client.syncExportHistory(message.body);
+    }
     if (message?.operation === 'shared-coordinate') {
       const client = company();
       if (!client) throw Object.assign(new Error('请先配置并登录公司服务以使用共享分析'), { code: 'SHARED_COMPANY_UNAVAILABLE' });

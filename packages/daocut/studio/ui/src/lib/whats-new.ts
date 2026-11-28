@@ -17,6 +17,49 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.96', date: '2026-11-28', notes: {
+      en: [
+        { kind: 'new', text: 'Shared video exports are archived alongside the live folder so teammates see exported plans immediately and can play or reveal the finished MP4 directly.' },
+        { kind: 'new', text: 'Product cards display only the final livestream deal price and add instant search by product name, final deal price, or start time.' },
+        { kind: 'improved', text: 'V12 structure validation heals natural phrasing, mouth-slip corrections, breathing cuts, and price-change links while keeping real-price and anti-hallucination guardrails strict.' },
+        { kind: 'fixed', text: 'Opening a shared live folder without signing in first or publishing chained cache expansions no longer fails with HTTP 409.' },
+      ],
+      'zh-CN': [
+        { kind: 'new', text: '导出成片自动同步到共享目录，全员在方案卡片即可见「已导出」，支持直接播放成片、定位文件与免重复渲染。' },
+        { kind: 'new', text: '商品卡片只展示本场唯一最终成交价，并在顶部新增按品名、最终成交价或开讲时间的实时筛选栏。' },
+        { kind: 'improved', text: 'V12 剪辑校验新增防误杀自愈：支持自然穿插福利、先效果后点品名、紧邻口误更正与呼吸短句粘合，同时严守真成交价与防串品底线。' },
+        { kind: 'fixed', text: '修复空白客户端读取共享目录及多次链式扩展发布共享缓存时的 HTTP 409 阻断。' },
+      ],
+      ja: [
+        { kind: 'new', text: '書き出した MP4 を共有フォルダに同期し、メンバー全員のカードで直接再生・フォルダ表示できます。' },
+        { kind: 'new', text: '商品カードに最終成約価格のみを表示し、商品名・成約価格・開始時刻での即時検索を追加しました。' },
+        { kind: 'improved', text: 'V12 構成検証に自然な語順や言い直しの自動補正を追加し、実価格と商品帰属の安全基準を厳守します。' },
+        { kind: 'fixed', text: '共有ライブフォルダの初回読み込みや連続拡張公開時の HTTP 409 エラーを修正しました。' },
+      ],
+      ko: [
+        { kind: 'new', text: '내보낸 MP4를 공유 폴더에 보관해 팀원 모두가 카드에서 바로 재생하고 파일 위치를 열 수 있습니다.' },
+        { kind: 'new', text: '상품 카드에 최종 성사가만 표시하며 상품명, 성사가, 시작 시간으로 즉시 검색할 수 있습니다.' },
+        { kind: 'improved', text: 'V12 구성 검증이 자연스러운 어순과 말실수 정정을 자동 보정하면서도 실제 가격과 상품 일치 기준을 엄격히 유지합니다.' },
+        { kind: 'fixed', text: '공유 폴더 초기 열기 및 연속 확장 게시 중 발생하던 HTTP 409 오류를 수정했습니다.' },
+      ],
+      es: [
+        { kind: 'new', text: 'Los MP4 exportados se archivan en la carpeta compartida para que todo el equipo pueda reproducirlos o abrir su ubicación desde la tarjeta.' },
+        { kind: 'new', text: 'Las tarjetas muestran únicamente el precio final de cierre y añaden búsqueda instantánea por nombre, precio final o hora de inicio.' },
+        { kind: 'improved', text: 'La validación V12 repara correcciones orales y pausas naturales manteniendo intactos los controles de precio real y producto.' },
+        { kind: 'fixed', text: 'Se corrigieron los errores HTTP 409 al abrir carpetas compartidas sin sesión previa o al publicar expansiones encadenadas.' },
+      ],
+    },
+  },
+  {
+    version: '0.2.95', date: '2026-11-27', notes: {
+      en: [{ kind: 'new', text: 'Shared plan cards update automatically when a teammate exports. See who exported each plan and when, even across separate personal projects.' }],
+      'zh-CN': [{ kind: 'new', text: '同事导出共享方案后，你打开的方案卡片会自动显示导出人和时间。各自使用个人工程也能看到，断网期间保存的记录会在重连后补传。' }],
+      ja: [{ kind: 'new', text: '同僚が共有プランを書き出すと、開いているプランカードに担当者と日時が自動で表示されます。別々の個人プロジェクトでも確認できます。' }],
+      ko: [{ kind: 'new', text: '동료가 공유 구성을 내보내면 열어 둔 카드에 담당자와 시간이 자동으로 표시됩니다. 서로 다른 개인 프로젝트에서도 확인할 수 있습니다.' }],
+      es: [{ kind: 'new', text: 'Las tarjetas de planes compartidos muestran automáticamente quién exportó cada plan y cuándo, incluso desde proyectos personales distintos.' }],
+    },
+  },
+  {
     version: '0.2.94', date: '2026-11-27', notes: {
       en: [
         { kind: 'improved', text: 'Whole-livestream analysis can work on several products at once and reuse completed work when you resume.' },

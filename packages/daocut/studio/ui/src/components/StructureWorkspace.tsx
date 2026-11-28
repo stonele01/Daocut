@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUpRight, ChevronDown, ListVideo, Play, X } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, FolderOpen, ListVideo, Play, X } from 'lucide-react';
 import { api, ApiError, projectEvents } from '@/api';
 import { requestFeedback } from '@/lib/feedback-request';
 import { studioHost, useHostPanel, type HostCompanyUser } from '@/lib/host';
@@ -77,7 +77,12 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     currentRules.current = version; setRulesVersion(version);
     if (next.exportHistory) {
       setExportHistory(previous => {
-        const merged = { ...previous, ...next.exportHistory };
+        const merged = { ...previous };
+        for (const [id, summary] of Object.entries(next.exportHistory ?? {})) {
+          const old = previous[id];
+          if (!old || old.latest.exportedAt < summary.latest.exportedAt ||
+              old.latest.exportedAt === summary.latest.exportedAt && old.count < summary.count) merged[id] = summary;
+        }
         return JSON.stringify(previous) === JSON.stringify(merged) ? previous : merged;
       });
     }
@@ -125,26 +130,50 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   }, []);
   const isSelectionChanged = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 409 && e.body?.code === 'STRUCTURE_SELECTION_CHANGED';
   const showPlans = React.useCallback(() => { hostSet.current?.(false); setPlansOpen(true); }, []);
-  const refreshExportHistory = React.useCallback(async () => {
-    try {
-      const { history } = await api.structureExportHistory(projectId);
-      setExportHistory(previous => JSON.stringify(previous) === JSON.stringify(history) ? previous : history);
-    } catch { /* ignore transient refresh errors */ }
-  }, [projectId]);
+  const [teamHistoryUnavailable, setTeamHistoryUnavailable] = React.useState(false);
+  const refreshHistory = React.useRef<() => void>(() => {});
   React.useEffect(() => {
+    let alive = true, reading = false, again = false;
+    let timer: number | undefined;
+    const refresh = async () => {
+      if (!alive || document.visibilityState !== 'visible') return;
+      if (reading) { again = true; return; }
+      reading = true;
+      window.clearTimeout(timer);
+      let delay = 3_000;
+      try {
+        const { history, teamStatus } = await api.structureExportHistory(projectId);
+        if (!alive) return;
+        setTeamHistoryUnavailable(teamStatus === 'unavailable');
+        setExportHistory(previous => JSON.stringify(previous) === JSON.stringify(history) ? previous : history);
+        if (!teamStatus) delay = 15_000;
+      } catch {
+        if (alive) setTeamHistoryUnavailable(true);
+      } finally {
+        reading = false;
+        if (alive) {
+          timer = window.setTimeout(refresh, again ? 0 : delay);
+          again = false;
+        }
+      }
+    };
+    refreshHistory.current = refresh;
     setExportHistory({});
-    void refreshExportHistory();
+    setTeamHistoryUnavailable(false);
+    void refresh();
     const stopEvents = projectEvents(projectId, event => {
-      if (event.type === 'structure-export-history') void refreshExportHistory();
+      if (event.type === 'structure-export-history') void refresh();
     });
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refreshExportHistory();
-    }, 15_000);
-    return () => { stopEvents(); window.clearInterval(timer); };
-  }, [projectId, refreshExportHistory]);
-  React.useEffect(() => {
-    if (batchRevision > 0) void refreshExportHistory();
-  }, [batchRevision, refreshExportHistory]);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      alive = false;
+      refreshHistory.current = () => {};
+      stopEvents();
+      document.removeEventListener('visibilitychange', refresh);
+      window.clearTimeout(timer);
+    };
+  }, [projectId]);
+  React.useEffect(() => { if (batchRevision > 0) refreshHistory.current(); }, [batchRevision]);
   React.useEffect(() => {
     const company = studioHost?.company;
     if (!company) return;
@@ -654,9 +683,15 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
               <input type="checkbox" aria-label={`选择方案 ${number} 导出`} checked={selectedIds.includes(plan.id)} disabled={switching || !isSavedStructurePlanUsable(plans, plan.id)} onChange={() => setSelectedPlans(previous => toggleStructurePlan(previous, plan.id))} className="h-3.5 w-3.5 accent-[var(--accent)] transition" />
               <span className="flex-1">方案 {String(number).padStart(3, '0')}</span><span className="font-semibold tabular-nums">{card.durationLabel}</span>
             </label>
-            {exported && <div data-plan-exported="true" title={exportTitle} className="mb-1.5 inline-flex max-w-full items-center gap-1 self-start rounded bg-[var(--accent)]/12 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
-              <span className="truncate">已导出 · {exported.latest.exporterName}{exportTime ? `（${exportTime}）` : ''}</span>
-              {exported.count > 1 && <span className="shrink-0 tabular-nums opacity-85">· 共{exported.count}次</span>}
+            {exported && <div className="mb-1.5 flex max-w-full flex-wrap items-center gap-1.5">
+              <div data-plan-exported="true" title={exportTitle} className="inline-flex min-w-0 max-w-full items-center gap-1 rounded bg-[var(--accent)]/12 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                <span className="truncate">已导出 · {exported.latest.exporterName}{exportTime ? `（${exportTime}）` : ''}</span>
+                {exported.count > 1 && <span className="shrink-0 tabular-nums opacity-85">· 共{exported.count}次</span>}
+              </div>
+              {exported.latestVideo?.artifact && <div className="inline-flex shrink-0 items-center gap-1">
+                <button type="button" title="直接播放共享成片" aria-label={`播放方案 ${number} 已导出成片`} onClick={() => void api.openStructureExportArtifact(projectId, plan.id, 'open', exported.latestVideo?.id).catch(err => setError(err instanceof Error ? err.message : String(err)))} className="inline-flex h-5 items-center gap-0.5 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 text-[10px] text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"><Play size={9} />播放</button>
+                <button type="button" title="在文件夹中定位共享成片" aria-label={`定位方案 ${number} 已导出成片`} onClick={() => void api.openStructureExportArtifact(projectId, plan.id, 'reveal', exported.latestVideo?.id).catch(err => setError(err instanceof Error ? err.message : String(err)))} className="inline-flex h-5 items-center gap-0.5 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 text-[10px] text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"><FolderOpen size={9} />定位</button>
+              </div>}
             </div>}
             <p className="line-clamp-2 text-[11px] leading-4 text-[var(--text-muted)]" title={card.fullCoreQuotes}>{card.subtitle}</p>
             <div aria-label="方案结构" className="mt-2.5 flex gap-1 overflow-x-auto pb-0.5">
@@ -679,6 +714,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
         <p className="text-[var(--text-muted)]">{batchPreparing ? '正在保存并固定版本…' : '勾选或全选后，点击右上角「导出」命名并导出'}</p>
         <p className="mt-1 text-[var(--text-muted)]">优先使用个人草稿 · 可分别导出或合并到一个工程</p>
       </div>
+      {teamHistoryUnavailable && <p role="status" className="px-3 text-xs text-[var(--text-muted)]">团队导出记录暂未同步，连接恢复后会自动更新。</p>}
       <StructureExportBatches projectId={projectId} revision={batchRevision} />
     </aside>
     {!plansVisible && !host?.open && <button className={`${button} fixed right-3 top-10 z-50 bg-[var(--surface)]`} onClick={showPlans}><ListVideo size={14} className="mr-1 inline" />{planTitle}</button>}

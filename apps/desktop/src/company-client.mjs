@@ -228,6 +228,20 @@ export function createCompanyClient({ dataDir, appVersion, platform = process.pl
     reserveQuota: (input, identity) => authenticated('/quota/reserve', { method: 'POST', body: { id: input.id, model: input.model, reservedTokens: input.reservedTokens, appVersion } }, identity),
     releaseQuota: (id, identity) => authenticated('/quota/release', { method: 'POST', body: { id, reason: 'not-sent' } }, identity),
     settleQuota: (event, identity) => authenticated('/quota/settle', { method: 'POST', body: { event } }, identity),
+    async syncExportHistory({ coordinationId, media, after, records }) {
+      if (!profile || coordinationId !== createHash('sha256').update(JSON.stringify({ serverUrl: profile.serverUrl, caPem: profile.caPem })).digest('hex'))
+        throw fault('此直播属于另一公司服务。', 'SHARED_COORDINATOR_CHANGED');
+      const identity = { serverUrl: profile.serverUrl, userId: current.user?.id, epoch };
+      const secret = token;
+      try {
+        if (!identity.userId) { await assertSession(); identity.userId = current.user?.id; }
+        return await authenticated('/exporthistory', { method: 'POST', body: { media, after, records } }, identity);
+      } catch (error) {
+        if (secret && valid(identity.epoch, secret) && current.status === 'unavailable')
+          throw fault('公司服务暂时无法连接。', 'TEAM_HISTORY_OFFLINE');
+        throw error;
+      }
+    },
     async sharedAnalysis(action, input) {
       const { body, expectedCoordinatorId } = sharedMetadata(action, input);
       if (!profile) throw fault('请先配置并登录公司服务。', 'company-unconfigured');

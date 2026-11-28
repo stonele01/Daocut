@@ -72,7 +72,7 @@ import { createAiStructurePlans } from './ai-structure-plans.mjs';
 import { createStructureWorkspace } from './structure-workspace.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
 import { structureDraftContext } from './structure-drafts.mjs';
-import { recordPlanExports } from './structure-export-history.mjs';
+import { createTeamExportHistory } from './team-export-history.mjs';
 import { createWholeLivePipeline } from './whole-live-pipeline.mjs';
 import { transcriptReviewRoute } from './transcript-review.mjs';
 import { createProjectMoveGate } from './project-move-gate.mjs';
@@ -123,9 +123,9 @@ export function desktopInstaller(os, arch, base = DESKTOP_FILES) {
  * which its window needs). `editorDir`: the built editor to serve (by default studio/ui/dist); an app that builds
  * Studio's editor into a page of its own (its chat beside it) serves that one. `working`: the folders an app's agent
  * is working in right now (an app with a chat), which cannot be renamed or deleted meanwhile. Resolves once both servers listen.
- * @param {{ port?: number, key?: string, openBrowser?: (url: string) => void, advertise?: boolean, onQuit?: () => void, stays?: boolean, editorDir?: string, working?: () => string[], authorizeTask?: () => Promise<unknown>, getCompanyUser?: () => Promise<{ id?: string | null, username?: string | null, name?: string | null } | null>, liveAnalysis?: Parameters<typeof createLiveAnalysis>[0], productDiscovery?: Parameters<typeof createProductDiscovery>[0], sharedAnalysis?: Parameters<typeof createSharedAnalysis>[0], requireAnalysisPlan?: boolean, analysisServices?: () => Promise<unknown>, structureDraftsRoot?: () => string | null | Promise<string | null> }} [options]
+ * @param {{ port?: number, key?: string, openBrowser?: (url: string) => void, advertise?: boolean, onQuit?: () => void, stays?: boolean, editorDir?: string, working?: () => string[], authorizeTask?: () => Promise<unknown>, syncExportHistory?: (body: any) => Promise<any>, getCompanyUser?: () => Promise<{ id?: string | null, username?: string | null, name?: string | null } | null>, liveAnalysis?: Parameters<typeof createLiveAnalysis>[0], productDiscovery?: Parameters<typeof createProductDiscovery>[0], sharedAnalysis?: Parameters<typeof createSharedAnalysis>[0], requireAnalysisPlan?: boolean, analysisServices?: () => Promise<unknown>, structureDraftsRoot?: () => string | null | Promise<string | null> }} [options]
  */
-export async function startStudio({ port = 4747, key, openBrowser = systemBrowser, advertise = false, onQuit, stays = false, editorDir = EDITOR_DIR, working = () => [], authorizeTask = async () => {}, getCompanyUser = async () => null, liveAnalysis, productDiscovery, requireAnalysisPlan = false, analysisServices, sharedAnalysis, structureDraftsRoot = () => installedDraftsFolder('jianying') } = {}) {
+export async function startStudio({ port = 4747, key, openBrowser = systemBrowser, advertise = false, onQuit, stays = false, editorDir = EDITOR_DIR, working = () => [], authorizeTask = async () => {}, getCompanyUser = async () => null, syncExportHistory, liveAnalysis, productDiscovery, requireAnalysisPlan = false, analysisServices, sharedAnalysis, structureDraftsRoot = () => installedDraftsFolder('jianying') } = {}) {
   // Service callbacks can only be supplied by trusted startup code; browser requests cannot enable them.
   const liveAnalysisRoute = createLiveAnalysis(liveAnalysis);
   const productDiscoveryRoute = createProductDiscovery(productDiscovery);
@@ -166,7 +166,9 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
   let filmOrigin = '';
 
   /** where each project's exports report their progress: the pages watching it */
+  const teamHistory = createTeamExportHistory({ sync: syncExportHistory, getUser: getCompanyUser });
   const exportRoots = new Map();
+  const directExportOwners = new Map();
   const recordedDirectExportJobs = new Set();
   const recordingDirectExportJobs = new Set();
   const pendingDirectHistoryWrites = new Set();
@@ -174,11 +176,12 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
     const companyUser = await Promise.resolve(getCompanyUser()).catch(() => null);
     const exporterName = String(companyUser?.name || companyUser?.username || fallbackName || '').trim().slice(0, 60) || '本机员工';
     const exporterAccount = String(companyUser?.username || fallbackAccount || '').trim().slice(0, 60) || undefined;
-    return { exporterName, ...(exporterAccount ? { exporterAccount } : {}) };
+    return { exporterName, ...(companyUser?.id ? { exporterId: companyUser.id } : {}), ...(exporterAccount ? { exporterAccount } : {}) };
   };
   const markDirectJobRecorded = (jobId) => {
     if (recordedDirectExportJobs.size >= 2000) recordedDirectExportJobs.clear();
     recordedDirectExportJobs.add(jobId);
+    directExportOwners.delete(jobId);
   };
   const syncDirectExportJob = (job, knownRoot) => {
     if (!job || job.internal || job.status !== 'done') return;
@@ -192,17 +195,31 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
         markDirectJobRecorded(job.id);
         return;
       }
-      const exporter = await resolveExporter();
+      const captured = directExportOwners.get(job.id);
+      if (!captured) return;
+      const { exporter, teamKey } = captured;
       const method = job.kind || 'export';
       const methodLabel = method === 'nle' ? '剪映草稿' : ['video', 'social', 'alpha'].includes(method) ? '导出成片' : (job.label || '导出');
-      await recordPlanExports(draftCtx.parentRoot, [{
+      const exportedAt = new Date(job.finishedAt || Date.now()).toISOString();
+      const assetPath = draftCtx.plan?.clips?.[0]?.assetPath;
+      const artifact = ['video', 'social'].includes(method) && job.outputs?.[0] && draftCtx.plan
+        ? await teamHistory.publishArtifact(draftCtx.parentRoot, {
+          assetPath,
+          plan: draftCtx.plan,
+          exporter,
+          exportedAt,
+          localFilePath: job.outputs[0],
+        })
+        : null;
+      await teamHistory.record(draftCtx.parentRoot, [{
         id: `direct:${job.id}:${draftCtx.planId}`,
         planId: draftCtx.planId,
         ...exporter,
-        exportedAt: new Date(job.finishedAt || Date.now()).toISOString(),
+        exportedAt,
         method,
         methodLabel,
-      }]);
+        ...(artifact ? { artifact } : {}),
+      }], teamKey);
       markDirectJobRecorded(job.id);
       watchers.emit(draftCtx.parentRoot, { type: 'structure-export-history' });
     })().catch((err) => {
@@ -215,6 +232,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
   };
   const exports = createExports({
     onChange: (job) => {
+      if (job.status === 'failed' || job.status === 'cancelled') directExportOwners.delete(job.id);
       const root = exportRoots.get(job.project);
       if (root) watchers.emit(root, { type: 'export', job });
       syncDirectExportJob(job, root);
@@ -227,9 +245,11 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
     revealFolder: openFile,
     draftsRoot: structureDraftsRoot,
     resolveExporter,
+    recordExports: teamHistory.record,
+    historyBinding: teamHistory.binding,
     onPlanExported: (root) => watchers.emit(root, { type: 'structure-export-history' }),
   });
-  const structureWorkspace = createStructureWorkspace({ plans: structurePlans, batches: structureBatches, exports });
+  const structureWorkspace = createStructureWorkspace({ plans: structurePlans, batches: structureBatches, exports, history: teamHistory, openFile, reveal });
   /** films fetched from GitHub into the library (fetch-repo.mjs), each opened as a project when it lands */
   const fetches = createFetches({ library: libraryRoot, open: (folder) => openProject(folder) });
 
@@ -1065,8 +1085,12 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
         exportRoots.set(project.id, project.path);
         const body = /** @type {any} */ (await readJson(req));
         /* several at once: `{ jobs: [ask…], folder? }` → `{ exports }`; one: the ask itself → `{ export }` */
-        if (body && typeof body === 'object' && 'jobs' in body) return json(res, 200, { exports: exports.startAll(project, body) });
-        return json(res, 200, { export: exports.start(project, body) });
+        const draft = await structureDraftContext(project.path);
+        const owner = draft && { exporter: await resolveExporter(), teamKey: await teamHistory.binding(draft.parentRoot, draft.plan?.clips?.[0]?.assetPath) };
+        const multiple = body && typeof body === 'object' && 'jobs' in body;
+        const jobs = multiple ? exports.startAll(project, body) : [exports.start(project, body)];
+        if (owner) for (const job of jobs) directExportOwners.set(job.id, owner);
+        return json(res, 200, multiple ? { exports: jobs } : { export: jobs[0] });
       }
     }
     if (parts[2] === 'exports' && parts[3] && req.method === 'DELETE') {
@@ -1241,6 +1265,7 @@ export async function startStudio({ port = 4747, key, openBrowser = systemBrowse
     await new Promise((done) => editor.close(() => done(undefined)));
     await exporting;
     await Promise.allSettled([...pendingDirectHistoryWrites]);
+    teamHistory.close();
   }
   return studio;
 }

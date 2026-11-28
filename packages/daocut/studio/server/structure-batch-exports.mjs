@@ -88,6 +88,8 @@ export function createStructureBatchExports({
     exporterName: String(name || '').trim().slice(0, 60) || '本机员工',
     ...(String(account || '').trim() ? { exporterAccount: String(account).trim().slice(0, 60) } : {}),
   }),
+  recordExports = recordPlanExports,
+  historyBinding = async () => undefined,
   onPlanExported,
 }) {
   const cached = new Map(), active = new Map(), creating = new Map(), writes = new Map();
@@ -122,14 +124,14 @@ export function createStructureBatchExports({
     const method = batch.mode === 'combined' ? 'jianying-batch-combined' : 'jianying-batch-separate';
     const methodLabel = batch.mode === 'combined' ? '剪映合并草稿' : '剪映草稿';
     const exportedAt = new Date().toISOString();
-    await recordPlanExports(project.path, planIds.map(planId => ({
+    await recordExports(project.path, planIds.map(planId => ({
       id: `batch:${batch.id}:${item.id}:${planId}`,
       planId,
       ...exporter,
       exportedAt,
       method,
       methodLabel,
-    })));
+    })), batch.teamKey);
     item.historyRecorded = true;
     await Promise.resolve(onPlanExported?.(project.path)).catch(() => {});
     return true;
@@ -375,7 +377,7 @@ export function createStructureBatchExports({
       if (!within(await realpath(outputBase), await realpath(folder))) throw new HttpError(409, '批量导出目录不能指向输出目录之外');
       const name = chosenName ?? project.name;
       const exporter = await resolveExporter(request.exporterName, request.exporterAccount);
-      const batch = { version: 1, id, projectId: project.id, requestId: request.requestId, inputHash, taskKey: request.taskKey, name, exporter,
+      const batch = { version: 1, id, projectId: project.id, requestId: request.requestId, inputHash, taskKey: request.taskKey, name, exporter, teamKey: await historyBinding(project.path, selected[0]?.plan.clips?.[0]?.assetPath),
         createdAt: new Date().toISOString(), outputBase, folder, destination, mode, planCount: selected.length, draftsFolder: destination === 'jianying' ? outputBase : folder, cancelRequested: false,
         items: mode === 'combined' ? [{ id: '000', planId: selected.map(({ plan }) => plan.id).join(','), planIds: selected.map(({ plan }) => plan.id), label: `合并 ${selected.length} 条方案`,
           exportName: exportBaseName(name), status: 'preparing', progress: 0, outputs: [], retryable: false }] : selected.map(({ plan, ordinal }) => {

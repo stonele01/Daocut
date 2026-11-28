@@ -393,7 +393,7 @@ export async function runWithRateLimitBackoff(fn, { maxRetries = 3, baseDelayMs 
       return await fn();
     } catch (error) {
       const status = Number(error?.httpStatus ?? error?.status ?? 0);
-      const isRateLimit = status === 429 || status === 503;
+      const isRateLimit = status === 429 || status === 502 || status === 503 || status === 504;
       if (!isRateLimit || attempt >= maxRetries || signal?.aborted) throw error;
       const retryAfterMs = Number(error?.retryAfterMs);
       const delayMs = Number.isFinite(retryAfterMs) && retryAfterMs > 0

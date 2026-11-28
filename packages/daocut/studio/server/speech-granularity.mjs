@@ -1463,3 +1463,223 @@ export function mergeAdjacentCleanClips(clips, {
   }
   return merged;
 }
+
+export const SELF_CORRECTION_RE = /^(?:哎呀|哎哟|不对|啊不对|不是的?|说错话?了|讲错了|喊错了|口误)/u;
+
+const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|老板|扣个[1一]|换好?电池|拿个?样板|杂音)/u;
+const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改[零一二两三四五六七八九十百\d]|清货|清仓|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍))/u;
+const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍)/u;
+const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但是|但|不过|而是|要不然|否则|然后|同时|另外|还有|以及|它这个|这也是为什么|正因为|那这样的话)/u;
+
+/**
+ * Determine whether an item tagged `offscreen_assistant` is actually an excited
+ * main host deal/CTA line rather than background assistant chatter.
+ * @param {any} candidate
+ * @param {any} review
+ * @param {any} [vt]
+ * @returns {boolean}
+ */
+export function isHostHighEnergyClaim(candidate, review, vt) {
+  if (!review || review.speakerRole !== 'offscreen_assistant') return false;
+  if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
+  if (review.subject?.kind === 'other') return false;
+  if (!Array.isArray(review.roles) || !review.roles.length) return false;
+  if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
+  const text = String(candidate?.text ?? '').trim();
+  if (!text || OFFSCREEN_EXCLUSION_RE.test(text)) return false;
+  if (!HOST_HIGH_ENERGY_CLAIM_RE.test(text)) return false;
+  return review.emotionHook === true
+    || review.highVolume === true
+    || review.fastSpeechRate === true
+    || (Number.isFinite(review.acousticBoost) && review.acousticBoost >= 8)
+    || review.emotion === 'angry'
+    || review.emotion === 'excited'
+    || HOST_HIGH_ENERGY_SIGNAL_TEXT_RE.test(text);
+}
+
+/**
+ * Safety lock preventing causal connectors, continuation lines, dangling setups,
+ * or `requires`-linked units from being reordered or dropped during self-healing.
+ * @param {any[]} entries
+ * @param {number} index
+ * @param {Map<string, any>} [reviews]
+ * @returns {boolean}
+ */
+export function canSafelyMoveOrDropClip(entries, index, reviews) {
+  if (!Array.isArray(entries) || index < 0 || index >= entries.length) return false;
+  const entry = entries[index];
+  if (!entry) return false;
+  const text = String(entry.text ?? '').trim();
+  if (!text) return false;
+  if (UNSAFE_MOVE_PREFIX_RE.test(text)
+    || hasHeadlessCausalResultPrefix(text)
+    || hasTrailingBecauseClause(text)
+    || isHeadlessNumericQuote(text)) {
+    return false;
+  }
+  const id = entry.id ?? entry.candidateId;
+  const review = reviews?.get(id)?.review;
+  const idsInEntries = new Set(entries.map((/** @type {any} */ item) => item?.id ?? item?.candidateId).filter(Boolean));
+  if (Array.isArray(review?.requires) && review.requires.some((/** @type {string} */ reqId) => idsInEntries.has(reqId))) {
+    return false;
+  }
+  for (let i = index + 1; i < entries.length; i++) {
+    const later = entries[i];
+    const laterId = later?.id ?? later?.candidateId;
+    const laterReview = reviews?.get(laterId)?.review;
+    if (Array.isArray(laterReview?.requires) && laterReview.requires.includes(id)) return false;
+  }
+  const next = entries[index + 1];
+  if (next) {
+    const nextText = String(next.text ?? '').trim();
+    if (UNSAFE_MOVE_PREFIX_RE.test(nextText) || hasHeadlessCausalResultPrefix(nextText)) return false;
+  }
+  const prev = entries[index - 1];
+  if (prev && hasTrailingBecauseClause(String(prev.text ?? '').trim())) return false;
+  return true;
+}
+
+/**
+ * Deterministically bind immediate mouth-slip corrections, complete trailing "因为..."
+ * half-sentences, and heal <1.2s breathing patches without synthesizing fake candidate IDs.
+ * @param {any[]} entries
+ * @param {{ engine?: any, byId?: Map<string, any>, reviews?: Map<string, any>, eligibleItems?: any[], maxTotalMs?: number }} [options]
+ * @returns {{ ok: boolean, entries?: any[], code?: string, part?: number, id?: string, message?: string }}
+ */
+export function healSemanticBreathingBlocks(entries, { engine, byId, reviews, eligibleItems, maxTotalMs = 52000 } = {}) {
+  const sourceEntries = Array.isArray(entries) ? entries.map((/** @type {any} */ entry) => ({ ...entry })) : [];
+  if (!sourceEntries.length) return { ok: true, entries: sourceEntries };
+  const byIdMap = byId instanceof Map ? byId : new Map((engine?.candidates ?? []).map((/** @type {any} */ c) => [c.id, c]));
+  const eligible = Array.isArray(eligibleItems) ? eligibleItems : [];
+  const candidates = Array.isArray(engine?.candidates) ? engine.candidates : [];
+  const totalMs = (/** @type {any[]} */ list) => list.reduce((/** @type {number} */ sum, /** @type {any} */ item) => sum + Math.max(0, (item.endMs ?? 0) - (item.startMs ?? 0)), 0);
+  const overlapsAny = (/** @type {any[]} */ list, /** @type {any} */ cand, ignoreIdx = -1) => list.some((/** @type {any} */ item, /** @type {number} */ idx) => idx !== ignoreIdx
+    && (item.candidate?.sourceId ?? engine?.scope?.sourceId) === (cand.sourceId ?? engine?.scope?.sourceId)
+    && item.startMs < cand.endMs && cand.startMs < item.endMs);
+  const vtOk = (/** @type {any} */ cand) => {
+    const vt = cand?.details?.visualTag ?? engine?.localVisualTags?.[cand?.id];
+    return vt?.visualReject !== true && !['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel);
+  };
+  const makeEntry = (/** @type {any} */ item, /** @type {number} */ origPart) => {
+    const cand = byIdMap.get(item.candidateId);
+    return {
+      origPart,
+      id: item.candidateId,
+      candidate: cand,
+      item,
+      startMs: cand?.startMs ?? item.startMs,
+      endMs: cand?.endMs ?? item.endMs,
+      cueRange: cand?.cueRange,
+      text: cand?.text ?? item.text,
+      trimmed: false,
+    };
+  };
+
+  const work = sourceEntries.slice();
+
+  // 1) Bind immediate mouth-slip corrections ("69四条" + "哎呀，说错话了，发五条").
+  for (let i = 0; i < work.length; i++) {
+    const cur = work[i];
+    const src = cur.candidate?.sourceId ?? engine?.scope?.sourceId;
+    const rawSelfCorrectionAfter = candidates.find((/** @type {any} */ cand) => cand.id !== cur.id
+      && (cand.sourceId ?? engine?.scope?.sourceId) === src
+      && cand.startMs >= cur.endMs
+      && (cand.startMs - cur.endMs) <= 1500
+      && SELF_CORRECTION_RE.test(String(cand.text ?? '').trim()));
+    if (rawSelfCorrectionAfter) {
+      const next = work[i + 1];
+      if (next && next.id === rawSelfCorrectionAfter.id) {
+        cur.atomicCorrectionPair = true;
+        next.atomicCorrectionPair = true;
+      } else {
+        const eligibleFix = eligible.find((/** @type {any} */ item) => item.candidateId === rawSelfCorrectionAfter.id);
+        const candFix = eligibleFix && byIdMap.get(eligibleFix.candidateId);
+        const alreadyInWork = work.some((/** @type {any} */ entry) => entry.id === rawSelfCorrectionAfter.id);
+        if (!eligibleFix || !candFix || !vtOk(candFix) || alreadyInWork
+          || overlapsAny(work, candFix) || totalMs(work) + (candFix.endMs - candFix.startMs) > maxTotalMs) {
+          return { ok: false, code: 'AI_UNCORRECTED_MOUTH_SLIP', part: cur.origPart ?? i, id: cur.id, message: '口误报价与紧邻更正句必须成对出现，禁止单取错误半句。' };
+        }
+        const inserted = { ...makeEntry(eligibleFix, cur.origPart ?? i), atomicCorrectionPair: true, breathingBound: true };
+        cur.atomicCorrectionPair = true;
+        work.splice(i + 1, 0, inserted);
+      }
+      i += 1;
+      continue;
+    }
+    if (SELF_CORRECTION_RE.test(String(cur.text ?? '').trim())) {
+      const prev = work[i - 1];
+      const prevSrc = prev?.candidate?.sourceId ?? engine?.scope?.sourceId;
+      const precededInWork = Boolean(prev) && prevSrc === src && cur.startMs >= prev.endMs && (cur.startMs - prev.endMs) <= 1500;
+      if (!precededInWork) {
+        return { ok: false, code: 'AI_UNCORRECTED_MOUTH_SLIP', part: cur.origPart ?? i, id: cur.id, message: '口误更正句不能脱离紧邻前句单独切出。' };
+      }
+      prev.atomicCorrectionPair = true;
+      cur.atomicCorrectionPair = true;
+    }
+  }
+
+  // 2) Auto-complete trailing "因为..." half-sentences from immediate non-reject followup within <=1500ms.
+  for (let i = 0; i < work.length; i++) {
+    const cur = work[i];
+    if (!hasTrailingBecauseClause(cur.text)) continue;
+    const src = cur.candidate?.sourceId ?? engine?.scope?.sourceId;
+    const next = work[i + 1];
+    const nextSrc = next?.candidate?.sourceId ?? engine?.scope?.sourceId;
+    if (next && nextSrc === src && next.startMs >= cur.endMs && (next.startMs - cur.endMs) <= 1500) continue;
+    const candidatesAfter = eligible
+      .filter((/** @type {any} */ item) => item.candidateId !== cur.id
+        && (byIdMap.get(item.candidateId)?.sourceId ?? engine?.scope?.sourceId) === src
+        && item.startMs >= cur.endMs && (item.startMs - cur.endMs) <= 1500)
+      .sort((/** @type {any} */ a, /** @type {any} */ b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    const follow = candidatesAfter[0];
+    const followCand = follow && byIdMap.get(follow.candidateId);
+    if (follow && followCand && vtOk(followCand)
+      && !work.some((/** @type {any} */ entry) => entry.id === follow.candidateId)
+      && !overlapsAny(work, followCand)
+      && totalMs(work) + (followCand.endMs - followCand.startMs) <= maxTotalMs) {
+      work.splice(i + 1, 0, { ...makeEntry(follow, cur.origPart ?? i), breathingBound: true });
+    }
+  }
+
+  // 3) Bind <1200ms short breathing patches with contiguous same-source neighbors (<=1200ms).
+  for (let i = 1; i < work.length; i++) {
+    const cur = work[i];
+    const prev = work[i - 1];
+    const next = work[i + 1];
+    const src = cur.candidate?.sourceId ?? engine?.scope?.sourceId;
+    const prevSame = prev && (prev.candidate?.sourceId ?? engine?.scope?.sourceId) === src && cur.startMs >= prev.endMs && (cur.startMs - prev.endMs) <= 1200;
+    const nextSame = next && (next.candidate?.sourceId ?? engine?.scope?.sourceId) === src && next.startMs >= cur.endMs && (next.startMs - cur.endMs) <= 1200;
+    if (prevSame || nextSame) {
+      cur.breathingBound = true;
+      continue;
+    }
+    const dur = (cur.endMs ?? 0) - (cur.startMs ?? 0);
+    const cleanLen = String(cur.text ?? '').replace(/[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu, '').length;
+    if (dur < 1000 && cleanLen <= 4 && i < work.length - 1) {
+      const preItem = eligible
+        .filter((/** @type {any} */ item) => item.candidateId !== cur.id
+          && (byIdMap.get(item.candidateId)?.sourceId ?? engine?.scope?.sourceId) === src
+          && item.endMs <= cur.startMs && (cur.startMs - item.endMs) <= 800
+          && (item.endMs - item.startMs) <= 3500)
+        .sort((/** @type {any} */ a, /** @type {any} */ b) => b.endMs - a.endMs)[0];
+      const preCand = preItem && byIdMap.get(preItem.candidateId);
+      const preRoles = preItem?.review?.roles ?? [];
+      const roles = cur.item?.review?.roles ?? [];
+      if (preItem && preCand && vtOk(preCand)
+        && !preRoles.includes('purchase')
+        && !work.some((/** @type {any} */ entry) => entry.id === preItem.candidateId)
+        && !overlapsAny(work, preCand)
+        && totalMs(work) + (preCand.endMs - preCand.startMs) <= maxTotalMs) {
+        work.splice(i, 0, { ...makeEntry(preItem, cur.origPart ?? i), breathingBound: true });
+        cur.breathingBound = true;
+        i += 1;
+      } else if (roles.length && !roles.some((/** @type {string} */ r) => ['core', 'pain', 'price', 'offer', 'purchase', 'intro'].includes(r))
+        && canSafelyMoveOrDropClip(work, i, reviews)) {
+        work.splice(i, 1);
+        i -= 1;
+      }
+    }
+  }
+
+  return { ok: true, entries: work };
+}
