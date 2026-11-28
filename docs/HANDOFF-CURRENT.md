@@ -6,16 +6,24 @@
 
 - **3 项团队协作 UI 新功能**：
   1. **导出结果全员可见与一键播放/定位**：`apps/company-service/src/export-history.mjs` 增量迁移 `artifactJson` 列并向 peers 回传 `artifact` 元数据；`studio/server/team-export-history.mjs` 与 `structure-workspace.mjs`、`server.mjs` 增加 `.daocut-shared/exports/<media16>/<safePlanId>/<rev16>.mp4` 原子写入与 sidecar 扫描兜底（`read()` 2s TTL 缓存合并，只读权限或公司服务未重启时亦可生效）及 `POST structure-export-history/open-artifact`；`StructureWorkspace.tsx` 为已导出方案提供 `[播放]` / `[定位]` 入口。
-  2. **商品卡片唯一最终成交价**：新增 `studio/server/product-final-price.mjs`、`product-analysis.mjs` 下发 `finalPrices` 与 UI `productFinalPrice`，仅提取最终经核实 `current` 成交价（剥离专柜/平时参考价及已作废旧价，修复 `"79块9"` 正则优先级，无价残品标 `待核价`）。
+  2. **商品卡片唯一最终成交价**：新增 `studio/server/product-final-price.mjs`、`product-analysis.mjs` 下发 `finalPrices` 与 UI `productFinalPrice`，仅提取最终经核实 `current` 成交价（剥离专柜/平时参考价、单位折算句与已作废旧价，兼容 `{ next, previous }` scoped cache 结构、跨逗号减价 `改179，减20`、口播连读数字与 `"79块9"` 正则优先级，无价残品标 `待核价`）。
   3. **顶部外层搜索栏**：`studio/ui/src/lib/product-filter.ts` 与 `ProductPanel.tsx` 将 `searchQuery` 提升至 `ProductPanel` 外层防止切卡清空，支持品名/别名、最终成交价数字（仅匹配 `finalPrices`）及开始时间秒筛。
 - **V12 自愈层、前置解封与两处 409 修复（死守 4 条绝对硬底线）**：
   - `speech-granularity.mjs`、`structure-composition.mjs`、`ai-structure-order.mjs`、`ai-structure-variants.mjs`、`ai-structure-priced.mjs`：区分 `reference` 锚点价与 `current` 成交价、允许前段合理 `intro,core` / `intro,story` / `offer` 顺承、同卖点窗口 `SAME_BLOCK_TOPIC_WINDOW_MS` 收紧至 10s 并扩充泛词停用表 + 安全块内逆序顺排、`healSemanticBreathingBlocks` 口误更正成对绑定（“69四条”+“哎呀，说错话了，发五条”）与 `<1.2s` 呼吸块粘合/“因为…”半截话补齐、同义重复安全去重（受 `canSafelyMoveOrDropClip` 因果锁保护）、同规格 `superseded -> replacedBy` 自动补链、`hasAbortedPriceTeaseWithoutCurrent` 严格拦截无现价残品。
   - `structure-plans.mjs` & `text-structure.mjs` & `ai-structure-plans.mjs`：新增 `isDominantConfirmedProductLecture` 与交界回马枪/搭配道具独立报价滤网（解封 `048`/`050` 且保持 `026` 拦截）、主讲高能口播 `isHostHighEnergyClaim`（解封 `008`/`014`）、`429/502/503/504` 退避与 `retry_pending` 隔离、无 `descriptor` 的离线重验轮不再误置 `publish-pending` 且 `publish()` 支持零模型补领描述符。
-  - `shared-live-folder.mjs`、`scoped-live-cache.mjs`、`existing-analysis-publication.mjs`：空白或未登录客户端只读打开含 `manifest.json` 共享目录允许挂盘并发只读提示（coordinationId 冲突仍严格 409）；支持单调超集扩展链（`previousExtensionIdentity`）连续扩增发布与任意基线客户端无损升级。
+  - `shared-live-folder.mjs`、`scoped-live-cache.mjs`、`existing-analysis-publication.mjs`：空白或未登录客户端只读打开含 `manifest.json` 共享目录允许挂盘并发只读提示（coordinationId 冲突仍严格 409）；支持单调超集扩展链通过既有允许字段 `originalCacheIdentity`（指向前一版本 `result.sha256`）连续扩增发布与任意基线客户端无损升级，无需重启远端 `company-service`。
 - **双场救援实测结果**：
   - **11.25（0 API 离线重验）**：`430 -> 465` 条（**+35**，含 `蓝色喇叭裤` `0 -> 1` 破零），`21 驼绒裤（男款）` 假实验保持 **0** 条，`buildScopedLiveCache` `{ products: 22, intervals: 31, selectedProducts: 22, plans: 465 }` 且 `isScopedLiveCacheExpansion === true`；NAS `11.25最新分析` 69 份交付文件 SHA-256 核验通过。
   - **11.24（离线重验 + 13 次定向 `03` 文本拼结构，0 次 ASR/01/02/视觉）**：`365 -> 459` 条（**+94**，相对初始 `356` 新增 `103`），其中 `046 提臀收腹内裤 0 -> 2`、`007 微喇加绒裤 0 -> 2`、`008 打底衫 0 -> 8`、`014 荔枝裤 0 -> 24`、`048 双头快充线 0 -> 4`、`050 虾肉 0 -> 5`、`051 奶皮子糖葫芦 0 -> 7`；客观无价残品与混品 `017/022/024/026/052/053/056` 全部严格保持 **0** 条；`buildScopedLiveCache` `{ products: 57, intervals: 67, selectedProducts: 57, plans: 459 }` 且 `isScopedLiveCacheExpansion === true`；NAS `11.24整场` 63 份交付文件 SHA-256 核验通过。
-- **隔离测试记录**：`npx pnpm@9.15.9 typecheck` 通过；`npx pnpm@9.15.9 build` 通过；`whats-new.test.ts` 5/5 通过；`rescue-0296.test.mjs` + `upgrade-0294.test.mjs` + `ai-structure-priced.test.mjs` + `ai-structure-order.test.mjs` + 核心服务端测试全部通过；`apps/company-service test` 48/48 通过。（注：`product-list-virtual-browser.test.mjs:67` 在 `fd80087` 基线已因默认选中 `'product'` 全部讲解范围而存在既定断言滞后，未改动该既有语义。）
+- **隔离测试记录**：`npx pnpm@9.15.9 typecheck` 通过；`npx pnpm@9.15.9 build` 通过；`whats-new.test.ts` 5/5 通过；`rescue-0296.test.mjs` + `upgrade-0294.test.mjs` + `ai-structure-priced.test.mjs` + `ai-structure-order.test.mjs` + 核心服务端测试全部通过（终版补丁 `2bb81c1` 后 `rescue-0296.test.mjs` 7/7、`typecheck` 零错）；`apps/company-service test` 48/48 通过。（注：`product-list-virtual-browser.test.mjs:67` 在 `fd80087` 基线已因默认选中 `'product'` 全部讲解范围而存在既定断言滞后，未改动该既有语义。）
+- **0.2.96 内网发布与零请求双场公共缓存验收（提交 `2bb81c1`）**：
+  - 安装包已正式发布至 `D:\Daocut\CompanyData\updates\win\x64` 并经 HTTPS (`https://192.168.10.32:4715/updates/win/x64/latest.yml`) 全量字节与 SHA-512 校验：`Daocut-Setup-0.2.96-x64.exe`（`275,596,240` bytes，SHA-512 `RgiEBRRMZXudV/4+fWfTp1UwviV40xSEjhFsYmQ837FzTIbppiy6ShA8ca2ecDndekuKVEeiuBfqS59DXUxidw==`）及 `.blockmap`（`288,449` bytes，SHA-512 `6cWTGTwuL+eahKp+1VKAOj2C4evdXdbaXnm9utxao6wqQnFEybC4zzu4t7Jnl+5AT26YCDrcyhkJQskwdeGZzg==`）全部匹配（`ASAR integrity: verified`）。
+  - 公共共享缓存扩增发布（模型请求数均 `0`）：
+    - `11.24整场`：`taskKey = 3216d2c1a368c1b58885ee9f2cc82034d8fe32e670dfea77da5fc71370540bd3`，`coverage = { products: 57, intervals: 67, selectedProducts: 57, plans: 459, candidates: 2447 }`。
+    - `11.25最新分析`：`taskKey = 8f840ca4b1832845c89aaa107c19411740185a0ed949ee3dc8351dfd0059fa26`，`coverage = { products: 22, intervals: 31, selectedProducts: 22, plans: 465, candidates: 1547 }`。
+  - **空白隔离客户端终验（`.tmp/clean-reader-0296`，`0` 模型请求）**：
+    - 未登录空白客户端挂载 `11.24整场` 与 `11.25最新分析` 均返回 `200 ready` + 只读提示（无 `HTTP 409`）。
+    - 已登录空白客户端 `live-project` 全量回读：`11.24整场` 完整恢复 `57` 商品、`67` 讲解段、`2447` 候选、`459` 条 `v12` 方案（`4913` 刀、`exportHistoryOk: true`），价格标精确显示（`荔枝裤 ¥79.9`、`打底衫 ¥16.6`、`双头快充线 ¥28.8`、`虾肉 ¥29.9`、`奶皮子糖葫芦 ¥69.9`、`素维打底衫 ¥59`、`羊毛袜 ¥29`）；`11.25最新分析` 完整恢复 `22` 商品、`31` 讲解段、`1547` 候选、`465` 条 `v12` 方案（`5456` 刀、`exportHistoryOk: true`），价格标精确显示（`蓝色喇叭裤 ¥179`、`瘦瘦靴 ¥79.9`、`顶顶牛仔裤 ¥159`、`黄金乳霜面膜 ¥158`），且 `驼绒裤（男款）` 严格保持 `0` 方案与 `待核价`。
 
 ## 2026-11-27 跨员工导出记录开发验收（未上线）
 
