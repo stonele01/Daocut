@@ -7,6 +7,7 @@ import { AI_STRUCTURE_VERSION, validateAiStructureResponse } from './ai-structur
 import { flexibleInput } from './ai-structure-priced.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
 import { createExistingAnalysisPublication } from './existing-analysis-publication.mjs';
+import { sharedHash } from './shared-analysis.mjs';
 import { inspectLiveFolder } from './shared-live-folder.mjs';
 import { buildScopedLiveCache, isScopedLiveCacheExpansion, validateScopedLiveCache } from './scoped-live-cache.mjs';
 import { isDominantConfirmedProductLecture, needsProductScopeConfirmation } from './structure-plans.mjs';
@@ -393,4 +394,160 @@ test('shared-live-folder allows unauthenticated read-only mount (keeps mismatch 
   // Verify publish() in ai-structure-plans handles publish-pending missing descriptor or 409s safely when unconfirmed/missing
   const plansSvc = createAiStructurePlans({});
   await assert.rejects(plansSvc.publish(dir, { confirmed: true, taskKey: 'f'.repeat(64), sourceId: 'missing' }), /没有可补保存/);
+});
+
+test('publishScopedLiveCache and resolveExpansionChain use company-service allowed provenance keys across 3+ versions', async t => {
+  const baseDir = makeTempBase();
+  await mkdir(baseDir, { recursive: true });
+  const scratch = await mkdtemp(join(baseDir, 'pub-chain-'));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+
+  const ALLOWED_PROVENANCE_KEYS = new Set([
+    'kind', 'rangeOrigin', 'model', 'inputRevision', 'originalCacheIdentity', 'warning',
+    'originalInputHash', 'originalContractHash', 'legacyReview', 'localReconciled',
+    'effectiveInput', 'rawManifestHash', 'inputStatus', 'inputHashKind',
+    'scopeInputHash', 'scopeInputOrigin', 'originalAsrMatch',
+  ]);
+
+  const home = join(scratch, 'home');
+  const libRoot = join(scratch, 'lib');
+  const root = join(scratch, 'proj');
+  const prevHome = process.env.DAOCUT_STUDIO_HOME;
+  const prevShared = process.env.DAOCUT_SHARED_HOME;
+  process.env.DAOCUT_STUDIO_HOME = home;
+  process.env.DAOCUT_SHARED_HOME = home;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.DAOCUT_STUDIO_HOME; else process.env.DAOCUT_STUDIO_HOME = prevHome;
+    if (prevShared === undefined) delete process.env.DAOCUT_SHARED_HOME; else process.env.DAOCUT_SHARED_HOME = prevShared;
+  });
+
+  await mkdir(home, { recursive: true });
+  await mkdir(libRoot, { recursive: true });
+  await mkdir(join(root, 'assets'), { recursive: true });
+  const videoBytes = 'synthetic video';
+  await writeFile(join(libRoot, 'live.mp4'), videoBytes);
+  await writeFile(join(root, 'assets', 'live.mp4'), videoBytes);
+  const videoSha = createHash('sha256').update(videoBytes).digest('hex');
+  await writeFile(join(home, 'prefs.json'), JSON.stringify({ sharedMediaLibraries: [{ id: 'lib-1', name: 'lib', root: libRoot }] }));
+
+  const sourceId = 'src-chain-1';
+  const source = { id: sourceId, assetPath: 'assets/live.mp4', durationMs: 90000 };
+  const products = [{ id: 'p-1', name: '品1', sourceIds: [sourceId] }, { id: 'p-2', name: '品2', sourceIds: [sourceId] }];
+  const intervals = [
+    { id: 'i-1', productId: 'p-1', sourceId, startMs: 0, endMs: 40000 },
+    { id: 'i-2', productId: 'p-2', sourceId, startMs: 45000, endMs: 85000 },
+  ];
+  const candidates = [
+    { id: 'c-1', intervalId: 'i-1', sourceId, productId: 'p-1', origin: 'ai-text', runId: 'run-1', version: 'text-structure-v2', startMs: 1000, endMs: 8000, text: '品1卖点59块', tags: ['卖点'], cueRange: [0, 0] },
+    { id: 'c-2', intervalId: 'i-2', sourceId, productId: 'p-2', origin: 'ai-text', runId: 'run-2', version: 'text-structure-v2', startMs: 46000, endMs: 54000, text: '品2卖点79块', tags: ['卖点'], cueRange: [1, 1] },
+  ];
+  const analysis = { version: 1, sources: [source], products, intervals, candidates, discoveryApplied: [{ sourceId, runId: 'split-1' }] };
+  await mkdir(join(root, '.film', 'product-discovery'), { recursive: true });
+  await mkdir(join(root, '.film', 'live-analysis'), { recursive: true });
+  await mkdir(join(root, '.film', 'ai-structure-plans'), { recursive: true });
+  await writeFile(join(root, '.film', 'product-analysis.json'), JSON.stringify(analysis));
+  await writeFile(join(root, 'assets', '.daocut-source-media.json'), JSON.stringify({
+    version: 1,
+    items: { [source.assetPath]: { libraryId: 'lib-1', relativePath: 'live.mp4', sha256: videoSha, size: 15, mtimeMs: Date.now() } },
+  }));
+  await writeFile(join(root, '.film', 'product-discovery', `${sharedHash(JSON.stringify(sourceId))}.json`), JSON.stringify({
+    sourceId, runs: [{ id: 'split-1', status: 'complete', proposal: { sourceId, products, intervals } }],
+  }));
+  await writeFile(join(root, '.film', 'live-analysis', `${sharedHash(sourceId)}.json`), JSON.stringify({
+    analyses: Object.fromEntries(candidates.map(c => [c.intervalId, { status: 'complete', currentRunId: c.runId }])),
+    attempts: Object.fromEntries(candidates.map(({ runId, ...c }) => [runId, { id: runId, status: 'complete', windows: [{ status: 'complete', output: { candidates: [c], issues: [] } }] }])),
+  }));
+
+  const makePlan = (id, interval, clip, durationVariant = 'short') => ({
+    id, version: AI_STRUCTURE_VERSION,
+    scope: { sourceId, productId: interval.productId, intervalId: interval.id, startMs: interval.startMs, endMs: interval.endMs },
+    durationMs: 5384, sourceDurationMs: 7000, speed: 1.3, durationVariant,
+    clips: [{ ...clip, assetPath: source.assetPath, candidateId: clip.id, roles: ['core'], coreIds: ['core-1'] }],
+    priceReview: [], coreIds: ['core-1'], coreLabels: { 'core-1': '卖点' },
+  });
+  const planA = makePlan('ai-plan-a', intervals[0], candidates[0]);
+  const planB = makePlan('ai-plan-b', intervals[1], candidates[1]);
+  const planC = makePlan('ai-plan-c', intervals[1], candidates[1], 'standard');
+
+  const journalKey = 'a'.repeat(64);
+  const originalPlans = [planA, planB, planC].map(p => ({
+    ...p,
+    scope: { ...p.scope, sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' },
+    clips: p.clips.map(c => ({ ...c, candidateId: `cue-${sharedHash([c.cueRange, c.startMs, c.endMs, c.text]).slice(0, 24)}` })),
+  }));
+  await writeFile(join(root, '.film', 'ai-structure-plans', `${journalKey}.json`), JSON.stringify({
+    key: journalKey, sourceId, version: AI_STRUCTURE_VERSION,
+    rounds: [{ status: 'complete', receipt: { httpStatus: 200 }, result: { plans: originalPlans } }],
+  }));
+
+  const stored = new Map();
+  let seq = 0;
+  const checkAllowed = (prov) => {
+    for (const k of Object.keys(prov ?? {})) {
+      assert.ok(ALLOWED_PROVENANCE_KEYS.has(k), `disallowed provenance key: ${k}`);
+    }
+  };
+  const shared = {
+    history: async () => ({
+      results: [...stored.values()].map(x => ({ taskKey: x.taskKey, catalog: x.catalog, result: { sha256: x.resultSha } })),
+    }),
+    prepareExisting: async (_root, _source, artifact) => {
+      checkAllowed(artifact.provenance);
+      const payloadHash = sharedHash(artifact.payload);
+      const taskKey = sharedHash({ action: artifact.action, payloadHash });
+      return {
+        root, sourceId, libraryId: 'lib-1', resultRoot: root,
+        source: { sha256: videoSha, size: 15, durationMs: 90000, identityKind: 'sha256' },
+        action: artifact.action, scope: artifact.scope ?? null, dataHash: payloadHash,
+        inputHash: sharedHash({ payloadHash, catalog: artifact.provenance }), taskKey,
+        contract: { kind: 'existing-ai-v1' },
+        catalog: { sourceIdentity: sharedHash('e'), action: artifact.action, scope: artifact.scope ?? null, count: artifact.count, provenance: artifact.provenance },
+        mode: stored.has(taskKey) ? 'reuse' : 'publish',
+      };
+    },
+    acquire: async (desc) => {
+      checkAllowed(desc.catalog.provenance);
+      return { attemptId: `att-${++seq}` };
+    },
+    complete: async (_root, desc, _attemptId, payload) => {
+      const resultSha = sharedHash(payload);
+      stored.set(desc.taskKey, {
+        taskKey: desc.taskKey,
+        catalog: structuredClone(desc.catalog),
+        descriptor: { contract: { kind: 'existing-ai-v1' } },
+        snapshot: { dataHash: sharedHash(payload), payload: structuredClone(payload) },
+        resultSha,
+      });
+    },
+    historicalArtifact: async (_root, _source, taskKey) => stored.get(taskKey),
+  };
+
+  const pub = createExistingAnalysisPublication({ sharedAnalysis: shared, probeSource: async () => ({ duration: 90 }) });
+  const r0 = await pub.publishScopedLiveCache(root, { sourceId, productIds: ['p-1', 'p-2'], results: [{ productId: 'p-1', plans: [planA] }, { productId: 'p-2', plans: [] }], confirmed: true });
+  assert.equal(r0.published, true);
+  const r1 = await pub.publishScopedLiveCache(root, { sourceId, productIds: ['p-1', 'p-2'], results: [{ productId: 'p-1', plans: [planA] }, { productId: 'p-2', plans: [planB] }], expansion: true, confirmed: true });
+  assert.equal(r1.published, true);
+  const r2 = await pub.publishScopedLiveCache(root, { sourceId, productIds: ['p-1', 'p-2'], results: [{ productId: 'p-1', plans: [planA] }, { productId: 'p-2', plans: [planB, planC] }], expansion: true, confirmed: true });
+  assert.equal(r2.published, true);
+
+  const values = [...stored.values()];
+  assert.equal(values.length, 3);
+  assert.equal(values[1].catalog.provenance.originalCacheIdentity, values[0].resultSha);
+  assert.equal(values[2].catalog.provenance.originalCacheIdentity, values[1].resultSha);
+
+  const readerRoot = join(scratch, 'reader');
+  const readerSource = { id: sourceId, assetPath: 'assets/live.mp4', durationMs: 90000 };
+  const readerAnalysis = { version: 1, sources: [readerSource], products: [], intervals: [], candidates: [] };
+  await mkdir(join(readerRoot, '.film'), { recursive: true });
+  await mkdir(join(readerRoot, 'assets'), { recursive: true });
+  await writeFile(join(readerRoot, 'assets', 'live.mp4'), videoBytes);
+  await writeFile(join(readerRoot, '.film', 'product-analysis.json'), JSON.stringify(readerAnalysis));
+  await writeFile(join(readerRoot, 'assets', '.daocut-source-media.json'), JSON.stringify({
+    version: 1,
+    items: { [readerSource.assetPath]: { libraryId: 'lib-1', relativePath: 'live.mp4', sha256: videoSha, size: 15, mtimeMs: Date.now() } },
+  }));
+  const restored = await pub.restoreScopedLiveCache(readerRoot, sourceId, readerAnalysis, async () => {});
+  assert.equal(restored?.warning, undefined);
+  assert.equal(restored?.coverage?.plans, 3);
+  assert.equal(restored?.plans?.length, 3);
 });

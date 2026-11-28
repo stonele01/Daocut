@@ -144,8 +144,7 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
           }
           provenance = {
             kind: expansionKind,
-            originalCacheIdentity: base.result.sha256,
-            ...(tip.row ? { previousExtensionIdentity: tip.row.result.sha256 } : {}),
+            originalCacheIdentity: tip.row ? tip.row.result.sha256 : base.result.sha256,
           };
         }
       } else if (base && sharedHash(await readScopedArtifact(root, source, base)) !== sharedHash(payload)) {
@@ -173,10 +172,8 @@ export function createExistingAnalysisPublication({ sharedAnalysis: shared, live
     if (!extensions.length) return chain;
     const pool = [...extensions];
     while (pool.length) {
-      const prevRow = chain.at(-1).row;
-      const matches = prevRow
-        ? pool.filter(row => row.catalog.provenance?.originalCacheIdentity === base.result.sha256 && row.catalog.provenance?.previousExtensionIdentity === prevRow.result.sha256)
-        : pool.filter(row => row.catalog.provenance?.originalCacheIdentity === base.result.sha256 && !row.catalog.provenance?.previousExtensionIdentity);
+      const prevSha = chain.at(-1).row ? chain.at(-1).row.result.sha256 : base.result.sha256;
+      const matches = pool.filter(row => row.catalog.provenance?.originalCacheIdentity === prevSha);
       if (matches.length !== 1) throw new HttpError(409, '扩展的基础版本不明确');
       const next = matches[0];
       pool.splice(pool.indexOf(next), 1);
