@@ -90,6 +90,7 @@ const UNIT_BREAKDOWN_RE = /(?:划到|折合|折算|算下来|平均|合下来|�
 const MULTI_PACK_COUNT_RE = /(?:\d+|[二两三四五六七八九十百]+)\s*(?:双|片|条|件|袋|包|盒|瓶|支|个)/u;
 const SINGLE_UNIT_HEAD_RE = /^一\s*(?:双|片|条|件|袋|包|盒|瓶|支|个)/u;
 const SUBTRACTION_PRICE_RE = /(\d+(?:\.\d{1,2})?)\s*(?:块|元)?\s*(?:立减|直降|再减|减)\s*(\d+(?:\.\d{1,2})?)\s*(?:块钱|块|元)?(?!\s*(?:个|件|条|片|单|人|%))/u;
+const CROSS_SUBTRACTION_RE = /^(?:立减|直降|再减|减)\s*(\d+(?:\.\d{1,2})?)\s*(?:块钱|块|元)?$/u;
 
 /**
  * Extract the current spoken deal price from a live-stream utterance.
@@ -108,6 +109,11 @@ export function extractCurrentPriceAmount(text) {
     DEAL_MARKER_RE.lastIndex = 0;
     const markers = [...clause.matchAll(DEAL_MARKER_RE)];
     if (ANCHOR_CLAUSE_RE.test(clause) && !markers.length) continue;
+    const crossSub = CROSS_SUBTRACTION_RE.exec(clause);
+    if (crossSub && candidates.length && candidates.at(-1) > Number(crossSub[1]) && Number(crossSub[1]) > 0) {
+      candidates[candidates.length - 1] = Number((candidates.at(-1) - Number(crossSub[1])).toFixed(2));
+      continue;
+    }
     const sub = SUBTRACTION_PRICE_RE.exec(clause);
     if (sub && Number(sub[1]) > Number(sub[2]) && Number(sub[2]) > 0) {
       candidates.push(Number((Number(sub[1]) - Number(sub[2])).toFixed(2)));
@@ -181,6 +187,7 @@ export function resolveProductFinalPrice({
     }
     for (const id of supersededIds) terminalCurrentIds.delete(id);
 
+    const hasAuditedCurrent = [...auditDecisions.values()].some(d => d?.kind === 'current');
     const anchorAmounts = new Set();
     const currentQuotes = [];
     for (const cand of own) {
@@ -198,7 +205,7 @@ export function resolveProductFinalPrice({
       } else if (compKind && hasCompEvidence) {
         effectiveKind = compKind;
         source = 'analysis';
-      } else if (cand.origin === 'shared-scoped-live' && Array.isArray(cand.tags) && cand.tags.includes('价格机制')) {
+      } else if (!hasAuditedCurrent && cand.origin === 'shared-scoped-live' && Array.isArray(cand.tags) && cand.tags.includes('价格机制')) {
         if (EXPLICIT_DEAL_IN_SCOPED_RE.test(cand.text) && !/还没想好|恢复正常价格/u.test(cand.text)) {
           effectiveKind = 'current';
           source = 'scoped-plan';

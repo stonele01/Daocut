@@ -172,6 +172,16 @@ test('resolveProductFinalPrice extracts single current final deal price only and
   });
   assert.equal(sub.display, '¥159');
 
+  const crossSub = resolveProductFinalPrice({
+    productId: 'p-csub',
+    candidates: [
+      { id: 'cs1', productId: 'p-csub', text: '每一个人179减20有运费险。', startMs: 0, endMs: 3000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [0] } } } },
+      { id: 'cs2', productId: 'p-csub', origin: 'shared-scoped-live', tags: ['价格机制'], text: '嗯，呃，改179，减20。', startMs: 4000, endMs: 6000 },
+    ],
+    auditPricesByCandidateId: new Map([['cs1', { id: 'cs1', kind: 'current', replacedBy: [], evidence: [0] }]]),
+  });
+  assert.equal(crossSub.display, '¥159');
+
   const mask = resolveProductFinalPrice({
     productId: 'p-mask',
     candidates: [
