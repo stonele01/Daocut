@@ -1,5 +1,35 @@
 # Daocut 当前交接
 
+## 2026-11-28 0.2.97 永久根因修复、7 品定向 03 救援与上线
+
+分支 `feat/whole-live-pipeline-0.2.91`，源码提交 `b4371fa` + `b2a569d`，版本升至 `0.2.97`（覆盖 `packages/daocut/package.json`、`apps/desktop/package.json` 及五语种 `studio/ui/src/lib/whats-new.ts`）。应用户指示（Codex 额度耗尽），本轮跳过 Codex CLI 只读审查，改为单元测试、类型检查、前后端构建与隔离客户端实测验收。
+
+- **6 项永久性根因修复与批次审计（防未来直播场次再次误杀有价零方案商品）**：
+  1. **同话术合窗去重不再误标冲突（`text-structure.mjs`）**：导出 `mergeCompleteSpeechDuplicate`，仅比较核心语义标签 `subject.kind` / `price.kind` 并合并 `evidence` 数组，不再因 `evidence`/`contextEvidence` 索引数组差异做 `JSON.stringify` 比对并误标 `'同一话术在分窗结果中的商品归属不一致'`；导出排除式 `isBlockingReviewNote`（放行 `'仅依据 ASR|未检查原音及画面|库存还是名额|现场操作指令|数量关系不明确|对比基准'` 等提示性说明，保留 `'待核对尺码'` 等显式阻塞标注）并在 `completeSpeechDetails` 中生效。
+  2. **兼容历史虚假冲突升级且不越权覆盖人工编辑（`structure-plans.mjs`）**：新增 `isLegacyDuplicateConflictUpgrade`，当 `visibility === 'local'` 且精确 `canonicalCandidate` 未命中时，仅当唯一差异是移除了 `0.2.97` 前误标冲突注释（`同一话术在分窗结果中的商品归属不一致` / `价格归属不一致`）且 `composition.status` 由 `pending` 升为 `confirmed`（`evidence` 为超集）时无损升级匹配；任何真实人工改动（台词、标签、角色等）仍严格触发 `PRIVATE_CANDIDATES`。
+  3. **中文数字口播报价识别、高能切入声纹保护与自纠正则收紧（`speech-granularity.mjs`）**：`hasNumericPriceDigit` 识别独立/开拍中文数字（`五十九。`、`五十八上。五十八。`、`十九块九`、`一块。一块。`，排除 `一块儿`）；`classifyCandidateSpeaker` 避免将单说话人情绪化高能切入误判为 `offscreen_assistant`；扩展 `HOST_HIGH_ENERGY_CLAIM_RE` 与 `HOST_HIGH_ENERGY_SIGNAL_TEXT_RE`（`offscreen_assistant` 排外句与 `visualReject` 仍一票否决）；收紧 `SELF_CORRECTION_RE`，防止 `'哎呀，好穿到没朋友，改价39块九。'` 这类赞美开场被误判为口误更正（`AI_UNCORRECTED_MOUTH_SLIP`）。
+  4. **灵活收口下无显式逼单与明确现价提权/提示性挂起解锁（`structure-composition.mjs` / `ai-structure-priced.mjs`）**：导出 `isRescuableAdvisoryPendingPrice` 并解除旧缓存中性化挂起报价及显式现价卡死；`aiComposition && input.flexibleClosing` 下只要已有 `offer` 或 `price` 原子即不再因前置 `MISSING_PURCHASE` 锁死拼结构入口；新增 `canPromoteReferenceToCurrent`（四重硬门禁：含明确数字与开拍/上链接词、无锚点参考词、无未来预测词、具备 `cueRange` 依据）。
+  5. **批次有价零方案显式审计（`product-final-price.mjs`）**：导出 `findPricedZeroPlanProducts(analysis, finalPrices, plansByProductId)`，在批量交付与救援后主动高亮有确认成交价或现价候选但方案数为 0 的异常品。
+- **7 品定向 `03` 救援实测结果（0 次 ASR / 01 / 02 / 视觉调用，共 17 次 `deepseek-flash` `03` 请求）**：
+  - **11.24 场（`459 -> 464` 条，+5 条，4,960 刀，331 闭环，158 五段）**：
+    - `#4 艾地苯面霜`：`0 -> 2`（2 次 `03` 请求，`待核价`）；
+    - `#16 素维打底衫`：`0 -> 3`（由 Fix 2 `isLegacyDuplicateConflictUpgrade` 解除 `PRIVATE_CANDIDATES` 阻塞后 2 次 `03` 请求出片，`¥59`）；
+    - `#11 一码通内衣`：保持 `0`（`¥39.9`；整段 31 条合格候选中唯一 `purchase` 句 `'抓紧时间。'` 仅 `690ms`/4 字被 `AI_ISOLATED_MICRO_PATCH` 拦截，`'上链接，39块9，买完了跟我说一声'` 因公屏互动垫话降级）；
+    - 8 个对照/残品（`017/022/024/026/052/053/054/056`）全部严格保持 **0** 条；已重跑 `build-independent-delivery.mjs` 并同步 NAS `11.24整场` 63 份交付文件（6 份变更，SHA-256 校验通过）。
+  - **11.25 场（`465 -> 496` 条，+31 条，5,825 刀，333 闭环，192 五段）**：
+    - `#7 小腿袜`：`0 -> 9`（2 次 `03` 请求，`¥19.9`）；
+    - `#11 全羊毛马甲（女款）`：`0 -> 18`（4 次 `03` 请求，`¥59`）；
+    - `#12 全羊毛马甲（男款）`：`0 -> 4`（2 次 `03` 请求，`¥59`）；
+    - `#14 挂挡内衣`：保持 `0`（2 次 `03` 请求，原声存在 58 元与 39 元改价指向歧义未通过替代报价校对，`finalPrice = 待核价`；`findPricedZeroPlanProducts` 返回空数组 `[]`）；
+    - `#21 驼绒裤（男款）` 假实验对照严格保持 **0** 条；已同步 NAS `11.25最新分析`（含 `full-live-results.json`、`full-live-summary.txt`、`11.25-拦截返看.html`、逐品 JSON 及 `ai-structure-plans` 日志，共 73 份文件，11 份变更，SHA-256 校验通过）。
+- **测试门禁、`0.2.97` 内网发布与空白客户端零请求回读验收**：
+  - 提交 `b2a569d` 后实测 8 个专项套件 `node --test`（`rescue-0296.test.mjs`、`upgrade-0294.test.mjs`、`ai-structure-priced.test.mjs`、`ai-structure-order.test.mjs`、`existing-analysis-publication.test.mjs`、`structure-composition.test.mjs`、`structure-local-plans.test.mjs`、`whats-new.test.ts`）**108/108** 全部通过，`npx pnpm@9.15.9 typecheck` 零错，`npx pnpm@9.15.9 build` 通过（`daocut@0.2.97`、`@daocut/desktop@0.2.97`）。
+  - Windows NSIS 安装包构建完成（`ASAR integrity: verified`，输出目录 `apps/desktop/.release/win-x64-1795843038298/out-1795852919883`），已备份原 `latest.yml` 至 `.tmp/latest.before-employee-297.yml` 并发布至 `D:\Daocut\CompanyData\updates\win\x64`。经 HTTPS（`https://192.168.10.32:4715/updates/win/x64/latest.yml`）校验：`Daocut-Setup-0.2.97-x64.exe`（`276,940,918` bytes，SHA-512 `7njcktQcN+CqB0PKd5X/5xY7YAi5k6SPS79lGGmB7z6rsRiB0VXqSfSLWFIv6JPLaYaOOBcrVmQ8lPZMWXNFGA==`）与 `.blockmap`（`289,453` bytes，SHA-512 `cgLNHDt5RaRHRXmbyLoL/yFKVcmv3p8bTZ5Oe6MMEdwbsgNO3KnsaicRK2TkZXxluTXQqDETxC0aUNszneGDRQ==`）全量一致。
+  - 公共共享缓存单调扩展发布（`.tmp/local-client-0297`，`requestCount: 0`）：
+    - `11.24整场`：`taskKey = 434e337da75918f221ae66860e13f8b39da817f65b38d689e6f0b982eb76944a`，`coverage = { products: 57, intervals: 67, selectedProducts: 57, plans: 464, candidates: 2447 }`。
+    - `11.25最新分析`：`taskKey = 11bf6a0ee3a47a65cd69732c937aaeaeb117b8de156ef39ed588c740f14019c3`，`coverage = { products: 22, intervals: 31, selectedProducts: 22, plans: 496, candidates: 1547 }`。
+  - **空白隔离客户端终验（`.tmp/clean-reader-unauth-0297` & `.tmp/clean-reader-0297`，`0` 模型请求）**：未登录挂盘双场均返回 `200 ready` + 只读提示（无 `409`）；已登录空白端回读 `11.24` 完整恢复 `57` 品 / `464` 条方案 / `4,960` 刀（`艾地苯面霜 = 2`、`素维打底衫 = 3 / ¥59`，8 个 hard-zero 均 `0`，`exportHistoryOk: true`），`11.25` 完整恢复 `22` 品 / `496` 条方案 / `5,825` 刀（`小腿袜 = 9 / ¥19.9`、`全羊毛马甲（女款） = 18 / ¥59`、`全羊毛马甲（男款） = 4 / ¥59`，`驼绒裤（男款） = 0 / 待核价`，`exportHistoryOk: true`）。
+
 ## 2026-11-28 0.2.96 团队协作功能、V12 防误杀自愈与双场救援发布
 
 分支 `feat/whole-live-pipeline-0.2.91`，版本升至 `0.2.96`（覆盖 `packages/daocut/package.json`、`apps/desktop/package.json` 及五语种 `studio/ui/src/lib/whats-new.ts`；放宽 `scripts/publish-live-cache.mjs` 版本号检查至 `>= 0.2.94`）。应用户指示（Codex 额度耗尽），本轮跳过 Codex CLI 只读审查，改为工作区全量类型检查、前后端构建、单元测试与隔离真实数据校验。
