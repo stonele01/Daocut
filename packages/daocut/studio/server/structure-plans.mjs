@@ -23,6 +23,54 @@ const save = async (root, key, value) => { await mkdir(join(root, '.film', 'stru
 const bounds = value => ({ startMs: value.startMs, endMs: value.endMs });
 const joinText = lines => lines.reduce((text, line) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(line.text) ? ' ' : '') + line.text, '');
 const canonicalCandidate = candidate => ({ cueRange: candidate.cueRange, tags: [...candidate.tags].sort(), details: candidate.details ?? {}, composition: candidate.composition });
+const LEGACY_MERGE_CONFLICT_NOTES = new Set([
+  '同一话术在分窗结果中的商品归属不一致',
+  '同一话术在分窗结果中的价格归属不一致',
+]);
+
+function isSubsetNumberArray(sub, sup) {
+  if (sub === undefined) return true;
+  if (!Array.isArray(sub) || !Array.isArray(sup)) return false;
+  const supSet = new Set(sup);
+  return sub.every(item => supSet.has(item));
+}
+
+function isLegacyEvidenceSectionUpgrade(localSec, origSec) {
+  if (!localSec && !origSec) return true;
+  if (!localSec || !origSec || typeof localSec !== 'object' || typeof origSec !== 'object') return false;
+  const { evidence: localEv, contextEvidence: localCtx, ...localRest } = localSec;
+  const { evidence: origEv, contextEvidence: origCtx, ...origRest } = origSec;
+  if (sharedHash(localRest) !== sharedHash(origRest)) return false;
+  return isSubsetNumberArray(localEv, origEv) && isSubsetNumberArray(localCtx, origCtx);
+}
+
+/**
+ * Match a legacy local `product-analysis.json` candidate against a live-analysis window export
+ * upgraded by `mergeCompleteSpeechDuplicate`, permitting only removal of pre-0.2.97 false-conflict
+ * notes (`同一话术在分窗结果中的商品/价格归属不一致`) and evidence-array unioning.
+ */
+function isLegacyDuplicateConflictUpgrade(localCandidate, originalCandidate) {
+  if (localCandidate?.origin !== 'ai-text' || !originalCandidate) return false;
+  if (sharedHash(localCandidate.cueRange ?? null) !== sharedHash(originalCandidate.cueRange ?? null)) return false;
+  if (sharedHash([...(localCandidate.tags ?? [])].sort()) !== sharedHash([...(originalCandidate.tags ?? [])].sort())) return false;
+  if (sharedHash(localCandidate.composition ?? null) !== sharedHash(originalCandidate.composition ?? null)) return false;
+
+  const { review: localReview = [], composition: localComp, ...localRest } = localCandidate.details ?? {};
+  const { review: origReview = [], composition: origComp, ...origRest } = originalCandidate.details ?? {};
+  if (sharedHash(localRest) !== sharedHash(origRest)) return false;
+  if (!Array.isArray(localReview) || !Array.isArray(origReview)) return false;
+  const origReviewSet = new Set(origReview);
+  if (!origReview.every(note => localReview.includes(note))) return false;
+  const removedConflictNotes = localReview.filter(note => !origReviewSet.has(note));
+  if (!removedConflictNotes.length || !removedConflictNotes.every(note => LEGACY_MERGE_CONFLICT_NOTES.has(note))) return false;
+
+  if (!localComp || !origComp || localComp.contract !== 'complete-speech-v1' || origComp.contract !== 'complete-speech-v1') return false;
+  if (localComp.status !== 'pending' || !['confirmed', 'pending'].includes(origComp.status)) return false;
+  const { status: _ls, subject: localSubj, price: localPrice, ...localCompRest } = localComp;
+  const { status: _os, subject: origSubj, price: origPrice, ...origCompRest } = origComp;
+  if (sharedHash(localCompRest) !== sharedHash(origCompRest)) return false;
+  return isLegacyEvidenceSectionUpgrade(localSubj, origSubj) && isLegacyEvidenceSectionUpgrade(localPrice, origPrice);
+}
 const lectureKey = (sourceId, startMs, endMs) => `${sourceId}\0${startMs}\0${endMs}`;
 const sameLectureOf = (a, b) => a?.sourceId === b?.sourceId && a?.startMs === b?.startMs && a?.endMs === b?.endMs;
 const recoveredOwnerPattern = /^已有话术（商品待核对）(?: \d+–\d+秒)?$/;
@@ -628,7 +676,12 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     const savedAttempt = savedAnalysis?.attemptId && live?.attempts?.[savedAnalysis.attemptId];
     let originalsById;
     for (const [rawIndex, original] of raw.entries()) {
-      const found = candidates.filter(c => sharedHash(canonicalCandidate(c)) === sharedHash(canonicalCandidate(original)));
+      let found = candidates.filter(c => sharedHash(canonicalCandidate(c)) === sharedHash(canonicalCandidate(original)));
+      let upgradedFromConflict = false;
+      if (!found.length && visibility === 'local') {
+        found = candidates.filter(c => !matchedIds.has(c.id) && isLegacyDuplicateConflictUpgrade(c, original));
+        if (found.length === 1) upgradedFromConflict = true;
+      }
       if (found.length !== 1 || matchedIds.has(found[0].id)) return unavailable('PRIVATE_CANDIDATES', `本机话术标签或语义与${baselineLabel}不同，请核对；不会覆盖个人修改`, 'private');
       const candidate = found[0], [first, last] = candidate.cueRange ?? [];
       matchedIds.add(candidate.id);
@@ -650,7 +703,8 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
         const fromJournal = candidate.origin === 'ai-text' && candidate.runId === savedAnalysis?.currentRunId
           && saved?.sourceId === source.id && saved?.productId === product.id && saved?.intervalId === interval.id
           && saved.text === candidate.text && saved.startMs === candidate.startMs && saved.endMs === candidate.endMs
-          && sharedHash(canonicalCandidate(saved)) === sharedHash(canonicalCandidate(candidate));
+          && (sharedHash(canonicalCandidate(saved)) === sharedHash(canonicalCandidate(candidate))
+            || (upgradedFromConflict && isLegacyDuplicateConflictUpgrade(candidate, saved)));
         if (!fromJournal) return unavailable('PRIVATE_CANDIDATES', `话术原话或起止时间与${baselineLabel}不同，请核对；不会覆盖个人修改`, 'private');
         excluded.add(publicId);
       }

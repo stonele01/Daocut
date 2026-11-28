@@ -10,10 +10,10 @@ import { createExistingAnalysisPublication } from './existing-analysis-publicati
 import { sharedHash } from './shared-analysis.mjs';
 import { inspectLiveFolder } from './shared-live-folder.mjs';
 import { buildScopedLiveCache, isScopedLiveCacheExpansion, validateScopedLiveCache } from './scoped-live-cache.mjs';
-import { isDominantConfirmedProductLecture, needsProductScopeConfirmation } from './structure-plans.mjs';
+import { isDominantConfirmedProductLecture, needsProductScopeConfirmation, createStructurePlanInputReader } from './structure-plans.mjs';
 import { canPromoteReferenceToCurrent } from './ai-structure-priced.mjs';
 import { computeProjectFinalPrices, findPricedZeroPlanProducts, resolveProductFinalPrice } from './product-final-price.mjs';
-import { canSafelyMoveOrDropClip, classifyCandidateSpeaker, hasNumericPriceDigit, healSemanticBreathingBlocks, isHostHighEnergyClaim } from './speech-granularity.mjs';
+import { canSafelyMoveOrDropClip, classifyCandidateSpeaker, hasNumericPriceDigit, healSemanticBreathingBlocks, isHostHighEnergyClaim, SELF_CORRECTION_RE } from './speech-granularity.mjs';
 import { isRescuableAdvisoryPendingPrice } from './structure-composition.mjs';
 import { isBlockingReviewNote, mergeCompleteSpeechDuplicate } from './text-structure.mjs';
 import { createTeamExportHistory } from './team-export-history.mjs';
@@ -754,4 +754,127 @@ test('0.2.97 permanent fixes: window merge, advisory notes, host shout unblockin
     new Map([['p-miss', []], ['p-ok', [{ id: 'pl-1' }]], ['p-no-price', []]]),
   );
   assert.deepEqual(audited, [{ productId: 'p-miss', name: '素维打底衫', finalPrice: '¥59', currentPriceCandidateCount: 0 }]);
+
+  // Fix 5 (0.2.97): SELF_CORRECTION_RE must not falsely treat enthusiastic "哎呀..." praise as a mouth-slip
+  assert.equal(SELF_CORRECTION_RE.test('哎呀，好穿到没朋友，那个穿吧，改价39块九。'), false);
+  assert.equal(SELF_CORRECTION_RE.test('哎呀，说错话了，发五条'), true);
+  assert.equal(SELF_CORRECTION_RE.test('不对，重来，发五条'), true);
+});
+
+test('0.2.97 createStructurePlanInputReader upgrades legacy false-conflict local candidates without bypassing real edits', async t => {
+  await mkdir(makeTempBase(), { recursive: true });
+  const root = await mkdtemp(join(makeTempBase(), 'legacy-conflict-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.film', 'live-analysis'), { recursive: true });
+  const source = { id: 's-1', assetPath: 'assets/live.mp4', durationMs: 24000, sourceFingerprint: 'fp-1' };
+  const cues = [
+    { startMs: 0, endMs: 4000, text: '这件素维打底衫真的巨软巨舒服。' },
+    { startMs: 4200, endMs: 9000, text: '高支精梳棉亲肤透气不扎人。' },
+    { startMs: 9200, endMs: 14000, text: '今天清货直接只要59块钱。' },
+    { startMs: 14200, endMs: 19000, text: '库存不多抓紧在一号链接下单。' },
+  ];
+  const makeCand = (idx, text, tags, comp, review) => ({
+    id: `c-${idx}`,
+    sourceId: 's-1',
+    productId: 'p-1',
+    intervalId: 'i-1',
+    startMs: cues[idx].startMs,
+    endMs: cues[idx].endMs,
+    text,
+    cueRange: [idx, idx],
+    tags,
+    origin: 'ai-text',
+    version: 1,
+    runId: 'run-1',
+    details: {
+      subtypes: [],
+      reason: '完整话术',
+      evidence: ['ASR'],
+      review,
+      composition: comp,
+    },
+  });
+  const c0Local = makeCand(0, cues[0].text, ['钩子', '卖点'], {
+    contract: 'complete-speech-v1', status: 'pending', roles: ['hook', 'core'],
+    subject: { kind: 'self', evidence: [0], contextEvidence: [3] },
+    requires: [], conditions: {}, excludes: [],
+  }, ['仅依据 ASR；画面、声音和句级边界待核实', '同一话术在分窗结果中的商品归属不一致']);
+  const c0Orig = makeCand(0, cues[0].text, ['钩子', '卖点'], {
+    contract: 'complete-speech-v1', status: 'confirmed', roles: ['hook', 'core'],
+    subject: { kind: 'self', evidence: [0], contextEvidence: [1, 3] },
+    requires: [], conditions: {}, excludes: [],
+  }, ['仅依据 ASR；画面、声音和句级边界待核实']);
+
+  const mkRest = (idx, tags, roles, extra = {}) => makeCand(idx, cues[idx].text, tags, {
+    contract: 'complete-speech-v1', status: 'confirmed', roles,
+    subject: { kind: 'self', evidence: [idx] }, requires: [], conditions: {}, excludes: [], ...extra,
+  }, ['仅依据 ASR；画面、声音和句级边界待核实']);
+
+  const localCandidates = [c0Local, mkRest(1, ['卖点'], ['core']), mkRest(2, ['价格机制'], ['price'], { price: { kind: 'current', evidence: [2] } }), mkRest(3, ['行动指令'], ['purchase'])];
+  const upgradedCandidates = [c0Orig, ...localCandidates.slice(1)];
+
+  await writeFile(join(root, '.film', 'product-analysis.json'), JSON.stringify({
+    version: 1,
+    sources: [source],
+    products: [{ id: 'p-1', name: '素维打底衫', sourceIds: ['s-1'] }],
+    intervals: [{ id: 'i-1', sourceId: 's-1', productId: 'p-1', startMs: 0, endMs: 19000 }],
+    candidates: localCandidates,
+  }));
+
+  const transcript = { sourceId: 's-1', cues, words: [] };
+  const liveState = {
+    sourceId: 's-1',
+    analyses: {
+      'i-1': {
+        intervalId: 'i-1',
+        status: 'complete',
+        currentRunId: 'run-1',
+        attemptId: 'run-1',
+        transcriptHash: sharedHash({
+          cues: cues.map(c => ({ startMs: c.startMs, endMs: c.endMs, text: c.text })),
+          cueIndices: [0, 1, 2, 3],
+        }),
+        sourceFingerprint: 'fp-1',
+      },
+    },
+    attempts: {
+      'run-1': { id: 'run-1', status: 'complete', windows: [] },
+    },
+  };
+  await writeFile(join(root, '.film', 'live-analysis', `${sharedHash('s-1')}.json`), JSON.stringify(liveState));
+
+  const stubLive = {
+    view: async () => ({ analysis: { status: 'complete', stale: false, currentRunId: 'run-1' } }),
+    exportShared: async () => ({
+      version: 1,
+      schema: 'complete-speech-v1',
+      candidates: upgradedCandidates.map(({ text: _t, startMs: _s, endMs: _e, ...rest }) => rest),
+      issues: [],
+    }),
+  };
+
+  // Update transcriptHash with real live-analysis helper by trying once or importing structureTranscriptHash
+  const { structureTranscriptHash } = await import('./live-analysis.mjs');
+  liveState.analyses['i-1'].transcriptHash = structureTranscriptHash(transcript);
+  await writeFile(join(root, '.film', 'live-analysis', `${sharedHash('s-1')}.json`), JSON.stringify(liveState));
+
+  const readInput = createStructurePlanInputReader({ readTranscript: async () => transcript, liveAnalysis: stubLive });
+  const input = await readInput(root, { sourceId: 's-1', productId: 'p-1', intervalId: 'i-1' });
+  assert.equal(input.visibility, 'local');
+  const upgradedC0 = input.engineInput.candidates.find(c => c.cueRange[0] === 0);
+  assert.equal(upgradedC0.details.composition.status, 'confirmed');
+  assert.deepEqual(upgradedC0.details.review, ['仅依据 ASR；画面、声音和句级边界待核实']);
+
+  // Real manual tag edit MUST still be blocked with PRIVATE_CANDIDATES
+  localCandidates[0].tags = ['痛点'];
+  await writeFile(join(root, '.film', 'product-analysis.json'), JSON.stringify({
+    version: 1,
+    sources: [source],
+    products: [{ id: 'p-1', name: '素维打底衫', sourceIds: ['s-1'] }],
+    intervals: [{ id: 'i-1', sourceId: 's-1', productId: 'p-1', startMs: 0, endMs: 19000 }],
+    candidates: localCandidates,
+  }));
+  const edited = await readInput(root, { sourceId: 's-1', productId: 'p-1', intervalId: 'i-1' });
+  assert.equal(edited.visibility, 'private');
+  assert.ok(edited.issues.some(i => i.code === 'PRIVATE_CANDIDATES'));
 });
