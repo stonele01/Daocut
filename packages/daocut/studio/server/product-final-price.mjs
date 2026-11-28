@@ -348,3 +348,37 @@ export async function computeProjectFinalPrices(root, analysis) {
   }
   return result;
 }
+
+/**
+ * Audit active products to flag any item that has a verified deal price (or explicit current-price
+ * candidates) yet produced 0 structure plans, preventing silent missed rescues in batch runs.
+ */
+export function findPricedZeroPlanProducts(analysis, finalPrices, plansByProductId) {
+  const flagged = [];
+  if (!analysis || !Array.isArray(analysis.products)) return flagged;
+  const activeProductIds = new Set(
+    (analysis.intervals ?? [])
+      .filter(i => !i.sharedLayoutHidden && !i.joinedScopeIds?.length)
+      .map(i => i.productId),
+  );
+  for (const p of analysis.products) {
+    if (p.joinedInto || (activeProductIds.size > 0 && !activeProductIds.has(p.id))) continue;
+    const planCount = plansByProductId instanceof Map
+      ? (plansByProductId.get(p.id)?.length ?? 0)
+      : (plansByProductId?.[p.id]?.length ?? 0);
+    if (planCount > 0) continue;
+    const fp = finalPrices?.[p.id];
+    const currentCands = (analysis.candidates ?? []).filter(c => c.productId === p.id
+      && !c.archived
+      && c.details?.composition?.price?.kind === 'current');
+    if (fp?.status === 'priced' || currentCands.length > 0) {
+      flagged.push({
+        productId: p.id,
+        name: p.name,
+        finalPrice: fp?.display ?? '待核价',
+        currentPriceCandidateCount: currentCands.length,
+      });
+    }
+  }
+  return flagged;
+}

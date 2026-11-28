@@ -5,6 +5,7 @@ import { inspectAiRequiredInput, createAiRequiredRequest } from './ai-structure-
 import { AI_STRUCTURE_VARIANTS_VERSION, validateAiStructureVariants, getAiVariantsCoverage } from './ai-structure-variants.mjs';
 import {
   buildSiblingExclusionPool,
+  isRescuableAdvisoryPendingPrice,
   validateSiblingVariantExclusion,
   SIBLING_SUFFICIENT_CANDIDATES,
   SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL,
@@ -41,6 +42,19 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
 const invalid = message => { throw Object.assign(Error(message), { code: 'AI_STRUCTURE_INVALID_RESPONSE' }); };
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isCurrent = item => item?.review?.price?.kind === 'current' && item.review.price.evidence?.length > 0;
+const PROMOTE_LAUNCH_RE = /(?:上链接|改价|改成|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|破价|只收你?|我卖|到手|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
+const PROMOTE_ANCHOR_RE = /(?:专柜|线下|商场|平时|一直卖|原价|日常价|市场价|别人|外面|外边|同行|夜市|两三百|三四百|新品首发|卖过)/u;
+const PROMOTE_FUTURE_RE = /(?:还没想好|恢复正常价格|恢复原价|等会没券)/u;
+
+/** Allow whole-lecture 03 audit to promote mislabeled reference quotes with explicit live-deal launch signals. */
+export function canPromoteReferenceToCurrent(cand, decision, range) {
+  const text = String(cand?.text ?? '').trim();
+  if (!text || !hasNumericPriceDigit(text)) return false;
+  if (!PROMOTE_LAUNCH_RE.test(text)) return false;
+  if (PROMOTE_ANCHOR_RE.test(text) || PROMOTE_FUTURE_RE.test(text)) return false;
+  return Array.isArray(range) && Array.isArray(decision?.evidence)
+    && decision.evidence.some(cue => cue >= range[0] && cue <= range[1]);
+}
 
 function pricedVersion(engineInput) {
   if (engineInput.editorGradeRules) return EDITOR_GRADE_VERSION;
@@ -261,18 +275,19 @@ function checkedPrices(input, prices, inspected) {
       || !['current', 'reference', 'future', 'superseded', 'uncertain'].includes(decision.kind)
       || !Array.isArray(decision.evidence) || !decision.evidence.length
       || decision.evidence.some(index => !Number.isSafeInteger(index) || !indexSet.has(index))) invalid('报价核对必须逐项引用本次讲解的真实话术和字幕编号，不得遗漏或重复');
-    if (decision.kind === 'current' && !isCurrent(byId.get(decision.id))
-      && !(input.engineInput.flexibleClosing && !byId.get(decision.id).review.price?.kind)) unconfirmed.add(decision.id);
     const range = candidateById.get(decision.id).cueRange;
     if (!decision.evidence.some(cue => cue >= range[0] && cue <= range[1])) invalid('报价核对必须包含该话术自身的原字幕依据');
+    if (decision.kind === 'current' && !isCurrent(byId.get(decision.id))
+      && !(input.engineInput.flexibleClosing && (!byId.get(decision.id).review.price?.kind || canPromoteReferenceToCurrent(candidateById.get(decision.id), decision, range)))) unconfirmed.add(decision.id);
     decisions.set(decision.id, decision);
   }
-  // Auto-backfill newly unblocked host high-energy price claims before healing superseded pointers.
+  // Auto-backfill newly unblocked host high-energy or advisory-pending price claims before healing superseded pointers.
   for (const [id, item] of byId.entries()) {
     if (decisions.has(id)) continue;
     const cand = candidateById.get(id);
     const vt = cand?.details?.visualTag ?? input.engineInput?.localVisualTags?.[id];
-    if (isHostHighEnergyClaim(cand, item.review, vt) && item.review?.price?.kind && Array.isArray(item.review.price.evidence) && item.review.price.evidence.length) {
+    if ((isHostHighEnergyClaim(cand, item.review, vt) || isRescuableAdvisoryPendingPrice(cand, item.review, vt))
+      && item.review?.price?.kind && Array.isArray(item.review.price.evidence) && item.review.price.evidence.length) {
       const synthesized = {
         id,
         kind: item.review.price.kind,

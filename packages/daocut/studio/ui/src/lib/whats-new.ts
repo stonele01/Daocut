@@ -17,6 +17,40 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.97', date: '2026-11-28', notes: {
+      en: [
+        { kind: 'fixed', text: 'Overlapping window merges now preserve confirmed pricing when only evidence cue lists differ instead of marking real prices pending.' },
+        { kind: 'fixed', text: 'Routine advisory remarks and high-energy host price shouts no longer sideline valid current deals from V12 structure composition.' },
+        { kind: 'improved', text: 'Whole-lecture V12 review can promote mislabeled reference quotes with explicit live launch signals while keeping comparison anchors blocked.' },
+        { kind: 'improved', text: 'Batch analysis adds a zero-plan check for priced items so valid products are never silently left with zero cuts.' },
+      ],
+      'zh-CN': [
+        { kind: 'fixed', text: '修复重叠分窗合并仅因引文下标差异将已确认成交价误降为待核实的问题。' },
+        { kind: 'fixed', text: '修复常规提示性备注及主播高能喊价被误判助播导致的真成交价候选中途流失。' },
+        { kind: 'improved', text: '全局 V12 核对支持结合现货上链接语境纠偏误标参考价，同时严格拦截对比锚点与无价残品。' },
+        { kind: 'improved', text: '新增有价零方案自动巡检，防止带真实成交价的商品漏拼。' },
+      ],
+      ja: [
+        { kind: 'fixed', text: '重複ウィンドウ統合時に根拠キュー番号の差だけで確定価格が保留扱いになる不具合を修正しました。' },
+        { kind: 'fixed', text: '一般的な注記や配信者の高エネルギー価格宣言が誤って除外されないよう改善しました。' },
+        { kind: 'improved', text: '全体文脈の V12 検証で明示的な販売価格発言の補正に対応し、比較参照価格の誤採用は引き続き遮断します。' },
+        { kind: 'improved', text: '成約価格があるのに 0 本のまま残った商品の自動点検を追加しました。' },
+      ],
+      ko: [
+        { kind: 'fixed', text: '중복 구간 병합 시 근거 자막 번호 차이만으로 확정 가격이 보류로 내려가는 문제를 수정했습니다.' },
+        { kind: 'fixed', text: '일반 참고 메모나 진행자의 고에너지 가격 외침이 오인 제외되지 않도록 개선했습니다.' },
+        { kind: 'improved', text: '전체 맥락 V12 검증에서 명확한 판매 개시 발화를 보정하며 비교 기준가는 계속 엄격히 차단합니다.' },
+        { kind: 'improved', text: '실제 성사가가 있는데도 0건으로 남은 상품을 자동으로 점검하는 기능을 추가했습니다.' },
+      ],
+      es: [
+        { kind: 'fixed', text: 'La fusión de ventanas superpuestas conserva los precios confirmados aunque varíen los índices de referencia.' },
+        { kind: 'fixed', text: 'Las notas informativas y los anuncios de precio enérgicos del presentador dejan de quedar descartados como voz auxiliar.' },
+        { kind: 'improved', text: 'La revisión global V12 corrige precios reales etiquetados como referencia manteniendo bloqueados los precios comparativos.' },
+        { kind: 'improved', text: 'Se añade una auditoría automática para detectar productos con precio real que quedaron con cero planes.' },
+      ],
+    },
+  },
+  {
     version: '0.2.96', date: '2026-11-28', notes: {
       en: [
         { kind: 'new', text: 'Shared video exports are archived alongside the live folder so teammates see exported plans immediately and can play or reveal the finished MP4 directly.' },

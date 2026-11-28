@@ -23,6 +23,33 @@ const canOpen = atom => atom.completeSpeech || atom.aiComposition
   ? atom.roles.length > 0 && !atom.roles.includes('purchase')
   : atom.roles.includes('hook');
 
+const PRICE_ANCHOR_BLOCK_RE = /(?:专柜|线下|商场|平时|一直卖|原价|日常价|市场价|别人|外面|外边|同行|夜市|两三百|三四百|新品首发|卖过)/u;
+const LIVE_DEAL_LAUNCH_RE = /(?:上链接|改价|改成|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|破价|只收你?|我卖|到手|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
+const PRICE_FUTURE_UNCERTAIN_RE = /(?:还没想好|恢复正常价格|恢复原价|等会没券)/u;
+const HARD_PENDING_REVIEW_RE = /(?:商品归属不一致|尚不明确|语义不完整|残缺|漏词|听不清|截断|还没想好|恢复正常价格|无关|招商合作)/u;
+
+/** Allow historical pending current-price candidates blocked only by advisory notes or overlap evidence diffs. */
+export function isRescuableAdvisoryPendingPrice(candidate, review, vt) {
+  if (!review || review.status !== 'pending') return false;
+  if (review.subject?.kind === 'other' || review.subject?.kind === 'unknown') return false;
+  if (review.speakerRole === 'offscreen_assistant' && !isHostHighEnergyClaim(candidate, review, vt)) return false;
+  if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
+  if (!Array.isArray(review.roles) || !review.roles.includes('price')) return false;
+  if (!Array.isArray(review.requires) || !review.conditions || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
+  const text = String(candidate?.text ?? '').trim();
+  if (!hasNumericPriceDigit(text) || PRICE_FUTURE_UNCERTAIN_RE.test(text)) return false;
+  const notes = Array.isArray(candidate?.details?.review) ? candidate.details.review : [];
+  if (notes.some(n => typeof n === 'string' && HARD_PENDING_REVIEW_RE.test(n))) return false;
+  if (review.price?.kind === 'current' && Array.isArray(review.price.evidence) && review.price.evidence.length > 0) {
+    return true;
+  }
+  if (review.price?.kind === 'reference' && Array.isArray(review.price.evidence) && review.price.evidence.length > 0
+    && LIVE_DEAL_LAUNCH_RE.test(text) && !PRICE_ANCHOR_BLOCK_RE.test(text)) {
+    return true;
+  }
+  return false;
+}
+
 function prepare(input = {}, { aiComposition = false } = {}) {
   const scope = input.scope ?? {}, issues = [], reviewItems = [];
   const issue = (code, message, candidate, extra = {}) => {
@@ -93,11 +120,12 @@ function prepare(input = {}, { aiComposition = false } = {}) {
     if (input.semanticReview?.version !== undefined && input.semanticReview.version !== 1) issue('SEMANTIC_VERSION_UNSUPPORTED', '语义核对记录版本无法识别，已有原话保留。', candidate);
     const vt = candidate?.details?.visualTag ?? input.localVisualTags?.[candidate.id];
     const rescuedHostClaim = isHostHighEnergyClaim(candidate, review, vt);
+    const rescuedAdvisoryPrice = isRescuableAdvisoryPendingPrice(candidate, review, vt);
     const crossRejectIds = input.crossProductFilter?.rejectIds;
     if (Array.isArray(crossRejectIds) && crossRejectIds.includes(candidate.id)) {
       issue('CROSS_PRODUCT_CALLBACK_REJECT', '交界回马枪问答或搭配道具独立报价，已隔离出当前主品候选池。', candidate);
     }
-    if (!record(review) || !(review.status === 'confirmed' || review.confirmed === true || rescuedHostClaim)) {
+    if (!record(review) || !(review.status === 'confirmed' || review.confirmed === true || rescuedHostClaim || rescuedAdvisoryPrice)) {
       issue('SEMANTICS_UNREVIEWED', '缺少已确认的结构作用、核心卖点、上下文依赖及条件信息；不会自动请求模型。', candidate);
     } else {
       if (!strings(review.roles) || review.roles.some(role => !STRUCTURE_COMPOSITION_ROLES.includes(role))) issue('ROLES_UNREVIEWED', '请核对这段承担的结构作用；购买逼单需明确针对观众购买。', candidate);
@@ -184,10 +212,12 @@ function prepare(input = {}, { aiComposition = false } = {}) {
   // Resolve after all references have been converted, independent of source order.
   atoms.forEach(atom => { atom.neededAsContext = atoms.some(other => other.requires.includes(atom.index)); });
   const materialComplete = validScope && !issues.length;
+  const hasOfferOrPriceFallback = Boolean(aiComposition && input.flexibleClosing
+    && atoms.some(atom => atom.roles.includes('offer') || atom.roles.includes('price')));
   const missing = [
     ['hook', '缺少可独立成立或已补齐段内前文的钩子。'],
     ['core', '缺少已确认核心购买理由的完整卖点话术。'],
-    ['purchase', '缺少面向观众的明确购买逼单话术。'],
+    ...(hasOfferOrPriceFallback ? [] : [['purchase', '缺少面向观众的明确购买逼单话术。']]),
   ].filter(([role]) => !atoms.some(atom => (role === 'hook' ? canOpen(atom) : atom.roles.includes(role)) && (role !== 'core' || atom.coreIds.length)));
   for (const [role, message] of missing) issue(`MISSING_${role.toUpperCase()}`, message);
   for (const item of reviewItems) item.issues = issues.filter(value => value.candidateId === item.candidateId);

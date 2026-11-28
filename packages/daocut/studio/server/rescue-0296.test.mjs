@@ -11,8 +11,11 @@ import { sharedHash } from './shared-analysis.mjs';
 import { inspectLiveFolder } from './shared-live-folder.mjs';
 import { buildScopedLiveCache, isScopedLiveCacheExpansion, validateScopedLiveCache } from './scoped-live-cache.mjs';
 import { isDominantConfirmedProductLecture, needsProductScopeConfirmation } from './structure-plans.mjs';
-import { computeProjectFinalPrices, resolveProductFinalPrice } from './product-final-price.mjs';
-import { canSafelyMoveOrDropClip, healSemanticBreathingBlocks, isHostHighEnergyClaim } from './speech-granularity.mjs';
+import { canPromoteReferenceToCurrent } from './ai-structure-priced.mjs';
+import { computeProjectFinalPrices, findPricedZeroPlanProducts, resolveProductFinalPrice } from './product-final-price.mjs';
+import { canSafelyMoveOrDropClip, classifyCandidateSpeaker, hasNumericPriceDigit, healSemanticBreathingBlocks, isHostHighEnergyClaim } from './speech-granularity.mjs';
+import { isRescuableAdvisoryPendingPrice } from './structure-composition.mjs';
+import { isBlockingReviewNote, mergeCompleteSpeechDuplicate } from './text-structure.mjs';
 import { createTeamExportHistory } from './team-export-history.mjs';
 import { recordPlanExports, summarizeExportHistory } from './structure-export-history.mjs';
 
@@ -637,4 +640,118 @@ test('publishScopedLiveCache and resolveExpansionChain use company-service allow
   assert.equal(restored?.warning, undefined);
   assert.equal(restored?.coverage?.plans, 3);
   assert.equal(restored?.plans?.length, 3);
+});
+
+test('0.2.97 permanent fixes: window merge, advisory notes, host shout unblocking, reference promotion and zero-plan audit', () => {
+  // Bug 1: mergeCompleteSpeechDuplicate keeps confirmed when price/subject kind match even if evidence arrays differ
+  const prevCand = {
+    id: 'w1', text: '素维品牌的，99一直卖99，今天清货59。',
+    details: {
+      review: ['仅依据 ASR；画面、声音和句级边界待核实'],
+      composition: {
+        contract: 'complete-speech-v1', status: 'confirmed',
+        roles: ['hook', 'price'], conditions: {}, requires: [], excludes: [],
+        subject: { kind: 'self', evidence: [0] },
+        price: { kind: 'current', evidence: [0] },
+      },
+    },
+  };
+  const nextSameKind = {
+    id: 'w2', text: prevCand.text,
+    details: {
+      review: ['仅依据 ASR；画面、声音和句级边界待核实'],
+      composition: {
+        contract: 'complete-speech-v1', status: 'confirmed',
+        roles: ['hook', 'price'], conditions: {}, requires: [], excludes: [],
+        subject: { kind: 'self', evidence: [0, 1] },
+        price: { kind: 'current', evidence: [0, 2] },
+      },
+    },
+  };
+  mergeCompleteSpeechDuplicate(prevCand, nextSameKind);
+  assert.equal(prevCand.details.composition.status, 'confirmed');
+  assert.deepEqual(prevCand.details.composition.price.evidence, [0, 2]);
+  assert.deepEqual(prevCand.details.composition.subject.evidence, [0, 1]);
+
+  const conflictRight = structuredClone(nextSameKind);
+  conflictRight.details.composition.price.kind = 'reference';
+  mergeCompleteSpeechDuplicate(prevCand, conflictRight);
+  assert.equal(prevCand.details.composition.status, 'pending');
+
+  // Bug 2: blocking vs advisory review notes & isRescuableAdvisoryPendingPrice
+  assert.equal(isBlockingReviewNote('仅依据 ASR；画面、声音和句级边界待核实'), false);
+  assert.equal(isBlockingReviewNote('‘1000个人’指库存还是名额不明，‘上链接’为现场操作指令'), false);
+  assert.equal(isBlockingReviewNote('‘一个’的具体规格与后文‘六双19.9’的数量关系不明确'), false);
+  assert.equal(isBlockingReviewNote('同一话术在分窗结果中的商品归属不一致'), true);
+  assert.equal(isBlockingReviewNote('cue29中‘固定杯，无’疑似ASR漏词，影响完整语义确认。'), true);
+
+  assert.equal(isRescuableAdvisoryPendingPrice(
+    { text: '素维品牌的，99一直卖99，从来没破过价，包括双十一都是99，今天清货59。', details: { review: ['仅依据 ASR；画面、声音和句级边界待核实', '同一话术在分窗结果中的成交价归属不一致'] } },
+    { status: 'pending', speakerRole: 'host', roles: ['hook', 'price'], requires: [], conditions: {}, subject: { kind: 'self' }, price: { kind: 'current', evidence: [0] } },
+    null,
+  ), true);
+  assert.equal(isRescuableAdvisoryPendingPrice(
+    { text: '一个都要卖39，我们只收你19块9。', details: { review: ['‘一个’的具体规格与后文‘六双19.9’的数量关系不明确'] } },
+    { status: 'pending', speakerRole: 'host', roles: ['price', 'hook'], requires: [], conditions: {}, subject: { kind: 'self' }, price: { kind: 'current', evidence: [0] } },
+    null,
+  ), true);
+  assert.equal(isRescuableAdvisoryPendingPrice(
+    { text: '今天清货59', details: { review: ['这句话说的是哪个商品尚不明确'] } },
+    { status: 'pending', speakerRole: 'host', roles: ['price'], requires: [], conditions: {}, subject: { kind: 'unknown' }, price: { kind: 'current', evidence: [0] } },
+    null,
+  ), false);
+
+  // Bug 3: hasNumericPriceDigit & high-energy host shout unblocking vs assistant/visual reject
+  assert.equal(hasNumericPriceDigit('五十九。'), true);
+  assert.equal(hasNumericPriceDigit('五十八上。五十八。'), true);
+  assert.equal(hasNumericPriceDigit('一块。一块。'), true);
+  assert.equal(hasNumericPriceDigit('一块儿买'), false);
+  for (const shout of ['六双！十九块九。', '五十九。', '一块。一块。', '五十八上。五十八。', '上链接拼手速来，准备三！二！一号链接。']) {
+    assert.equal(isHostHighEnergyClaim(
+      { text: shout },
+      { speakerRole: 'offscreen_assistant', roles: ['price'], requires: [], conditions: {}, subject: { kind: 'self' } },
+      null,
+    ), true, `expected host shout rescue for: ${shout}`);
+    assert.equal(isHostHighEnergyClaim(
+      { text: shout },
+      { speakerRole: 'offscreen_assistant', roles: ['price'], requires: [], conditions: {}, subject: { kind: 'self' } },
+      { visualReject: true, vlmLabel: 'non_host_or_offscreen' },
+    ), false);
+  }
+  assert.equal(isHostHighEnergyClaim(
+    { text: '改好了吗先不上' },
+    { speakerRole: 'offscreen_assistant', roles: ['price'], requires: [], conditions: {}, subject: { kind: 'self' } },
+    null,
+  ), false);
+  const spk = classifyCandidateSpeaker([{ text: '五十九。', startMs: 0, endMs: 800, acousticMismatch: true }], null);
+  assert.equal(spk, null);
+
+  // Bug 4: canPromoteReferenceToCurrent unlocks explicit launch while blocking anchor/generic prices
+  assert.equal(canPromoteReferenceToCurrent({ text: '五十八上。五十八。' }, { evidence: [20] }, [20, 21]), true);
+  assert.equal(canPromoteReferenceToCurrent({ text: '你现在羊毛裤那种薄的都卖129了' }, { evidence: [5] }, [5, 5]), false);
+  assert.equal(canPromoteReferenceToCurrent({ text: '一直的价格都是89块钱' }, { evidence: [3] }, [3, 3]), false);
+
+  // Fix 5: findPricedZeroPlanProducts flags priced zero-plan items accurately
+  const audited = findPricedZeroPlanProducts(
+    {
+      products: [
+        { id: 'p-miss', name: '素维打底衫' },
+        { id: 'p-ok', name: '荔枝裤' },
+        { id: 'p-no-price', name: '驼绒裤（男款）' },
+      ],
+      intervals: [
+        { id: 'i1', productId: 'p-miss' },
+        { id: 'i2', productId: 'p-ok' },
+        { id: 'i3', productId: 'p-no-price' },
+      ],
+      candidates: [],
+    },
+    {
+      'p-miss': { status: 'priced', display: '¥59' },
+      'p-ok': { status: 'priced', display: '¥79.9' },
+      'p-no-price': { status: 'pending', display: '待核价' },
+    },
+    new Map([['p-miss', []], ['p-ok', [{ id: 'pl-1' }]], ['p-no-price', []]]),
+  );
+  assert.deepEqual(audited, [{ productId: 'p-miss', name: '素维打底衫', finalPrice: '¥59', currentPriceCandidateCount: 0 }]);
 });

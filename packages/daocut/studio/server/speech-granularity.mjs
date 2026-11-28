@@ -144,12 +144,20 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
     if (cue?.acousticMismatch === true) acousticMismatchDuration += dur;
   }
   if (totalDuration > 0 && acousticMismatchDuration / totalDuration >= 0.35) {
-    return {
-      speaker: speakerStats?.primarySpeaker ? `${speakerStats.primarySpeaker}_acoustic_mismatch` : 'acoustic_mismatch',
-      isPrimarySpeaker: false,
-      isOffscreenAssistant: true,
-      speakerRole: /** @type {const} */ ('offscreen_assistant'),
-    };
+    const joinedText = lines.map(c => String(c?.text ?? '').trim()).join('');
+    const speakerLabels = lines.map(c => String(c?.speaker ?? c?.additions?.speaker ?? '').trim()).filter(Boolean);
+    const noOtherSpeaker = !speakerStats?.enabled || speakerLabels.every(sp => sp === speakerStats.primarySpeaker);
+    const isHighEnergyHostShout = noOtherSpeaker
+      && HOST_HIGH_ENERGY_CLAIM_RE.test(joinedText)
+      && !OFFSCREEN_EXCLUSION_RE.test(joinedText);
+    if (!isHighEnergyHostShout) {
+      return {
+        speaker: speakerStats?.primarySpeaker ? `${speakerStats.primarySpeaker}_acoustic_mismatch` : 'acoustic_mismatch',
+        isPrimarySpeaker: false,
+        isOffscreenAssistant: true,
+        speakerRole: /** @type {const} */ ('offscreen_assistant'),
+      };
+    }
   }
   if (!speakerStats?.enabled) return null;
   /** @type {Map<string, number>} */
@@ -1063,7 +1071,10 @@ export function hasNumericPriceDigit(text) {
   if (/(?:\d+(?:\.\d{1,2})?\s*(?:块钱?|元|米)|(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|降价|收你|都要?|得|值|亏)\s*(?:个|到|是|才)?\s*\d+(?:\.\d{1,2})?)/u.test(cleaned)) {
     return true;
   }
-  if (/(?:(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|得)\s*(?:个|到|是)?\s*(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二三四五六七八九]?十[一二三四五六七八九]?)|(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二三四五六七八九]?十[一二三四五六七八九]?)\s*(?:块钱?|元|米))/u.test(cleaned)) {
+  if (/(?:(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|得)\s*(?:个|到|是)?\s*(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?)|(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?)(?:\s*(?:块钱?|元|米|块[零一二三四五六七八九\d]?|[上清](?=$|[\s，,。！？!?]))|(?=$|[，,。！？!?])))/u.test(cleaned)) {
+    return true;
+  }
+  if (/^(?:一块(?:[，,。！？!\s]|$))+$/u.test(cleaned.trim())) {
     return true;
   }
   return /(?:^|[^\d.])(?:\d{1,4}\.\d{1,2}|\d{2,4})(?=$|[^\d.])/u.test(cleaned);
@@ -1466,9 +1477,9 @@ export function mergeAdjacentCleanClips(clips, {
 
 export const SELF_CORRECTION_RE = /^(?:哎呀|哎哟|不对|啊不对|不是的?|说错话?了|讲错了|喊错了|口误)/u;
 
-const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|老板|扣个[1一]|换好?电池|拿个?样板|杂音)/u;
-const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改[零一二两三四五六七八九十百\d]|清货|清仓|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍))/u;
-const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍)/u;
+const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|老板|扣个[1一]|换好?电池|拿个?样板|杂音|找我们啊)/u;
+const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|只收你|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍)|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*(?:上|清)(?:$|[\s，,。！？!?])|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$)))/u;
+const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍|改价\s*(?:\d|[零一二两三四五六七八九十百])|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$))|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
 const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但是|但|不过|而是|要不然|否则|然后|同时|另外|还有|以及|它这个|这也是为什么|正因为|那这样的话)/u;
 
 /**

@@ -356,7 +356,7 @@ export function textStructureWindows({ sourceId, productId, intervalId, cues, ra
   return windows;
 }
 
-function mergeCompleteSpeechDuplicate(previous, candidate) {
+export function mergeCompleteSpeechDuplicate(previous, candidate) {
   const left = previous.details?.composition, right = candidate.details?.composition;
   const leftCompact = left?.contract === COMPLETE_SPEECH_SCHEMA, rightCompact = right?.contract === COMPLETE_SPEECH_SCHEMA;
   if (!leftCompact && !rightCompact) return; // Keep legacy reuse unchanged.
@@ -365,15 +365,38 @@ function mergeCompleteSpeechDuplicate(previous, candidate) {
     if (Object.hasOwn(conditions, key) && conditions[key] !== value) problems.push(`条件 ${key} 在分窗结果中冲突（${JSON.stringify(conditions[key])} / ${JSON.stringify(value)}）`);
     else conditions[key] = value;
   }
-  if (JSON.stringify(left?.subject) !== JSON.stringify(right?.subject)) problems.push('同一话术在分窗结果中的商品归属不一致');
-  if (JSON.stringify(left?.price) !== JSON.stringify(right?.price)) problems.push('同一话术在分窗结果中的成交价归属不一致');
+  const leftSubjectKind = left?.subject?.kind ?? null;
+  const rightSubjectKind = right?.subject?.kind ?? null;
+  if (leftSubjectKind !== rightSubjectKind) problems.push('同一话术在分窗结果中的商品归属不一致');
+  const leftPriceKind = left?.price?.kind ?? null;
+  const rightPriceKind = right?.price?.kind ?? null;
+  if (leftPriceKind !== rightPriceKind) problems.push('同一话术在分窗结果中的成交价归属不一致');
   if (!leftCompact || !rightCompact) problems.push('同一范围的分窗结果完整性标记不一致，请核对后使用');
+  const baseComp = structuredClone(leftCompact ? left : right);
+  if (leftSubjectKind && leftSubjectKind === rightSubjectKind) {
+    const mergedSubjectEv = [...new Set([...(left?.subject?.evidence ?? []), ...(right?.subject?.evidence ?? [])])].sort((a, b) => a - b);
+    const mergedCtxEv = [...new Set([...(left?.subject?.contextEvidence ?? []), ...(right?.subject?.contextEvidence ?? [])])].sort((a, b) => a - b);
+    baseComp.subject = {
+      kind: leftSubjectKind,
+      evidence: mergedSubjectEv,
+      ...(mergedCtxEv.length ? { contextEvidence: mergedCtxEv } : {}),
+    };
+  }
+  if (leftPriceKind && leftPriceKind === rightPriceKind) {
+    const mergedPriceEv = [...new Set([...(left?.price?.evidence ?? []), ...(right?.price?.evidence ?? [])])].sort((a, b) => a - b);
+    baseComp.price = {
+      kind: leftPriceKind,
+      evidence: mergedPriceEv,
+    };
+  }
+  const mergedReview = [...new Set([...(previous.details?.review ?? []), ...(candidate.details?.review ?? []), ...problems])];
+  const blocking = mergedReview.filter(isBlockingReviewNote);
   previous.details = { ...previous.details,
-    review: [...new Set([...(previous.details?.review ?? []), ...(candidate.details?.review ?? []), ...problems])],
-    composition: { ...(leftCompact ? left : right), conditions,
+    review: mergedReview,
+    composition: { ...baseComp, conditions,
       ...((left?.openingPolicy ?? right?.openingPolicy) ? { openingPolicy: left?.openingPolicy ?? right?.openingPolicy } : {}),
       ...((left?.opening ?? right?.opening) ? { opening: structuredClone(left?.opening ?? right?.opening) } : {}),
-      status: !problems.length && left?.status === 'confirmed' && right?.status === 'confirmed' ? 'confirmed' : 'pending' } };
+      status: !problems.length && !blocking.length && left?.status === 'confirmed' && right?.status === 'confirmed' ? 'confirmed' : 'pending' } };
 }
 
 export const DEFAULT_TEXT_WINDOW_CONCURRENCY = 4;
@@ -464,6 +487,14 @@ export function combineTextStructureWindows({ outputs, sourceId, intervalId, cue
   return { ...(completeSpeech ? { schema: COMPLETE_SPEECH_SCHEMA } : {}), ...(partialRecovery ? { partialRecovery: true } : {}), candidates, coverage: [{ sourceId, intervalId, asrRanges: cues.map(cue => [cue.startMs, cue.endMs]), audioRanges: [], videoRanges: [] }], issues: [...new Set(outputs.flatMap(output => output.issues))], version };
 }
 
+const ADVISORY_REVIEW_NOTE_RE = /(?:仅依据\s*ASR|未检查原音及画面|库存还是名额|现场操作指令|数量关系不明确|依存前文|对比基准)/u;
+
+/** Distinguish blocking semantic/speaker defects from routine advisory remarks. */
+export function isBlockingReviewNote(note) {
+  if (typeof note !== 'string' || !note.trim()) return false;
+  return !ADVISORY_REVIEW_NOTE_RE.test(note);
+}
+
 const roleForTag = { 钩子: 'hook', 故事: 'story', 痛点: 'pain', 卖点: 'core', 产品介绍: 'intro', 产品演示: 'display', 价格机制: 'price', 福利机制: 'offer', 价格锚点: 'offer', 信任背书: 'trust', 行动指令: 'purchase', 逼单: 'purchase' };
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string');
@@ -498,6 +529,7 @@ function completeSpeechDetails(item, tags, lines, openingPolicy, subjectRequired
   const cutEndMs = extras?.overrideEndMs ?? Math.max(...lines.map(c => c.endMs));
   const identity = createHash('sha256').update(JSON.stringify([cutStartMs, cutEndMs, quoteText])).digest('hex').slice(0, 24);
   const allReview = [...review, ...subjectReview, ...speakerReview];
+  const blockingReview = allReview.filter(isBlockingReviewNote);
   const mappedSubjectEvidence = subject
     ? [...new Set(subject.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue)
     : [];
@@ -505,7 +537,7 @@ function completeSpeechDetails(item, tags, lines, openingPolicy, subjectRequired
     ? [...new Set(price.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue)
     : [];
   return { subtypes: [], reason: '完整话术范围', evidence: ['ASR'], context: '', repetition: '', review: allReview,
-    composition: { contract: COMPLETE_SPEECH_SCHEMA, status: allReview.length ? 'pending' : 'confirmed', roles,
+    composition: { contract: COMPLETE_SPEECH_SCHEMA, status: blockingReview.length ? 'pending' : 'confirmed', roles,
       ...(subject ? { subject: { kind: subject.kind, evidence: mappedSubjectEvidence,
         ...(context && subject.evidence.some(cue => cue < item.firstCue || cue > item.lastCue) ? { contextEvidence: [...new Set(subject.evidence)].filter(cue => cue < item.firstCue || cue > item.lastCue).map(cue => cue + context.offset) } : {}) } } : {}),
       ...(price ? { price: { kind: price.kind, evidence: mappedPriceEvidence } } : {}),
