@@ -60,12 +60,12 @@ function parseSpokenAmountToken(raw) {
 }
 
 const ANCHOR_CLAUSE_RE = /(?:专柜|线下|商场|平时|一直卖|一直的价格|从来没破|双十一|原价|日常价|市场价|外边|外面|别人|同行|人家卖|某音|对面平台|超市|夜市|楼下|恢复正常价格)/u;
-const DEAL_MARKER_RE = /(?:改成|改价|改(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|清货|清仓|破价|只要|到手|合共|我卖|成交价|卖你|收你|补贴后?)/gu;
+const DEAL_MARKER_RE = /(?:改成|改价|改了?(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|清货|清仓|破价|只要|到手|合共|我卖|成交价|卖你|收你|补贴后)/gu;
 const CHALLENGE_COMPARE_RE = /(?:谁能做到|别人都做不到|随便比|外面都买不到|外边都买不到)/u;
 const NON_CURRENCY_TOKEN_RE = /(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百]+)\s*(?:多|几|单|件|条|袋|包|瓶|盒|套|双|个人|人|公分|厘米|毫米|cm|mm|米|码|斤|公斤|kg|克|g|毫升|ml|%|折|号链接|号|天|年|倍|毫安|W|瓦)/giu;
 const STOCK_PREFIX_TOKEN_RE = /(?:再加|加|再上|上|再贴|限|一共|共|约|大概|好几)\s*(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百]+)/giu;
 const DATE_ACTIVITY_RE = /9\.9\s*新品首发|双十[一二]/gu;
-const AMOUNT_TOKEN_RE = /(?:[零〇一二两三四五六七八九十百\d]+\s*[块元]\s*[零〇一二两三四五六七八九\d]|(?:\d+(?:\.\d{1,2})?|[一二两三四五六七八九]?十[一二两三四五六七八九]?|[一二两三四五六七八九]百(?:零?[一二两三四五六七八九十]*)?)(?:\s*(?:块钱|块|元))?)/gu;
+const AMOUNT_TOKEN_RE = /(?:[零〇一二两三四五六七八九十百\d]+\s*[块元]\s*[零〇一二两三四五六七八九\d]|(?:\d+(?:\.\d{1,2})?|[一二两三四五六七八九]?十[一二两三四五六七八九]?|[一二两三四五六七八九]百(?:零?[一二两三四五六七八九十]*)?|[一二三四五六七八九][零〇一二三四五六七八九]{1,2}(?![十百\d]))(?:\s*(?:块钱|块|元))?)/gu;
 
 function cleanNonCurrencyTokens(clause) {
   return String(clause ?? '')
@@ -86,6 +86,11 @@ function extractAmountsFromClause(clause) {
   return out;
 }
 
+const UNIT_BREAKDOWN_RE = /(?:划到|折合|折算|算下来|平均|合下来|均价|相当于)\s*(?:一|每)?\s*(?:片|条|件|袋|包|盒|瓶|支|双|个|克|斤|次)/u;
+const MULTI_PACK_COUNT_RE = /(?:\d+|[二两三四五六七八九十百]+)\s*(?:双|片|条|件|袋|包|盒|瓶|支|个)/u;
+const SINGLE_UNIT_HEAD_RE = /^一\s*(?:双|片|条|件|袋|包|盒|瓶|支|个)/u;
+const SUBTRACTION_PRICE_RE = /(\d+(?:\.\d{1,2})?)\s*(?:块|元)?\s*(?:立减|直降|再减|减)\s*(\d+(?:\.\d{1,2})?)\s*(?:块钱|块|元)?(?!\s*(?:个|件|条|片|单|人|%))/u;
+
 /**
  * Extract the current spoken deal price from a live-stream utterance.
  * Strips anchor/comparison clauses and non-currency counts; takes the last change in a price-change chain.
@@ -95,23 +100,34 @@ export function extractCurrentPriceAmount(text) {
   if (!source) return null;
   const clauses = source.split(/[，,。！？!?；;]+/u).map(s => s.trim()).filter(Boolean);
   const candidates = [];
+  let sawMultiPackOffer = false;
   for (const clause of clauses) {
-    if (CHALLENGE_COMPARE_RE.test(clause) && !/(?:改价|改成|清货|清仓|破价|合共|我卖)/u.test(clause)) continue;
+    if (UNIT_BREAKDOWN_RE.test(clause)) continue;
+    if (candidates.length && sawMultiPackOffer && SINGLE_UNIT_HEAD_RE.test(clause)) continue;
+    if (CHALLENGE_COMPARE_RE.test(clause) && !/(?:改价|改成|改了|清货|清仓|破价|合共|我卖)/u.test(clause)) continue;
     DEAL_MARKER_RE.lastIndex = 0;
     const markers = [...clause.matchAll(DEAL_MARKER_RE)];
     if (ANCHOR_CLAUSE_RE.test(clause) && !markers.length) continue;
+    const sub = SUBTRACTION_PRICE_RE.exec(clause);
+    if (sub && Number(sub[1]) > Number(sub[2]) && Number(sub[2]) > 0) {
+      candidates.push(Number((Number(sub[1]) - Number(sub[2])).toFixed(2)));
+      if (MULTI_PACK_COUNT_RE.test(clause)) sawMultiPackOffer = true;
+      continue;
+    }
     if (markers.length) {
       const last = markers.at(-1);
       const tail = clause.slice(last.index + last[0].length);
       const after = extractAmountsFromClause(tail);
       if (after.length) {
         candidates.push(after[0].amount);
+        if (MULTI_PACK_COUNT_RE.test(clause)) sawMultiPackOffer = true;
         continue;
       }
     }
     const inClause = extractAmountsFromClause(clause);
     if (inClause.length && !ANCHOR_CLAUSE_RE.test(clause)) {
       candidates.push(inClause.at(-1).amount);
+      if (MULTI_PACK_COUNT_RE.test(clause)) sawMultiPackOffer = true;
     }
   }
   if (candidates.length) return candidates.at(-1);
@@ -123,8 +139,8 @@ export function formatFinalPrice(amount) {
   return Number.isInteger(rounded) ? `¥${rounded}` : `¥${rounded}`;
 }
 
-const STRONG_CHANGE_RE = /(?:改价|改成|改(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|清货|清仓|破价|补贴|合共|立减)/u;
-const EXPLICIT_DEAL_IN_SCOPED_RE = /(?:今天.*?(?:只要|清货|清仓|到手)|改价|改成|改(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|合共.*?(?:\d|[一二三四五六七八九十]))/u;
+const STRONG_CHANGE_RE = /(?:改价|改成|改了?(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|清货|清仓|破价|补贴|合共|立减)/u;
+const EXPLICIT_DEAL_IN_SCOPED_RE = /(?:今天.*?(?:只要|清货|清仓|到手)|改价|改成|改了?(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|合共.*?(?:\d|[一二三四五六七八九十]))/u;
 
 /**
  * Resolve ONLY the single final deal price for one product.
@@ -292,9 +308,10 @@ export async function computeProjectFinalPrices(root, analysis) {
     for (const file of sFiles) {
       if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
       const rec = await readJsonSafe(join(scopedDir, file));
-      const payload = rec?.payload;
-      if (!payload || !Array.isArray(payload.plans) || !Array.isArray(rec.mapping)) continue;
-      const portableToLocal = new Map(rec.mapping);
+      const active = rec?.next ?? rec;
+      const payload = active?.payload;
+      if (!payload || !Array.isArray(payload.plans) || !Array.isArray(active.mapping)) continue;
+      const portableToLocal = new Map(active.mapping);
       for (const plan of payload.plans) {
         const localPid = portableToLocal.get(plan.productId);
         if (!localPid) continue;

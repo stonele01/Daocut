@@ -11,7 +11,7 @@ import { sharedHash } from './shared-analysis.mjs';
 import { inspectLiveFolder } from './shared-live-folder.mjs';
 import { buildScopedLiveCache, isScopedLiveCacheExpansion, validateScopedLiveCache } from './scoped-live-cache.mjs';
 import { isDominantConfirmedProductLecture, needsProductScopeConfirmation } from './structure-plans.mjs';
-import { resolveProductFinalPrice } from './product-final-price.mjs';
+import { computeProjectFinalPrices, resolveProductFinalPrice } from './product-final-price.mjs';
 import { canSafelyMoveOrDropClip, healSemanticBreathingBlocks, isHostHighEnergyClaim } from './speech-granularity.mjs';
 import { createTeamExportHistory } from './team-export-history.mjs';
 import { recordPlanExports, summarizeExportHistory } from './structure-export-history.mjs';
@@ -162,6 +162,83 @@ test('resolveProductFinalPrice extracts single current final deal price only and
   });
   assert.equal(pending.status, 'pending');
   assert.equal(pending.display, '待核价');
+
+  // Subtraction ("179减20" -> 159), per-unit breakdown guard ("一百五十八...划到一片9块钱" -> 158, "29块钱10双，一双羊毛袜两块九" -> 29), and "改了99 / 九九也送腰带"
+  const sub = resolveProductFinalPrice({
+    productId: 'p-sub',
+    candidates: [
+      { id: 'sub1', productId: 'p-sub', text: '每一个人179减20有运费险。', startMs: 0, endMs: 3000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [0] } } } },
+    ],
+  });
+  assert.equal(sub.display, '¥159');
+
+  const mask = resolveProductFinalPrice({
+    productId: 'p-mask',
+    candidates: [
+      { id: 'm1', productId: 'p-mask', text: '一百五十八。一五八，而且不是给你发一盒，是给你发三盒，一共17片。', startMs: 0, endMs: 4000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [0] } } } },
+      { id: 'm2', productId: 'p-mask', text: '划到一片9块钱。', startMs: 4100, endMs: 6000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [1] } } } },
+    ],
+  });
+  assert.equal(mask.display, '¥158');
+
+  const socks = resolveProductFinalPrice({
+    productId: 'p-socks',
+    candidates: [
+      { id: 'sk1', productId: 'p-socks', text: '直接改价格，29块钱10双，一双羊毛袜两块九，纯发福利。', startMs: 0, endMs: 4000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [0] } } } },
+    ],
+  });
+  assert.equal(socks.display, '¥29');
+
+  const standaloneSingle = resolveProductFinalPrice({
+    productId: 'p-single',
+    candidates: [
+      { id: 'sg1', productId: 'p-single', text: '一件只要59。', startMs: 0, endMs: 3000, details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [0] } } } },
+    ],
+  });
+  assert.equal(standaloneSingle.display, '¥59');
+
+  const changed = resolveProductFinalPrice({
+    productId: 'p-changed',
+    candidates: [
+      { id: 'ch1', productId: 'p-changed', origin: 'shared-scoped-live', tags: ['价格机制'], text: '我今天改了99，九九也送腰带。', startMs: 0, endMs: 4000 },
+    ],
+  });
+  assert.equal(changed.display, '¥99');
+});
+
+test('computeProjectFinalPrices reads scoped-live-cache { next, previous } envelope', async t => {
+  const base = makeTempBase();
+  await mkdir(base, { recursive: true });
+  const root = await mkdtemp(join(base, 'fp-next-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.film', 'scoped-live-cache'), { recursive: true });
+
+  const localPid = 'scoped-123-p-1';
+  const localCid = 'scoped-123-c-1';
+  const analysis = {
+    version: 1,
+    sources: [{ id: 'src-1', assetPath: 'assets/live.mp4', durationMs: 30000 }],
+    products: [{ id: localPid, name: '双头快充线', sourceIds: ['src-1'] }],
+    intervals: [{ id: 'i-loc', productId: localPid, sourceId: 'src-1', startMs: 0, endMs: 25000 }],
+    candidates: [{ id: localCid, productId: localPid, intervalId: 'i-loc', sourceId: 'src-1', origin: 'shared-scoped-live', version: 'text-structure-v2', startMs: 1000, endMs: 5000, text: '二十八块八还有线的。', tags: ['价格机制'], cueRange: [0, 0] }],
+  };
+  await writeFile(join(root, '.film', 'scoped-live-cache', `${'b'.repeat(64)}.json`), JSON.stringify({
+    next: {
+      payload: {
+        plans: [{
+          productId: 'p-1',
+          priceReview: [{ id: 'c-1', kind: 'current', replacedBy: [], evidence: [0] }],
+        }],
+      },
+      mapping: [['p-1', localPid], ['c-1', localCid]],
+      checksum: '0'.repeat(64),
+    },
+    previous: null,
+  }));
+
+  const finalPrices = await computeProjectFinalPrices(root, analysis);
+  assert.equal(finalPrices[localPid]?.status, 'priced');
+  assert.equal(finalPrices[localPid]?.display, '¥28.8');
 });
 
 test('V12 self-heal fixes intro-after-intro-core, reference anchor, mid-offer specs, mouth-slips, trailing because, 1.2s blocks, dedup and superseded pointers without breaking hard lines', () => {
