@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { ANALYZE_SPEECH_PROMPT, PREVIOUS_V4_ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
+import { ANALYZE_SPEECH_PROMPT, PREVIOUS_V5_ANALYZE_SPEECH_PROMPT, PREVIOUS_V4_ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
 import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasDanglingTrailingConjunction, hasExplicitPriceSignal, hasExplicitPurchaseSignal, hasTrailingStutterClause, isEmbeddedUrgentCtaClause, isFillerText, isHeadlessNumericQuote, isLiveInteractionPurchaseFiller, isOffscreenAssistantCue, isPriceComparisonText, isPriceQuestionOrAnchorText, isSoftAudienceRecommendation, isStandaloneBackchannelClause, isUrgentHostClosingCta, MAX_COMPOUND_CLAUSE_CUT_MS, MIN_CUT_DURATION_MS, refineCandidateWithWords, trimFillerBoundaryCues } from './speech-granularity.mjs';
 
+export const PREVIOUS_V5_TEXT_STRUCTURE_PROMPT = PREVIOUS_V5_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_V4_TEXT_STRUCTURE_PROMPT = PREVIOUS_V4_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT = PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT = PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT;
@@ -567,9 +568,9 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
   const applyFillerTrim = completeSpeech && prompt === TEXT_STRUCTURE_PROMPT;
   const speakerStats = providedSpeakerStats ?? analyzeSpeakers(cues);
   const baselineCues = providedBaselineCues ?? cues;
-  const openingPolicy = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt) ? TEXT_OPENING_POLICY : undefined;
-  const subjectRequired = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt);
-  const windowContext = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT].includes(prompt) ? { count: cues.length, offset: cueIndexOffset } : null;
+  const openingPolicy = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt) ? TEXT_OPENING_POLICY : undefined;
+  const subjectRequired = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT].includes(prompt);
+  const windowContext = [TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT].includes(prompt) ? { count: cues.length, offset: cueIndexOffset } : null;
   const isAssistantCue = cue => isOffscreenAssistantCue(cue, speakerStats);
   const rawCandidates = response.candidates.flatMap((item, candidateIndex) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');

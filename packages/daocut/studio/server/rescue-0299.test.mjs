@@ -6,8 +6,10 @@ import { AI_STRUCTURE_VERSION, validateAiStructureResponse } from './ai-structur
 import { inspectAiOrderInput, isSuspenseOrAnchorContrastHook } from './ai-structure-order.mjs';
 import { flexibleInput, isEligibleNoPriceSeedingLecture } from './ai-structure-priced.mjs';
 import { classifyLocalRgbVisual } from './lightweight-visual-tags.mjs';
+import { createLiveAnalysis } from './live-analysis.mjs';
 import { writeProductAnalysis } from './product-analysis.mjs';
 import { isNonSellingPointCareOrSchedule } from './speech-granularity.mjs';
+import { PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_PROMPT } from './text-structure.mjs';
 import { createWholeLivePipeline } from './whole-live-pipeline.mjs';
 
 const RGB_W = 256;
@@ -273,6 +275,8 @@ test('0.2.99 #5: whole-live mode=reset preserves .film/product-transcripts and p
   await mkdir(join(root, '.film', 'live-analysis'), { recursive: true });
   await writeFile(join(root, '.film', 'product-transcripts', 'prod-1.json'), JSON.stringify({ text: 'cached asr' }));
   await writeFile(join(root, '.film', 'live-analysis', 'old.json'), JSON.stringify({ stale: true }));
+  await mkdir(join(root, 'assets'), { recursive: true });
+  await writeFile(join(root, 'assets', 'live.mp4'), 'synthetic-video');
   await writeProductAnalysis(root, {
     version: 1,
     sources: [{ id: 'src-1', assetPath: 'assets/live.mp4', durationMs: 60000 }],
@@ -294,7 +298,9 @@ test('0.2.99 #5: whole-live mode=reset preserves .film/product-transcripts and p
         if (plan.req.action === 'discovery') {
           discoverCalls += 1;
           discoveryDone = true;
-          await writeProductAnalysis(root, {
+          await mkdir(join(root, 'assets'), { recursive: true });
+  await writeFile(join(root, 'assets', 'live.mp4'), 'synthetic-video');
+  await writeProductAnalysis(root, {
             version: 1,
             sources: [{ id: 'src-1', assetPath: 'assets/live.mp4', durationMs: 60000 }],
             products: [{ id: 'prod-1', name: '测试品', sourceIds: ['src-1'] }],
@@ -331,4 +337,73 @@ test('0.2.99 #5: whole-live mode=reset preserves .film/product-transcripts and p
   assert.equal((await pipeline.status(root)).totalProducts, 1);
   const cachedAsr = JSON.parse(await readFile(join(root, '.film', 'product-transcripts', 'prod-1.json'), 'utf8'));
   assert.equal(cachedAsr.text, 'cached asr');
+});
+
+test('0.2.99 #6: preserves 0.2.98 02-prompt compatibility via PREVIOUS_V5_* so existing 02 caches stay complete and non-stale', async t => {
+  assert.notEqual(PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_PROMPT);
+  await mkdir(makeTempBase(), { recursive: true });
+  const root = await mkdtemp(join(makeTempBase(), 'v5-compat-'));
+  const oldStudio = process.env.DAOCUT_STUDIO_HOME;
+  const oldShared = process.env.DAOCUT_SHARED_HOME;
+  process.env.DAOCUT_STUDIO_HOME = join(root, 'studio');
+  process.env.DAOCUT_SHARED_HOME = join(root, 'studio');
+  t.after(async () => {
+    if (oldStudio === undefined) delete process.env.DAOCUT_STUDIO_HOME;
+    else process.env.DAOCUT_STUDIO_HOME = oldStudio;
+    if (oldShared === undefined) delete process.env.DAOCUT_SHARED_HOME;
+    else process.env.DAOCUT_SHARED_HOME = oldShared;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await mkdir(join(root, 'assets'), { recursive: true });
+  await writeFile(join(root, 'assets', 'live.mp4'), 'synthetic-video');
+  await writeProductAnalysis(root, {
+    version: 1,
+    sources: [{ id: 'src-1', assetPath: 'assets/live.mp4', durationMs: 30000 }],
+    products: [{ id: 'prod-1', name: '微喇加绒裤', sourceIds: ['src-1'] }],
+    intervals: [{ id: 'int-1', productId: 'prod-1', sourceId: 'src-1', startMs: 0, endMs: 30000, scopeStatus: 'confirmed' }],
+    candidates: [],
+    discoveryApplied: [{ sourceId: 'src-1', runId: 'run-0' }],
+  }, async () => ({ duration: 30 }));
+
+  const modelIdentity = { provider: 'deepseek', model: 'deepseek-flash', endpoint: 'https://api.deepseek.com/responses', maxOutputTokens: 65536, reasoningEffort: 'high', outputFormat: 'json_object' };
+  const transcript = {
+    cues: [
+      { startMs: 0, endMs: 12000, text: '这条加绒裤高腰显瘦不臃肿。' },
+      { startMs: 12500, endMs: 25000, text: '今天只要59块钱，一号链接抓紧时间拍！' },
+    ],
+    words: [
+      { text: '这条', startMs: 0, endMs: 500 },
+      { text: '今天', startMs: 12500, endMs: 13000 },
+    ],
+  };
+  const readTranscript = async () => ({ ...transcript, cached: true });
+  const probeSource = async () => ({ duration: 30 });
+
+  const legacyLive = createLiveAnalysis({
+    structurePrompt: PREVIOUS_V5_TEXT_STRUCTURE_PROMPT,
+    modelIdentity,
+    readTranscript,
+    probeSource,
+    modelClient: async () => ({
+      schema: 'complete-speech-v1',
+      candidates: [
+        { firstCue: 0, lastCue: 0, tags: ['钩子', '卖点'], subject: { kind: 'self', evidence: [0] }, opening: { group: '显瘦开场', followup: '讲价格' } },
+        { firstCue: 1, lastCue: 1, tags: ['价格机制', '行动指令'], subject: { kind: 'self', evidence: [1] }, price: { kind: 'current', evidence: [1] } },
+      ],
+      issues: [],
+    }),
+  });
+  await legacyLive.startAnalysis(root, { sourceId: 'src-1', intervalId: 'int-1', productId: 'prod-1', startMs: 0, endMs: 30000, lectureOnly: true });
+  await legacyLive.wait(root, 'src-1', 'prod-1', 'int-1');
+
+  const currentLive = createLiveAnalysis({
+    modelIdentity,
+    readTranscript,
+    probeSource,
+    modelClient: async () => { throw new Error('must not re-run 02 model'); },
+  });
+  const viewed = await currentLive.view(root, 'src-1', 'int-1', 'prod-1', { startMs: 0, endMs: 30000, lectureOnly: true });
+  assert.equal(viewed.analysis.status, 'complete', JSON.stringify(viewed.analysis));
+  assert.equal(viewed.analysis.stale, false);
 });
