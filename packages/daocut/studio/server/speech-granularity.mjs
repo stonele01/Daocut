@@ -1479,6 +1479,23 @@ export function mergeAdjacentCleanClips(clips, {
 
 export const SELF_CORRECTION_RE = /^(?:(?:哎呀|哎哟)[，,！!、\s]*(?:说错话?了|讲错了|喊错了|搞错了|报错了|口误|不对|不是的?)|不对|啊不对|不是的?(?:[，,]|发|是)|说错话?了|讲错了|喊错了|搞错了|报错了|口误)/u;
 
+const POSITIVE_WASH_CLAIM_RE = /(?:机洗不(?:会|带)?变形|机洗不(?:会|易)?掉|正常机洗|可以机洗|放心机洗|羊毛洗的功能是可以机洗)/u;
+const NEGATIVE_CARE_LIMIT_RE = /(?:(?:这?个价格)?不(?:能|可|可以|要|准)机洗|禁止机洗|不能水洗|必须(?:得)?干洗|只能干洗|水温别超|不能暴晒|易缩水)/u;
+const OFF_TOPIC_SCHEDULE_RE = /(?:^我们那个不是棉裤[，,。！!\s]*明天来|(?:^|[，,])明天来[啊呀哦]?[，,。！!\s]*$|明天给你上|下场给你上|把.*(?:链接|这个).*删掉)/u;
+
+/**
+ * Identify care-restriction warnings ("不能机洗") or off-topic chat schedule lines ("明天来")
+ * that must never be promoted into core selling points.
+ * @param {string | undefined | null} text
+ */
+export function isNonSellingPointCareOrSchedule(text) {
+  const s = String(text ?? '').trim();
+  if (!s) return false;
+  if (OFF_TOPIC_SCHEDULE_RE.test(s)) return true;
+  if (NEGATIVE_CARE_LIMIT_RE.test(s) && !POSITIVE_WASH_CLAIM_RE.test(s)) return true;
+  return false;
+}
+
 const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|改好了没|老板|扣个?[1一]|打个?[1一]|换好?电池|拿个?样板|拿一?下(?:样品|链接)|杂音|找我们啊|好了[，,]?过款了|多少米[？?]?$)/u;
 const OFFSCREEN_REVIEW_NOTE_RE = /助播\/场控插话|offscreen_assistant/u;
 const ADVISORY_NOTE_SELF_RE = /(?:仅依据\s*ASR|未检查原音及画面|库存还是名额|现场操作指令|数量关系不明确|依存前文|对比基准)/u;

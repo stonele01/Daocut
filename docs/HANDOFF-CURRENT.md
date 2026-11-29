@@ -1,5 +1,23 @@
 # Daocut 当前交接
 
+## 2026-11-29 0.2.99 质量门控、悬念钩子承接、无报价纯种草与整场复用 ASR 升级
+
+分支 `feat/whole-live-pipeline-0.2.91`，基于 `e99c151`，版本升至 `0.2.99`（覆盖 `packages/daocut/package.json`、`apps/desktop/package.json` 及五语种 `studio/ui/src/lib/whats-new.ts`）。按用户要求在现有提示词与流程上做最小外科手术式升级，严格避免重跑已确认 ASR / 不产生额外外部计费请求与未授权发布。
+
+- **6 项核心升级内容**：
+  1. **02 脏卖点拦截（`prompts/02-analyze-speech-curated.txt` / `speech-granularity.mjs` / `ai-structure-order.mjs`）**：新增 `isNonSellingPointCareOrSchedule` 与 `AI_ORDER_NON_SELLING_POINT`，严格屏蔽“不能机洗 / 必须干洗 / 水温别超25度”等负面洗护警示以及“明天来 / 明天给你上 / 删链接”等场次排期预告被误标为 `卖点`（`core`）；同时放行“机洗不变形 / 机洗不会掉”等正向耐洗卖点。
+  2. **前倾凑近镜头误判低头修复（`lightweight-visual-tags.mjs`）**：微调 `VLM_COLLAGE_SYSTEM_PROMPT` 第 4 条（区分正视互动/手势前倾与低头玩手机/不看镜头），并在本地 RGB 兜底 `classifyLocalRgbVisual` 新增 `wideUpperSkin`（`x: 0.08..0.92, y: 0.12..0.58`）判断，解决如 `011 一码通内衣` 前倾手势交互被顶部窄框肤色占比过低误标为 `head_down_reject` 的问题，同时保留全暗无正脸画面的 `head_down_reject` 拦截。
+  3. **悬念/价格对比钩子第 2 刀即时承接 vs 独立钩子共存（`prompts/03-compose-structure-v12.txt` / `ai-structure-order.mjs` / `ai-structure-priced.mjs`）**：导出 `isSuspenseOrAnchorContrastHook`，允许第 1 刀抛出铺垫/参考价悬念（如保温杯“我前两天刚买了一个这种口袋杯，花我135。”）在 `clips[1]`（第 2 刀）紧跟真实报价/福利揭晓而不触发 `AI_MISPLACED_OFFER_OR_PRICE`，并给予 `hookImmediateReveal`（`+25` 排序加分）；同时对自带闭环高冲击力的独立钩子（如 `007` “你卖这个裤子卖39，我生意还干不？”）保持原自由顺排能力。
+  4. **无报价·纯种草版结构模式（`prompts/03-compose-structure-v12.txt` / `ai-structure-priced.mjs` / `structure-workspace.ts` / `StructureWorkspace.tsx`）**：导出 `isEligibleNoPriceSeedingLecture`，仅在整场上下文无 `current`/`future` 成交价、讲解时长 `>= 60s`、至少 2 个合格卖点且不含下播/待定破价试探词时开放无价种草成片（`noPriceSeeding: true`，UI 标琥珀色「无报价·纯种草版」徽章，且默认全选 `usablePlans` 自动排除）；对漏出参考价（`AI_PRICE_NOT_CURRENT`）、不足 2 卖点（`AI_SEEDING_INSUFFICIENT_CORES`）、短片（`< 60s`）及试探/下播预告（如 `026 口红 24s`、`黄金裤 42s`、`羊毛外套` 准备下播）一律严格拦回。
+  5. **整场永久复用 ASR、分阶段实时进度条与退除“0 条硬重跑”（`whole-live-pipeline.mjs` / `StructureWorkspace.tsx` / `ProductPanel.tsx`）**：从 `RESET_FILM_ENTRIES` 移除 `product-transcripts` 使整场重跑永久复用已有转写（文案同步更新为「复用转写重新分析」）；移除 `processProduct` 外层强塞的 `autoRescue` 1 次硬补拼循环及前端重复「一键补拼」按钮，保留只读 `pricedZeroPlanAudit` 与商品卡诊断原因；在全片工作流按钮下方新增分阶段实时进度条（`转写 · 拆品 · 话术与画面 X/Y · 拼结构 X/Y · 已出 N 条`）。
+  6. **候选片段默认收起为收缩栏（`ProductPanel.tsx`）**：将 `<section aria-label="候选片段">` 改为带 `aria-expanded` 的折叠收缩栏，默认收起（`localStorage` 键 `daocut.candidatesPanelOpen`），点击「查看已有分析」时自动展开。
+- **本阶段本地隔离验证结果**（均清除 `OPENFILM_*` 环境变量后在隔离 `.tmp/` 运行，未调用外部付费 LLM API，未发布安装包）：
+  - `node --test` 全套 10 项测试文件（`rescue-0299.test.mjs`、`rescue-0298.test.mjs`、`rescue-0296.test.mjs`、`upgrade-0294.test.mjs`、`ai-structure-priced.test.mjs`、`ai-structure-order.test.mjs`、`structure-composition.test.mjs`、`structure-local-plans.test.mjs`、`milestone1-whole-live.test.mjs`、`whats-new.test.ts`）：**108 / 108 全部通过**（`fail: 0`）。
+  - `npx pnpm@9.15.9 typecheck`（`shared` + `daocut` server/ui + `desktop` chat/shell）：**通过（退出码 0）**。
+  - `npx pnpm@9.15.9 build`（`daocut@0.2.99 build:ui` + `@daocut/desktop@0.2.99 build:shell`）：**通过（退出码 0）**。
+- **待后续确认执行项**：
+  - 确认后另行清理 `D:` 空间或指定产物目录打包并推送 `0.2.99` 到公司更新通道，并对 `011 一码通内衣`、`017 微喇加绒裤`、`022 妆前隔离乳` 等目标品执行定向 `03` 实测刷新。
+
 ## 2026-11-28 0.2.98 根因修复（主讲声纹误杀 / 短句粘合 / 顺排自愈）、有价零方案工作流闭环与全量定向 03 放量发布
 
 分支 `feat/whole-live-pipeline-0.2.91`，基于 `9dba17f`，版本升至 `0.2.98`（覆盖 `packages/daocut/package.json`、`apps/desktop/package.json` 及五语种 `studio/ui/src/lib/whats-new.ts`）。按用户要求跳过 Codex CLI，以全套单元测试、工作区类型检查/构建、双场全量定向 `03` 实测、NAS 核验及隔离空白客户端零请求回读完成全链路验收。

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { inspectAiRequiredInput, createAiRequiredRequest } from './ai-structure-required.mjs';
 import { AI_STRUCTURE_VARIANTS_VERSION, validateAiStructureVariants, getAiVariantsCoverage } from './ai-structure-variants.mjs';
+import { isSuspenseOrAnchorContrastHook } from './ai-structure-order.mjs';
 import {
   buildSiblingExclusionPool,
   isRescuableAdvisoryPendingPrice,
@@ -251,7 +252,27 @@ function hasAbortedPriceTeaseWithoutCurrent(engineInput, decisions) {
     ...(engineInput.cues ?? []).map(cue => String(cue?.text ?? '')),
     ...(engineInput.candidates ?? []).map(cand => String(cand?.text ?? '')),
   ].join('\n');
-  return /(?:还没想好要不要破价|没想好破不破价|拿\s*\d+\s*单宠|价格谈下来了|改价格(?!.*只要\d))/u.test(textPool);
+  return /(?:还没想好要不要破价|没想好破不破价|拿\s*\d+\s*单宠|价格谈下来了|改价格(?!.*只要\d)|明天给你上|要下播|准备下播)/u.test(textPool);
+}
+
+const SEEDING_REJECT_TEASER_RE = /(?:还没想好要不要破价|没想好破不破价|价格谈下来了|明天给你上|要下播|准备下播)/u;
+
+/**
+ * Permit price-free "纯种草版" plans ONLY when a lecture has zero current/future deal quotes,
+ * spans at least 60s with >=2 eligible selling points, and is not a price-tease/sign-off clip.
+ */
+export function isEligibleNoPriceSeedingLecture(engineInput, decisions, eligibleCores = []) {
+  if (!engineInput?.editorGradeRules) return false;
+  if ([...decisions.values()].some(d => d.kind === 'current' || d.kind === 'future')) return false;
+  const scopeDur = Number.isFinite(engineInput.scope?.startMs) && Number.isFinite(engineInput.scope?.endMs)
+    ? Math.max(0, engineInput.scope.endMs - engineInput.scope.startMs)
+    : 0;
+  if (scopeDur < 60_000 || eligibleCores.length < 2) return false;
+  const textPool = [
+    ...(engineInput.cues ?? []).map(cue => String(cue?.text ?? '')),
+    ...(engineInput.candidates ?? []).map(cand => String(cand?.text ?? '')),
+  ].join('\n');
+  return !SEEDING_REJECT_TEASER_RE.test(textPool);
 }
 
 /** Allow whole-lecture 03 audit to admit an unmarked candidate when it states a concrete numeric deal price (e.g. "三十九。"). */
@@ -483,6 +504,7 @@ export function validateAiPricedResponse(input, value, options = {}) {
   const coreTiers = editorGrade ? classifyCoreTiers(input.engineInput.candidates) : null;
   const eligibleCores = editorGrade ? eligible.filter(item => item.review.roles.includes('core')) : [];
   const coreIdSet = new Set(eligibleCores.map(item => item.candidateId));
+  const noPriceSeedingEligible = editorGrade && !hasCurrent && isEligibleNoPriceSeedingLecture(input.engineInput, prices, eligibleCores);
   const hasNumericCurrentPricePool = editorGrade && [...prices.entries()].some(([id, dec]) => dec.kind === 'current' && hasNumericPriceDigit(units.get(id)?.text));
   const siblingsByOpening = new Map();
   if (editorGrade) {
@@ -495,7 +517,12 @@ export function validateAiPricedResponse(input, value, options = {}) {
   for (const [index, sequence] of checked.sequences.entries()) {
     const reject = (code, message) => issues.push({ code, openingId: sequence[0], message });
     const selected = sequence.filter(id => prices.has(id));
-    if ((abortedPriceTease || !flexible || hasCurrent || selected.length) && !selected.some(id => prices.get(id).kind === 'current')) { reject('AI_PRICE_NOT_CURRENT', '方案没有经整段上下文核对的当前成交报价，已改价、参考价及拟改价不能代替。'); continue; }
+    const isNoPriceSeedingPlan = noPriceSeedingEligible && selected.length === 0;
+    if (!isNoPriceSeedingPlan && (abortedPriceTease || !flexible || hasCurrent || selected.length || (editorGrade && !noPriceSeedingEligible && prices.size > 0)) && !selected.some(id => prices.get(id).kind === 'current')) { reject('AI_PRICE_NOT_CURRENT', '方案没有经整段上下文核对的当前成交报价，已改价、参考价及拟改价不能代替。'); continue; }
+    if (isNoPriceSeedingPlan && sequence.filter(id => coreIdSet.has(id)).length < 2) {
+      reject('AI_SEEDING_INSUFFICIENT_CORES', '无报价纯种草方案至少需要 2 个完整卖点支撑。');
+      continue;
+    }
     if (selected.some(id => ['future', 'uncertain'].includes(prices.get(id).kind))) { reject('AI_PRICE_UNRESOLVED', '方案包含尚未确定或尚未生效的报价。'); continue; }
     const evidence = new Map();
     const missingFinal = selected.some((id, i) => {
@@ -551,6 +578,11 @@ export function validateAiPricedResponse(input, value, options = {}) {
       siblingsByOpening.get(sequence[0]).push(sequence);
       const hasIntro = sequence.some(id => checked.reviews.get(id)?.review.roles.includes('intro'));
       const priceEarly = sequence.slice(0, 2).some(id => prices.get(id)?.kind === 'current' || isPriceComparisonText(units.get(id)?.text, checked.reviews.get(id)?.review.roles));
+      const hookImmediateReveal = Boolean(
+        sequence.length >= 2
+        && isSuspenseOrAnchorContrastHook(units.get(sequence[0]) ? { candidateId: sequence[0], text: units.get(sequence[0]).text, roles: checked.reviews.get(sequence[0])?.review.roles ?? [] } : null, prices)
+        && (prices.get(sequence[1])?.kind === 'current' || checked.reviews.get(sequence[1])?.review.roles.includes('offer')),
+      );
       const pricePushMatched = sequence.some((id, idx) => idx > 0 && checked.reviews.get(id)?.review.roles.includes('purchase') && (prices.has(sequence[idx - 1]) || checked.reviews.get(sequence[idx - 1])?.review.roles.includes('price')));
       const openingAcousticBoost = checked.reviews.get(sequence[0])?.review.acousticBoost ?? 0;
       const climaxPurchasePush = sequence.some((id) => {
@@ -558,7 +590,8 @@ export function validateAiPricedResponse(input, value, options = {}) {
         return rev?.roles.includes('purchase') && (rev.climaxPush || rev.highVolume || rev.fastSpeechRate || (rev.acousticBoost ?? 0) >= 15);
       });
       editorMeta = {
-        hasIntro, priceEarly, pricePushMatched, bodyChronological: true, fissionRole,
+        hasIntro, priceEarly, hookImmediateReveal, pricePushMatched, bodyChronological: true, fissionRole,
+        ...(isNoPriceSeedingPlan ? { noPriceSeeding: true } : {}),
         ...(sibCheck.maxOverlap !== undefined ? { postHookMaxOverlap: Number(sibCheck.maxOverlap.toFixed(4)) } : {}),
         ...(openingAcousticBoost > 0 ? { acousticHookBoost: openingAcousticBoost } : {}),
         ...(climaxPurchasePush ? { climaxPurchasePush: true } : {}),
@@ -571,6 +604,7 @@ export function validateAiPricedResponse(input, value, options = {}) {
   }
   if (editorGrade && plans.length > 1) {
     const scorePlan = (plan) => (plan.priceEarly ? 30 : 0)
+      + (plan.hookImmediateReveal ? 25 : 0)
       + (plan.pricePushMatched ? 25 : 0)
       + (plan.climaxPurchasePush ? 15 : 0)
       + Math.round((plan.acousticHookBoost ?? 0) * 0.5)

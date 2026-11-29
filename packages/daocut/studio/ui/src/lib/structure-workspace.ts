@@ -48,7 +48,7 @@ export interface StructurePlanExportSummary {
 export interface StructureScope { sourceId: string; productId: string; intervalId: string; startMs?: number; endMs?: number }
 export interface StructurePlan {
   id: string; version?: string | number; scope: StructureScope; durationMs: number; speed: 1 | 1.3; coreIds: string[];
-  coreLabels?: Record<string, string>; referenceDuration?: string; durationVariant?: 'standard' | 'short'; audioDeduped?: boolean;
+  coreLabels?: Record<string, string>; referenceDuration?: string; durationVariant?: 'standard' | 'short'; audioDeduped?: boolean; noPriceSeeding?: boolean;
   clips: { candidateId?: string; sourceId: string; assetPath?: string; startMs: number; endMs: number; text: string; roles: string[]; coreIds: string[]; speed?: 1 | 1.3 }[];
 }
 export interface StructurePlansState {

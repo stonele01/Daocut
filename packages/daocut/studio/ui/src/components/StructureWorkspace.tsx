@@ -418,8 +418,8 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     { kind: 'opening' as const, key: `opening:${group.key}`, group },
     ...(expandedOpenings.has(group.key) ? group.plans.map(plan => ({ kind: 'plan' as const, key: `plan:${plan.id}`, plan })) : []),
   ]);
-  const usablePlans = (plans?.plans ?? []).filter(plan => isSavedStructurePlanUsable(plans, plan.id));
-  const usableShown = shown.filter(plan => isSavedStructurePlanUsable(plans, plan.id));
+  const usablePlans = (plans?.plans ?? []).filter(plan => !plan.noPriceSeeding && isSavedStructurePlanUsable(plans, plan.id));
+  const usableShown = shown.filter(plan => !plan.noPriceSeeding && isSavedStructurePlanUsable(plans, plan.id));
   const selectedIds = selectedStructurePlanIds(usablePlans, selectedPlans);
   const exportSelected = async (options: StructureBatchExportOptions, overridePlanIds?: string[]) => {
     const targetIds = overridePlanIds ?? selectedIds;
@@ -648,6 +648,31 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
             {wholeLiveChecking ? '检测中…' : '整场分析'}
           </button>
         )}
+        {wholeLive && ['running', 'paused', 'interrupted', 'partial'].includes(wholeLive.status) && (() => {
+          const srcList = Object.values(wholeLive.sources ?? {});
+          const prodList = Object.values(wholeLive.products ?? {});
+          const transcribeDone = srcList.length > 0 && srcList.every(s => s.transcribe === 'complete');
+          const discoverDone = srcList.length > 0 && srcList.every(s => s.discover === 'complete');
+          const totalProds = prodList.length;
+          const analyzedProds = prodList.filter(p => p.analyze?.status === 'complete').length;
+          const composedProds = prodList.filter(p => ['complete', 'failed', 'skipped'].includes(p.compose?.status)).length;
+          const totalPlans = prodList.reduce((sum, p) => sum + (Number(p.compose?.planCount) || 0), 0);
+          const pct = totalProds > 0
+            ? Math.min(100, Math.round(((transcribeDone ? 10 : 3) + (discoverDone ? 10 : 0) + ((analyzedProds + composedProds) / (totalProds * 2)) * 80)))
+            : (discoverDone ? 20 : transcribeDone ? 10 : 3);
+          return <div role="status" aria-label="整场分析进度" className="space-y-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[11px]">
+            <div className="flex items-center justify-between gap-2 text-[var(--text)]">
+              <span>{transcribeDone ? '转写 ✔' : '转写…'} · {discoverDone ? `拆品 ✔ (${totalProds}品)` : '拆品…'}</span>
+              <span className="tabular-nums text-[var(--text-muted)]">{pct}%</span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
+              <div className="h-full rounded-full bg-[var(--accent)] transition-all duration-300" style={{ width: `${pct}%` }} />
+            </div>
+            <p className="tabular-nums text-[10.5px] text-[var(--text-muted)]">
+              话术与画面 {analyzedProds}/{totalProds} · 拼结构 {composedProds}/{totalProds} · 已出 {totalPlans} 条
+            </p>
+          </div>;
+        })()}
         {wholeLiveNotice && <p role="status" className="text-[var(--text-muted)]">{wholeLiveNotice}</p>}
         {error && <p role="alert" className="text-[var(--warn)]">{error}</p>}
         {(error || ['failed', 'unavailable', 'publish-pending'].includes(plans?.status ?? '')) && <button className={button} onClick={() => requestFeedback([error || '结构方案未完成', ...(plans?.issues ?? []).map(issue => issue.message)].join('\n'), 'structure')}>反馈问题</button>}
@@ -693,6 +718,9 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
                 <button type="button" title="在文件夹中定位共享成片" aria-label={`定位方案 ${number} 已导出成片`} onClick={() => void api.openStructureExportArtifact(projectId, plan.id, 'reveal', exported.latestVideo?.id).catch(err => setError(err instanceof Error ? err.message : String(err)))} className="inline-flex h-5 items-center gap-0.5 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 text-[10px] text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"><FolderOpen size={9} />定位</button>
               </div>}
             </div>}
+            {plan.noPriceSeeding && <div className="mb-1.5">
+              <span data-plan-no-price-seeding="true" title="本讲解段无成交报价，已剔除所有价格句，仅作纯种草/待补价底稿，默认不加入一键全选导出" className="inline-flex items-center rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">无报价·纯种草版</span>
+            </div>}
             <p className="line-clamp-2 text-[11px] leading-4 text-[var(--text-muted)]" title={card.fullCoreQuotes}>{card.subtitle}</p>
             <div aria-label="方案结构" className="mt-2.5 flex gap-1 overflow-x-auto pb-0.5">
               {card.blocks.map((block, index) => <button type="button" key={index} aria-label={`预览方案 ${number} 第 ${index + 1} 段 ${block.fullLabel}`} title={`点击预览 · ${block.fullLabel} · ${(block.durationMs / 1000).toFixed(1)}秒`} onClick={() => openPreview(plan, index)} className="flex h-6 min-w-[40px] items-center justify-center rounded-sm px-1 text-[9px] text-[var(--text-muted)] transition duration-150 hover:brightness-125 active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--accent)]" style={{ flexGrow: block.durationMs, flexBasis: 0, background: `color-mix(in srgb, ${block.color} 23%, transparent)` }}>{block.label}</button>)}
@@ -737,7 +765,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
               从断点续跑 / 补全缺失项
             </button>
             <button type="button" disabled={wholeLiveStarting} onClick={() => setWholeLiveDialog('confirm-reset')} className="inline-flex h-8 w-full items-center justify-center rounded-lg border border-[var(--warn)]/50 px-3 text-[12px] font-medium text-[var(--warn)] hover:bg-[var(--warn)]/10 disabled:opacity-60">
-              全部清空重新分析
+              复用转写重新分析
             </button>
             <button type="button" onClick={() => setWholeLiveDialog(null)} className="inline-flex h-8 w-full items-center justify-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
               取消
@@ -748,18 +776,18 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       document.body,
     )}
     {wholeLiveDialog === 'confirm-reset' && createPortal(
-      <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="二次确认清空重新分析" onClick={() => setWholeLiveDialog(null)}>
+      <div className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 p-4 animate-in fade-in duration-150" role="dialog" aria-modal="true" aria-label="二次确认复用转写重新分析" onClick={() => setWholeLiveDialog(null)}>
         <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--dock-pane)] p-4 text-[var(--text)] shadow-2xl" onClick={e => e.stopPropagation()}>
           <div className="flex items-center justify-between gap-2 pb-2">
-            <h2 className="text-[14px] font-semibold text-[var(--warn)]">二次确认：全部清空重新分析</h2>
+            <h2 className="text-[14px] font-semibold text-[var(--warn)]">二次确认：复用转写重新分析</h2>
             <button type="button" aria-label="关闭" onClick={() => setWholeLiveDialog(null)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X size={15} /></button>
           </div>
           <div className="space-y-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
-            <p>将清空当前工程已有的<strong className="font-medium text-[var(--text)]">转写字幕、已识别商品、话术分析与拼接方案</strong>，并从头重新执行分析（会重新产生模型调用与费用；原始视频文件会保留）。</p>
+            <p>将保留并直接复用已有<strong className="font-medium text-[var(--text)]">语音转写（ASR）</strong>，仅清空商品拆品、话术分析与拼接方案并重新分析（不会重复消耗转写费用；原始视频文件会保留）。</p>
           </div>
           <div className="mt-4 flex items-center justify-end gap-2">
             <button type="button" disabled={wholeLiveStarting} onClick={() => setWholeLiveDialog('existing')} className="inline-flex h-8 items-center rounded-lg border border-[var(--border)] px-3 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">返回上一步</button>
-            <button type="button" disabled={wholeLiveStarting} onClick={() => void startWholeLiveMode('reset', true)} className="inline-flex h-8 items-center rounded-lg bg-[var(--warn)] px-3 text-[12px] font-medium text-white hover:brightness-110 disabled:opacity-60">{wholeLiveStarting ? '正在清空…' : '确认清空并重新分析'}</button>
+            <button type="button" disabled={wholeLiveStarting} onClick={() => void startWholeLiveMode('reset', true)} className="inline-flex h-8 items-center rounded-lg bg-[var(--warn)] px-3 text-[12px] font-medium text-white hover:brightness-110 disabled:opacity-60">{wholeLiveStarting ? '正在清理…' : '确认复用转写并重跑'}</button>
           </div>
         </div>
       </div>,

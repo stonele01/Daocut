@@ -341,6 +341,7 @@ function bandSkinStats(rgbBuf, w = RGB_FRAME_W, h = RGB_FRAME_H) {
   };
   return {
     topFaceSkin: measureBand(Math.floor(w * 0.22), Math.ceil(w * 0.78), Math.floor(h * 0.12), Math.ceil(h * 0.42)),
+    wideUpperSkin: measureBand(Math.floor(w * 0.08), Math.ceil(w * 0.92), Math.floor(h * 0.12), Math.ceil(h * 0.58)),
     lowerHandSkin: measureBand(Math.floor(w * 0.10), Math.ceil(w * 0.90), Math.floor(h * 0.55), Math.ceil(h * 0.90)),
   };
 }
@@ -362,6 +363,7 @@ export function classifyLocalRgbVisual(rgbFrames, grayFeat, refTorsoHist = null)
   }
   const stats = rgbFrames.map((f) => bandSkinStats(f));
   const maxFaceSkin = Math.max(...stats.map((s) => s.topFaceSkin));
+  const maxWideUpperSkin = Math.max(...stats.map((s) => s.wideUpperSkin));
   const avgHandSkin = stats.reduce((s, x) => s + x.lowerHandSkin, 0) / stats.length;
   const midHist = torsoHistogram(rgbFrames[Math.floor(rgbFrames.length / 2)]);
   const torsoSim = refTorsoHist ? histCosine(midHist, refTorsoHist) : 1;
@@ -383,11 +385,19 @@ export function classifyLocalRgbVisual(rgbFrames, grayFeat, refTorsoHist = null)
     };
   }
   if (maxFaceSkin < 0.032 && avgHandSkin < 0.12) {
+    if (maxWideUpperSkin >= 0.032) {
+      return {
+        vlmLabel: 'host_up_facing',
+        visualReject: false,
+        visualSource: 'local-rgb-fallback',
+        visualReason: '本地RGB检测到前倾或近景互动人脸/手势，未凭顶部窄框误判低头',
+      };
+    }
     return {
       vlmLabel: 'head_down_reject',
       visualReject: true,
       visualSource: 'local-rgb-fallback',
-      visualReason: `本地RGB上方人脸皮肤占比过低(${(maxFaceSkin * 100).toFixed(1)}%)，疑似全程低头`,
+      visualReason: `本地RGB头部及上中区域均无正脸肤色占比(${maxFaceSkin.toFixed(3)})，判定为低头或未面向镜头`,
     };
   }
   return {
@@ -616,7 +626,7 @@ const VLM_COLLAGE_SYSTEM_PROMPT = `你是电商直播切片视觉审片专家。
 1. closeup_showcase：商品近景特写、手背涂抹/试用对比、瓶身/包装/面料纹理特写、清晰上手展示细节，或试穿模特穿戴本品主推色/版型上身展示配合主播讲解（合法高优保留）。
 2. host_up_facing：画面人物与 REF 主讲主播为同一人，且有正脸抬头看镜头/面对观众正常互动讲解（合法放行）。
 3. non_host_or_offscreen：出镜人明显换成了助播/另一位工作人员（非本品试穿展示模特配合镜头，而是助播接管镜头或旁侧闲置），或人物在镜头中全程闭嘴呆站未说话（说明当前说话声是场外画外音）（一票否决剔除）。
-4. head_down_reject：画面人物虽出镜，但在 S/M/E 三帧均全程埋头低头看台面、看手机或看手卡，无抬头正脸看镜头互动（即使在说话也一票否决剔除）。
+4. head_down_reject：画面人物虽出镜，但在 S/M/E 三帧均全程埋头（只能看到头顶或发旋，双眼全程向下看台面、手机或手卡，完全不看镜头），才判为 head_down_reject；若主播仅前倾俯身靠近镜头、举手互动或三帧中任意一帧有抬头正脸看镜头互动，一律判为 host_up_facing 放行。
 
 只返回 JSON：
 {"results":[{"row":1,"label":"host_up_facing","reason":"简短客观视觉依据"}]}`;

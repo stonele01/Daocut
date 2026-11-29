@@ -316,15 +316,11 @@ test('Step 3: summarizeZeroPlanBlockers, computeProjectPlanAudit, and whole-live
   assert.equal(audit[pidOk]?.needsReview, false);
   assert.equal(audit[pidOk]?.planCount, 1);
 
-  // 3) whole-live-pipeline automatic 1x rescue on priced zero-plan item
+  // 3) whole-live-pipeline does NOT run bolted-on fillMissingOpenings autoRescue (0.2.99): leaves 0 plans & surfaces pricedZeroPlanAudit
   const calls = [];
-  let currentPlans = [];
   const fakeStructurePlans = {
     status: async (_r, req) => {
       calls.push({ op: 'status', fill: Boolean(req.fillMissingOpenings), extraFeedback: req.extraFeedback });
-      if (req.fillMissingOpenings) {
-        return { status: 'complete', taskKey: 'tk-1', version: AI_STRUCTURE_VERSION, plans: currentPlans, issues: [], confirmation: { enabled: true, id: 'conf-rescue' } };
-      }
       if (!calls.some(c => c.op === 'generate')) {
         return { status: 'idle', taskKey: 'tk-1', version: AI_STRUCTURE_VERSION, plans: [], issues: [], confirmation: { enabled: true, id: 'conf-init' } };
       }
@@ -332,22 +328,19 @@ test('Step 3: summarizeZeroPlanBlockers, computeProjectPlanAudit, and whole-live
         status: 'complete',
         taskKey: 'tk-1',
         version: AI_STRUCTURE_VERSION,
-        plans: currentPlans,
-        issues: currentPlans.length ? [] : [{ code: 'AI_ISOLATED_MICRO_PATCH', message: '收尾不足1秒' }],
+        plans: [],
+        issues: [{ code: 'AI_ISOLATED_MICRO_PATCH', message: '收尾不足1秒' }],
         confirmation: { enabled: false },
       };
     },
     generate: async (_r, req) => {
       calls.push({ op: 'generate', fill: Boolean(req.fillMissingOpenings), extraFeedback: req.extraFeedback });
-      if (req.fillMissingOpenings) {
-        currentPlans = [{ id: 'rescued-plan-1', clips: [] }];
-      }
       return {
         status: 'complete',
         taskKey: 'tk-1',
         version: AI_STRUCTURE_VERSION,
-        plans: currentPlans,
-        issues: currentPlans.length ? [] : [{ code: 'AI_ISOLATED_MICRO_PATCH', message: '收尾不足1秒' }],
+        plans: [],
+        issues: [{ code: 'AI_ISOLATED_MICRO_PATCH', message: '收尾不足1秒' }],
       };
     },
     wait: async () => {},
@@ -366,12 +359,10 @@ test('Step 3: summarizeZeroPlanBlockers, computeProjectPlanAudit, and whole-live
   await pipeline.wait(root);
   const progress = JSON.parse(await readFile(join(root, '.film', 'whole-live-progress.json'), 'utf8'));
   const rescueCall = calls.find(c => c.op === 'generate' && c.fill);
-  assert.ok(rescueCall, 'expected exactly 1 automatic fillMissingOpenings rescue generate call');
-  assert.ok(Array.isArray(rescueCall.extraFeedback) && rescueCall.extraFeedback[0].code === 'AI_ISOLATED_MICRO_PATCH');
-  assert.equal(progress.products[pid]?.compose?.planCount, 1);
-  assert.equal(progress.products[pid]?.compose?.autoRescue?.attempted, true);
-  assert.equal(progress.products[pid]?.compose?.autoRescue?.afterPlans, 1);
-  assert.equal(progress.pricedZeroPlanAudit?.length, 0);
+  assert.equal(rescueCall, undefined, '0.2.99 must not run outer fillMissingOpenings autoRescue');
+  assert.equal(progress.products[pid]?.compose?.planCount, 0);
+  assert.equal(progress.products[pid]?.compose?.autoRescue, undefined);
+  assert.ok(Array.isArray(progress.pricedZeroPlanAudit) && progress.pricedZeroPlanAudit.some(item => item.productId === pid));
 });
 
 test('0.2.98 Step 1A: <1s price micro-patch binds adjacent <=1500ms nextItem and redundant <1s core micro-patch drops cleanly', () => {

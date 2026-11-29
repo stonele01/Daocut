@@ -1,5 +1,5 @@
 import React from 'react';
-import { Search, X } from 'lucide-react';
+import { ChevronDown, Search, X } from 'lucide-react';
 import { api, type LiveAnalysisState, type ProductWorkflowStatus, type SharedProjectOpen } from '@/api';
 import { resumeSharedWithSingleFlight } from '@/lib/sharedResume';
 import { productId, productFinalPrice, productPlanAudit, sourceTime, visibleProducts, savedStructureRange, structureRequestRange, productAnalysisRange, productResultRanges, productResultCandidates, productRecoveryNotice, isRecoveredProduct, type ProductAnalysis, type ProductInterval } from '@/lib/product-analysis';
@@ -312,6 +312,16 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
   // Historical analysis may extend beyond today's lecture boundary. Show all saved
   // candidates without changing the selected lecture or its source times.
   const candidatesSection = React.useRef<HTMLElement>(null);
+  const [candidatesOpen, setCandidatesOpen] = React.useState(() => {
+    try { return window.localStorage?.getItem('daocut.candidatesPanelOpen') === '1'; } catch { return false; }
+  });
+  const toggleCandidatesOpen = () => {
+    setCandidatesOpen(prev => {
+      const next = !prev;
+      try { window.localStorage?.setItem('daocut.candidatesPanelOpen', next ? '1' : '0'); } catch { /* ignore */ }
+      return next;
+    });
+  };
   const [candidateScope, setCandidateScope] = React.useState<'range' | 'product'>('product');
   const [draggedCandidate, setDraggedCandidate] = React.useState<string>();
   const product = analysis.products.find((p) => p.id === selectedProductId);
@@ -362,7 +372,13 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
   const candidates = allCandidates.filter(c => candidateScope === 'product' || c.sourceId === selected.sourceId && selectedIds.has(c.intervalId));
   const recoveryNotice = !candidates.length ? productRecoveryNotice(analysis, selectedRange?.id ?? analysisRange?.id) : undefined;
   const recovered = !!savedRange && (savedRange.id !== selectedRange?.id || savedRange.kind === 'historical-analysis');
-  const showSavedAnalysis = () => { setCandidateScope('product'); onTagChange('全部'); candidatesSection.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); };
+  const showSavedAnalysis = () => {
+    setCandidateScope('product');
+    onTagChange('全部');
+    setCandidatesOpen(true);
+    try { window.localStorage?.setItem('daocut.candidatesPanelOpen', '1'); } catch { /* ignore */ }
+    candidatesSection.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
   const activeTag = displayStructureTag(tag);
   const filtered = candidates.filter((c) => hasStructureTag(c.tags, tag));
   const candidateCounts = React.useMemo(() => new Map(analysis.products.map(product => [product.id, productResultCandidates(analysis, product.id).length])), [analysis]);
@@ -383,25 +399,6 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
   const toggleRecovered = () => {
     if (showRecovered && product && isRecoveredProduct(product)) { const first = products.find(p => !isRecoveredProduct(p)); if (first) onSelectProduct(first.id); }
     setShowRecovered(value => !value);
-  };
-  const rescueScopeForProduct = (pid: string): StructureScope | null => {
-    const prodIntervals = analysis.intervals
-      .filter(r => r.productId === pid && !r.sharedLayoutHidden && !r.joinedScopeIds?.length)
-      .sort((a, b) => a.sourceId.localeCompare(b.sourceId) || a.startMs - b.startMs);
-    if (!prodIntervals.length) return null;
-    const primarySrc = prodIntervals[0]!.sourceId;
-    const sameSrc = prodIntervals.filter(r => r.sourceId === primarySrc);
-    if (sameSrc.length > 1) {
-      return {
-        sourceId: primarySrc,
-        productId: pid,
-        intervalId: '__all__',
-        startMs: sameSrc[0]!.startMs,
-        endMs: Math.max(...sameSrc.map(r => r.endMs)),
-      };
-    }
-    const saved = structureRequestRange(analysis, sameSrc[0]!);
-    return { sourceId: saved.sourceId, productId: saved.productId, intervalId: saved.id, startMs: saved.startMs, endMs: saved.endMs };
   };
   const dailyEntry = !!analysis.sources.length && !analysis.intervals.length && !analysis.candidates.length;
   return <LiveAnalysis wholeVideoAction={wholeVideoAction} refreshKey={transcriptRefresh + panelRefresh} projectId={projectId} sources={analysis.sources.filter((s) => product?.sourceIds.includes(s.id))} ranges={analysisRanges} sourceId={analysisRange?.sourceId ?? selected.sourceId} intervalId={analysisRange?.id ?? ''} onSelectSource={selectSource} onSelectRange={id => { const range = ranges.find(range => range.id === id); if (range) selectRange(range); else setSelection({ sourceId: selected.sourceId, intervalId: '' }); }} onLocate={onLocate} onAnalysisComplete={onAnalysisComplete} onWorkflowStarted={() => setTranscriptRefresh(value => value + 1)} onReviewTranscript={(discovery = false) => setTranscriptReviewRequest(previous => ({ sourceId: selected.sourceId, id: (previous?.id ?? 0) + 1, kind: discovery ? 'discovery' : 'transcript' }))}>{({ action, transcription, feedback, details }) => <div className="flex min-h-0 flex-1 flex-col overflow-y-auto text-[12px] text-[var(--text)]">
@@ -453,7 +450,6 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
         const summary = productRangeSummary(analysis, p.id);
         const fp = productFinalPrice(analysis, p.id);
         const audit = productPlanAudit(analysis, p.id);
-        const rescueScope = audit?.needsReview ? rescueScopeForProduct(p.id) : null;
         const firstStartMs = summary.ranges.length ? Math.min(...summary.ranges.map(r => r.startMs)) : null;
         const displayName = isRecoveredProduct(p) ? '已有分析（商品待确认）' : p.name;
         const original = isRecoveredProduct(p) ? [...analysis.intervals, ...(analysis.scopes ?? [])].find(range => range.productId === p.id) : undefined;
@@ -471,15 +467,8 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
               <span className="flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] leading-4 text-[var(--text-muted)]"><span>{firstStartMs !== null ? `${sourceTime(firstStartMs)} · ` : ''}{summary.count ? `${summary.count} 段讲解` : '请选择讲解范围'}</span>{summary.count > 0 && <span className="tabular-nums">共 {sourceTime(summary.totalMs)}</span>}</span>
               {!!candidateCounts.get(p.id) && <span className="text-[11px] text-[var(--accent)]">{candidateCounts.get(p.id)} 条话术</span>}
             </button>
-            {audit?.needsReview && <div data-priced-zero-reason className="flex items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-[var(--text)]">
-              <span className="min-w-0 flex-1 leading-snug text-[var(--text-muted)]">{audit.reason || '已识别成交价但尚未出片'}</span>
-              {onCompose && rescueScope && <button
-                type="button"
-                className="shrink-0 rounded border border-blue-600/60 bg-blue-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-blue-700 active:scale-95"
-                onClick={(e) => { e.stopPropagation(); onSelectProduct(p.id); onCompose(rescueScope, true); }}
-              >
-                一键补拼
-              </button>}
+            {audit?.needsReview && <div data-priced-zero-reason className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-[var(--text)]">
+              <span className="leading-snug text-[var(--text-muted)]">{audit.reason || '已识别成交价但尚未出片，请点右侧「拼结构」或「重新分析」'}</span>
             </div>}
 
             {cardSelected && <div className="flex flex-wrap items-center gap-2 border-t border-[var(--accent)]/15 pt-2.5">
@@ -497,14 +486,26 @@ function ProductPanelContent({ panelRefresh, wholeVideoAction, searchQuery, onSe
     {error && <p role="alert" className="shrink-0 mx-3 my-2 text-red-400">{error}</p>}
     {!product ? <p className="mt-3 text-[var(--text-muted)]">选择商品开始整理</p> : <>
       {sharedAdd && <details className="order-3 shrink-0 border-t border-[var(--border)] px-3 py-2"><summary className="cursor-pointer text-[11.5px] text-[var(--text-muted)]">添加视频 / 配置共享素材</summary><div className="mt-2">{sharedAdd}</div></details>}
-      <section ref={candidatesSection} className="order-2 flex min-h-[180px] shrink-0 flex-col border-t border-[var(--border)] px-3 py-2.5" aria-label="候选片段">
-        <div className="mb-1.5 flex items-center"><h3 className="flex-1 font-medium">候选片段</h3><span className="text-[10.5px] text-[var(--text-muted)]">{filtered.length} / {candidates.length}</span></div>
-        <div className="mb-2 flex flex-wrap gap-1" aria-label="候选显示范围"><button type="button" aria-pressed={candidateScope === 'range'} className={`${btn} ${candidateScope === 'range' ? 'border-[var(--accent)] text-[var(--accent)]' : ''}`} onClick={() => setCandidateScope('range')}>当前段</button><button type="button" aria-pressed={candidateScope === 'product'} className={`${btn} ${candidateScope === 'product' ? 'border-[var(--accent)] text-[var(--accent)]' : ''}`} onClick={() => setCandidateScope('product')}>该商品全部讲解</button></div>
-        {ranges.filter(range => range.kind === 'historical-analysis' || (range.kind === 'confirmed-inspection' && analysis.intervals.some(interval => interval.joinedScopeIds?.includes(range.id)))).map(range => <div key={range.id} className="mb-2 flex gap-1 transition duration-150"><button className={`${btn} min-w-0 flex-1 text-left`} aria-pressed={selected.intervalId === range.id} onClick={() => selectRange(range)}>{range.kind === 'historical-analysis' ? '历史话术' : '原分析范围'} · {sourceTime(range.startMs)} – {sourceTime(range.endMs)}</button>{onCompose && <button className={btn} onClick={() => { const saved = savedStructureRange(analysis, range); onCompose({ sourceId: saved.sourceId, productId: saved.productId, intervalId: saved.id, startMs: saved.startMs, endMs: saved.endMs }, false); }}>查看旧结构</button>}</div>)}
-        <p className="mb-2 text-[10.5px] text-[var(--text-muted)]">按住片段拖到下方成片时间线</p>
-        <div className="mb-2 flex flex-wrap gap-1">{['全部', ...tags].map((t) => { const count = t === '全部' ? candidates.length : candidates.filter((candidate) => hasStructureTag(candidate.tags, t)).length; return <button key={t} aria-pressed={activeTag === t} className={`${btn} ${activeTag === t ? 'ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--surface)]' : 'text-[var(--text-muted)]'}`} style={t === '全部' || activeTag !== t ? undefined : { backgroundColor: structureColor(t).bg, color: structureColor(t).text, borderColor: structureColor(t).border }} onClick={() => onTagChange(t)}>{t} {count}</button>; })}</div>
-        {isDemo ? <p className="mb-2 rounded border border-[var(--accent)]/30 bg-[var(--accent)]/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-[var(--text-muted)]">演示数据：原话、标签和区间均为合成示例，不是实际视频分析。</p> : null}
-        {!candidates.length ? <>{recoveryNotice && <p role="status" data-recovery-notice={recoveryNotice.code} className="mb-2 rounded border border-[var(--border)] bg-[var(--bg-hover)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--text)]">{recoveryNotice.message}</p>}<p className="text-[var(--text-muted)]">{candidateScope === 'range' ? '当前段暂无候选片段。' : '当前商品暂无候选片段。'}</p></> : !filtered.length ? <p className="text-[var(--text-muted)]">此标签暂无候选片段。</p> : <VirtualList key={`${selected.sourceId}:${selected.intervalId}:${candidateScope}:${tag}`} items={filtered} itemKey={c => c.id} estimateHeight={() => 160} label="结构候选列表" maxHeight={360} gap={6} pinnedKey={draggedCandidate} renderItem={c => <article data-candidate-card={c.id} draggable={canDragCandidate(c.id)} onDragStart={(event) => { setDraggedCandidate(c.id); onDragCandidate(c.id, event); }} onDragEnd={() => { setDraggedCandidate(undefined); onDragCandidateEnd(); }} className="rounded border border-[var(--border)] bg-[var(--surface)] p-2"><button className="block w-full text-left" onClick={() => onLocate(c.sourceId, c.startMs, c.id)}><span className="block leading-relaxed">{c.text || '候选片段'}</span><span className="mt-1 block truncate text-[10.5px] text-[var(--text-muted)]" title={name(c.sourceId)}>{name(c.sourceId)} · {sourceTime(c.startMs)} – {sourceTime(c.endMs)}</span></button>{candidateUnavailable(c) && <p className="mt-1 text-[10.5px] text-[var(--warn)]">话术状态尚未核对，暂不可加入成片</p>}<div className="mt-1.5 flex flex-wrap gap-1">{displayStructureTags(c.tags).map((item) => <span key={item} className="rounded border px-1.5 py-0.5 text-[10px]" style={{ backgroundColor: structureColor(item).bg, color: structureColor(item).text, borderColor: structureColor(item).border }}>{item}</span>)}</div><div className="mt-2 flex gap-1"><button className={`${btn} shrink-0 whitespace-nowrap`} onClick={() => onLocate(c.sourceId, c.startMs, c.id, true)}>预览</button><button className={`${btn} shrink-0 whitespace-nowrap`} disabled={candidateUnavailable(c)} onClick={() => onAddCandidate(c.id)}>加入成片</button></div></article>} />}
+      <section ref={candidatesSection} className={`order-2 flex shrink-0 flex-col border-t border-[var(--border)] px-3 ${candidatesOpen ? 'min-h-[180px] py-2.5' : 'py-2'}`} aria-label="候选片段">
+        <button
+          type="button"
+          aria-expanded={candidatesOpen}
+          aria-label="展开或收起候选片段"
+          onClick={toggleCandidatesOpen}
+          className={`flex w-full items-center gap-1.5 rounded py-0.5 text-left transition hover:text-[var(--accent)] ${candidatesOpen ? 'mb-1.5' : ''}`}
+        >
+          <ChevronDown size={14} className={`shrink-0 transition-transform duration-150 ${candidatesOpen ? '' : '-rotate-90'}`} />
+          <h3 className="flex-1 font-medium">候选片段</h3>
+          <span className="text-[10.5px] tabular-nums text-[var(--text-muted)]">{filtered.length} / {candidates.length}</span>
+        </button>
+        {candidatesOpen && <>
+          <div className="mb-2 flex flex-wrap gap-1" aria-label="候选显示范围"><button type="button" aria-pressed={candidateScope === 'range'} className={`${btn} ${candidateScope === 'range' ? 'border-[var(--accent)] text-[var(--accent)]' : ''}`} onClick={() => setCandidateScope('range')}>当前段</button><button type="button" aria-pressed={candidateScope === 'product'} className={`${btn} ${candidateScope === 'product' ? 'border-[var(--accent)] text-[var(--accent)]' : ''}`} onClick={() => setCandidateScope('product')}>该商品全部讲解</button></div>
+          {ranges.filter(range => range.kind === 'historical-analysis' || (range.kind === 'confirmed-inspection' && analysis.intervals.some(interval => interval.joinedScopeIds?.includes(range.id)))).map(range => <div key={range.id} className="mb-2 flex gap-1 transition duration-150"><button className={`${btn} min-w-0 flex-1 text-left`} aria-pressed={selected.intervalId === range.id} onClick={() => selectRange(range)}>{range.kind === 'historical-analysis' ? '历史话术' : '原分析范围'} · {sourceTime(range.startMs)} – {sourceTime(range.endMs)}</button>{onCompose && <button className={btn} onClick={() => { const saved = savedStructureRange(analysis, range); onCompose({ sourceId: saved.sourceId, productId: saved.productId, intervalId: saved.id, startMs: saved.startMs, endMs: saved.endMs }, false); }}>查看旧结构</button>}</div>)}
+          <p className="mb-2 text-[10.5px] text-[var(--text-muted)]">按住片段拖到下方成片时间线</p>
+          <div className="mb-2 flex flex-wrap gap-1">{['全部', ...tags].map((t) => { const count = t === '全部' ? candidates.length : candidates.filter((candidate) => hasStructureTag(candidate.tags, t)).length; return <button key={t} aria-pressed={activeTag === t} className={`${btn} ${activeTag === t ? 'ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--surface)]' : 'text-[var(--text-muted)]'}`} style={t === '全部' || activeTag !== t ? undefined : { backgroundColor: structureColor(t).bg, color: structureColor(t).text, borderColor: structureColor(t).border }} onClick={() => onTagChange(t)}>{t} {count}</button>; })}</div>
+          {isDemo ? <p className="mb-2 rounded border border-[var(--accent)]/30 bg-[var(--accent)]/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-[var(--text-muted)]">演示数据：原话、标签和区间均为合成示例，不是实际视频分析。</p> : null}
+          {!candidates.length ? <>{recoveryNotice && <p role="status" data-recovery-notice={recoveryNotice.code} className="mb-2 rounded border border-[var(--border)] bg-[var(--bg-hover)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--text)]">{recoveryNotice.message}</p>}<p className="text-[var(--text-muted)]">{candidateScope === 'range' ? '当前段暂无候选片段。' : '当前商品暂无候选片段。'}</p></> : !filtered.length ? <p className="text-[var(--text-muted)]">此标签暂无候选片段。</p> : <VirtualList key={`${selected.sourceId}:${selected.intervalId}:${candidateScope}:${tag}`} items={filtered} itemKey={c => c.id} estimateHeight={() => 160} label="结构候选列表" maxHeight={360} gap={6} pinnedKey={draggedCandidate} renderItem={c => <article data-candidate-card={c.id} draggable={canDragCandidate(c.id)} onDragStart={(event) => { setDraggedCandidate(c.id); onDragCandidate(c.id, event); }} onDragEnd={() => { setDraggedCandidate(undefined); onDragCandidateEnd(); }} className="rounded border border-[var(--border)] bg-[var(--surface)] p-2"><button className="block w-full text-left" onClick={() => onLocate(c.sourceId, c.startMs, c.id)}><span className="block leading-relaxed">{c.text || '候选片段'}</span><span className="mt-1 block truncate text-[10.5px] text-[var(--text-muted)]" title={name(c.sourceId)}>{name(c.sourceId)} · {sourceTime(c.startMs)} – {sourceTime(c.endMs)}</span></button>{candidateUnavailable(c) && <p className="mt-1 text-[10.5px] text-[var(--warn)]">话术状态尚未核对，暂不可加入成片</p>}<div className="mt-1.5 flex flex-wrap gap-1">{displayStructureTags(c.tags).map((item) => <span key={item} className="rounded border px-1.5 py-0.5 text-[10px]" style={{ backgroundColor: structureColor(item).bg, color: structureColor(item).text, borderColor: structureColor(item).border }}>{item}</span>)}</div><div className="mt-2 flex gap-1"><button className={`${btn} shrink-0 whitespace-nowrap`} onClick={() => onLocate(c.sourceId, c.startMs, c.id, true)}>预览</button><button className={`${btn} shrink-0 whitespace-nowrap`} disabled={candidateUnavailable(c)} onClick={() => onAddCandidate(c.id)}>加入成片</button></div></article>} />}
+        </>}
       </section>
     </>}
     <div className="order-3 shrink-0 border-t border-[var(--border)] px-3 py-2">{onReturnToProject ? <p className="text-[11px] text-[var(--text-muted)]">这里沿用原工程的分析。商品范围和分析在原工程管理，当前个人草稿单独保存。</p> : details}</div>

@@ -17,6 +17,50 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.99', date: '2026-11-29', notes: {
+      en: [
+        { kind: 'improved', text: 'Whole-live re-analysis now permanently reuses existing transcripts with live phased progress.' },
+        { kind: 'improved', text: 'Suspense/anchor price hooks now place the immediate reveal follow-up right in slot 2.' },
+        { kind: 'new', text: 'Added a No-Price Seeding plan mode for quote-free long explanations (excluded from auto-select).' },
+        { kind: 'fixed', text: 'Blocked negative care warnings and off-topic schedule lines from being tagged as selling points.' },
+        { kind: 'fixed', text: 'Fixed forward-lean camera gestures being misclassified as head-down rejects.' },
+        { kind: 'improved', text: 'Made the candidate clips section collapsible and collapsed by default.' },
+      ],
+      'zh-CN': [
+        { kind: 'improved', text: '整场重新分析默认永久复用已有转写，并显示分阶段实时进度条。' },
+        { kind: 'improved', text: '悬念/价格对比钩子支持第 2 刀即时报价承接，并保留独立钩子的自由发挥空间。' },
+        { kind: 'new', text: '新增无报价纯种草版结构模式（标黄提示，不计入默认全选）。' },
+        { kind: 'fixed', text: '拦截“不能机洗”“明天来”等注意事项和场次预告误标为卖点。' },
+        { kind: 'fixed', text: '修复主播前倾凑近镜头交互被误判为低头遮挡的问题。' },
+        { kind: 'improved', text: '候选片段区改为可折叠收缩栏并默认收起，减少界面干扰。' },
+      ],
+      ja: [
+        { kind: 'improved', text: 'ライブ全体再分析で既存文字起こしを恒久再利用し、段階別プログレスバーを追加。' },
+        { kind: 'improved', text: 'サスペンス・価格対比フックの2手目での即時価格開示を許可。' },
+        { kind: 'new', text: '価格提示なしの長尺紹介向けに「価格なし種まき版」モードを追加（全選択対象外）。' },
+        { kind: 'fixed', text: '洗濯注意や次回予告がセールスポイントとして誤検出される問題を修正。' },
+        { kind: 'fixed', text: 'カメラへ前傾するジェスチャーが伏せ顔拒否と誤判定される問題を修正。' },
+        { kind: 'improved', text: '候補クリップ欄を折りたたみ可能にし、初期状態で閉じるように変更。' },
+      ],
+      ko: [
+        { kind: 'improved', text: '전체 재분석 시 기존 전사를 영구 재사용하며 단계별 진행률 표시줄을 제공합니다.' },
+        { kind: 'improved', text: '가격 대비/서스펜스 훅 바로 뒤 2번째 슬롯에서 즉시 가격 공개를 허용합니다.' },
+        { kind: 'new', text: '무호가 순수 시딩 플랜 모드를 추가했습니다(전체 선택에서 제외).' },
+        { kind: 'fixed', text: '세탁 주의사항과 다음 방송 예고가 셀링포인트로 오분류되는 문제를 차단했습니다.' },
+        { kind: 'fixed', text: '카메라를 향해 상체를 숙이는 동작이 고개 숙임 거부로 오판되던 문제를 수정했습니다.' },
+        { kind: 'improved', text: '후보 클립 섹션을 접을 수 있게 하고 기본 접힘 상태로 변경했습니다.' },
+      ],
+      es: [
+        { kind: 'improved', text: 'El reanálisis completo reutiliza transcripciones existentes y muestra progreso por fases.' },
+        { kind: 'improved', text: 'Los ganchos de contraste de precio ahora permiten revelar la oferta justo en el corte 2.' },
+        { kind: 'new', text: 'Nuevo modo Siembra sin precio para explicaciones largas sin oferta (excluido de autoselección).' },
+        { kind: 'fixed', text: 'Se bloquean avisos de lavado negativo y horarios fuera de tema como puntos de venta.' },
+        { kind: 'fixed', text: 'Corregido el falso rechazo por inclinarse hacia la cámara durante la presentación.' },
+        { kind: 'improved', text: 'La sección de clips candidatos ahora es plegable y aparece contraída por defecto.' },
+      ],
+    },
+  },
+  {
     version: '0.2.98', date: '2026-11-28', notes: {
       en: [
         { kind: 'fixed', text: 'Visually verified on-camera host speech split by mic or posture shifts is no longer dropped as offscreen assistant chatter.' },

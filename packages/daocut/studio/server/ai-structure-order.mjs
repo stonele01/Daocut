@@ -7,7 +7,7 @@ import {
   buildSiblingExclusionPool,
   validateSiblingVariantExclusion,
 } from './structure-composition.mjs';
-import { analyzeSpeakers, canSafelyMoveOrDropClip, hasDanglingTrailingConjunction, hasHardOrderControlDirective, hasHeadlessCausalResultPrefix, hasIncompleteCausalSetup, hasLiveDemoPromise, hasNumericPriceDigit, hasTrailingBecauseClause, hasTrailingStutterClause, healSemanticBreathingBlocks, isAttachedSpecOfferPatch, isHeadlessNumericQuote, isHostConfirmedSpeech, isLiveDemoShowcase, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation, mergeAdjacentCleanClips, MIN_CUT_DURATION_MS, UNSAFE_MOVE_PREFIX_RE } from './speech-granularity.mjs';
+import { analyzeSpeakers, canSafelyMoveOrDropClip, hasDanglingTrailingConjunction, hasHardOrderControlDirective, hasHeadlessCausalResultPrefix, hasIncompleteCausalSetup, hasLiveDemoPromise, hasNumericPriceDigit, hasTrailingBecauseClause, hasTrailingStutterClause, healSemanticBreathingBlocks, isAttachedSpecOfferPatch, isHeadlessNumericQuote, isHostConfirmedSpeech, isLiveDemoShowcase, isLiveInteractionPurchaseFiller, isNonSellingPointCareOrSchedule, isPriceComparisonText, isSoftAudienceRecommendation, mergeAdjacentCleanClips, MIN_CUT_DURATION_MS, UNSAFE_MOVE_PREFIX_RE } from './speech-granularity.mjs';
 import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
 
 export { computePostHookOverlap, buildSiblingExclusionPool, validateSiblingVariantExclusion };
@@ -16,6 +16,21 @@ export const AI_STRUCTURE_ORDER_VERSION = 'ai-structure-plans-v4';
 // Only the reader of verified historical rows supplies this in-memory set.
 export const reviewedCoreSequences = Symbol('reviewedCoreSequences');
 export const AI_STRUCTURE_ORDER_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v4.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
+
+const SUSPENSE_HOOK_RE = /(?:你猜.*多少钱|猜.*多少钱|花我\s*\d+|买.*花.*\d+|怎么这么便宜|为什么卖这?个?价|卖多少钱[？?])/u;
+
+/**
+ * Distinguish suspense/anchor-price contrast hooks ("刚买了一个口袋杯花我135" / "你猜多少钱")
+ * that invite an immediate slot-2 reveal quote from self-contained hooks (like 007 "卖39我生意还干不").
+ */
+export function isSuspenseOrAnchorContrastHook(clip, priceDecisions) {
+  if (!clip) return false;
+  const dec = priceDecisions instanceof Map ? priceDecisions.get(clip.candidateId) : null;
+  if (dec?.kind === 'current') return false;
+  if (dec && ['reference', 'superseded'].includes(dec.kind)) return true;
+  if (isPriceComparisonText(clip.text, clip.roles)) return true;
+  return SUSPENSE_HOOK_RE.test(String(clip.text ?? ''));
+}
 const SPEED = 1.3;
 const STANDARD_MIN_SOURCE_MS = 39000;
 const SHORT_MIN_SOURCE_MS = 18000;
@@ -131,6 +146,14 @@ export function inspectAiOrderInput(engineInput) {
     }
     if (engineInput.editorGradeRules && !item.review?.roles?.includes('purchase') && hasHardOrderControlDirective(item.text)) {
       add('AI_PREMATURE_PURCHASE_CTA', '含“不要占订单/手机调到最快/一共XX件…/踢出未付款”等强控场订单指令，严禁伪装成中段卖点进入候选池。');
+    }
+    if (engineInput.editorGradeRules && item.review?.roles?.includes('core') && isNonSellingPointCareOrSchedule(item.text)) {
+      const remaining = item.review.roles.filter(role => role !== 'core');
+      if (remaining.length && !/(?:明天来|明天给你上|删掉)/u.test(String(item.text ?? ''))) {
+        item.review.roles = remaining;
+      } else {
+        add('AI_ORDER_NON_SELLING_POINT', '洗护限制提醒或公屏排期预告句，不作为核心卖点进入成片。');
+      }
     }
     if (engineInput.editorGradeRules && (item.endMs - item.startMs) < MIN_CUT_DURATION_MS) add('AI_ORDER_CLIP_TOO_SHORT', `片段不足 ${MIN_CUT_DURATION_MS}ms（原速），存在闪帧碎刀风险，不能进入主成片。`);
     const range = candidate?.cueRange;
@@ -441,10 +464,11 @@ function checkedSequences(input, sequences, inspected, options = {}) {
           const earlierStage4 = clips.slice(1, idx).find(prev => isPureStage4OfferOrPrice(prev));
           if (earlierStage4) {
             const offerIdx = clips.indexOf(earlierStage4);
+            const immediateSuspenseReveal = offerIdx === 1 && isSuspenseOrAnchorContrastHook(clips[0], priceDecisions);
             const hasPriorSubstantive = clips.slice(0, offerIdx).some(c => c.roles.some(r => ['core', 'pain', 'trust'].includes(r)) && !isPureStage4OfferOrPrice(c));
             const trailingStage3 = clips.slice(offerIdx + 1).filter(c => isStage3(c));
             const chronologicalAfterOffer = trailingStage3.length <= 3 && trailingStage3.every(c => c.sourceId === earlierStage4.sourceId && c.startMs >= earlierStage4.startMs);
-            if (!(hasPriorSubstantive && chronologicalAfterOffer)) {
+            if (!immediateSuspenseReveal && !(hasPriorSubstantive && chronologicalAfterOffer)) {
               reject(
                 'AI_MISPLACED_OFFER_OR_PRICE',
                 '福利与价格机制（offer/price）必须放在痛点与卖点（Stage ③）讲透之后集中交代，不能插在卖点之前。',
