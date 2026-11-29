@@ -75,6 +75,12 @@ export function createAiVariantsRequest(input, { openingIds, targetVariants, tar
   return request;
 }
 
+const isValidIdSequence = seq => Array.isArray(seq) && seq.length > 0 && seq.every(id => typeof id === 'string' && id.length > 0);
+function normalizeVariantPlans(plans) {
+  if (!Array.isArray(plans)) return plans;
+  return plans.flatMap(entry => (Array.isArray(entry) && entry.length > 0 && entry.every(isValidIdSequence) ? entry : [entry]));
+}
+
 function checkFormat(value) {
   if (!record(value) || value.schema !== AI_STRUCTURE_VARIANTS_VERSION || !Array.isArray(value.plans)
     || Object.keys(value).some(key => !['schema', 'plans'].includes(key))) {
@@ -87,7 +93,8 @@ function checkFormat(value) {
 }
 
 export function validateAiStructureVariants(input, value, { openingIds, previous = [], targetVariants, targetCounts, priceDecisions } = {}) {
-  checkFormat(value);
+  const normalizedValue = record(value) && Array.isArray(value.plans) ? { ...value, plans: normalizeVariantPlans(value.plans) } : value;
+  checkFormat(normalizedValue);
   const inspected = inspectAiVariantsInput(input.engineInput), targets = targetsFor(inspected, openingIds);
   const hasTargets = targetVariants !== undefined || targetCounts !== undefined;
   if (hasTargets) countsFor(inspected, targets, targetVariants, targetCounts);
@@ -96,7 +103,7 @@ export function validateAiStructureVariants(input, value, { openingIds, previous
   const seenRoutes = new Set(history.map(sequence => routeFor(sequence, reviews)));
   const seenPlayback = new Set(previousChecked.plans.map(plan => plan.id));
   const plans = [], sequences = [], issues = [];
-  value.plans.forEach((sequence, row) => {
+  normalizedValue.plans.forEach((sequence, row) => {
     const reject = (code, message) => issues.push({ code, message: `AI 方案 ${row + 1}：${message}`, row, openingId: sequence[0] });
     if (!targets.includes(sequence[0])) {
       reject('AI_VARIANT_OPENING_TARGET', '首条话术不属于本轮指定开头；不能用其他开头代替本轮目标。'); return;

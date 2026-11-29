@@ -378,7 +378,9 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
         s.products[product.id].compose = {
           status: current.status === 'complete' || (current.plans?.length ?? 0) > 0 ? 'complete' : 'failed',
           planCount: current.plans?.length ?? 0,
-          ...(current.status !== 'complete' && current.issues?.length ? { error: current.issues[0].message } : {}),
+          ...(current.status !== 'complete' && current.issues?.length
+            ? { error: ([...current.issues].reverse().find(i => i.code === 'AI_STRUCTURE_FAILED') ?? current.issues[0]).message }
+            : {}),
         };
       });
     } catch (error) {

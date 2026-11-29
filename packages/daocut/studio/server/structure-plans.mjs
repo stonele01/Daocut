@@ -693,7 +693,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
         // A local cut may be unusable even when the current project still holds
         // the exact cut saved by AI. Rebuild the same merged result as the
         // portable baseline, including only independently verified visual extensions.
-        if (!originalsById && visibility === 'local' && savedAttempt?.status === 'complete'
+        if (!originalsById && savedAttempt?.status === 'complete'
           && savedAttempt.id === savedAnalysis.currentRunId && savedAttempt.windows?.every(window => window.status === 'complete' && window.output)) {
           const merged = combineTextStructureWindows({ outputs: savedAttempt.windows.map(window => window.output), sourceId: source.id,
             intervalId: interval.id, cues: [], version: snapshot.payload.version });
@@ -705,7 +705,16 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
           && saved.text === candidate.text && saved.startMs === candidate.startMs && saved.endMs === candidate.endMs
           && (sharedHash(canonicalCandidate(saved)) === sharedHash(canonicalCandidate(candidate))
             || (upgradedFromConflict && isLegacyDuplicateConflictUpgrade(candidate, saved)));
-        if (!fromJournal) return unavailable('PRIVATE_CANDIDATES', `话术原话或起止时间与${baselineLabel}不同，请核对；不会覆盖个人修改`, 'private');
+        const origPc = original?.details?.granularity?.physicalCut;
+        const origVp = original?.details?.granularity?.visualPayoff;
+        const fromSharedBaselineCut = visibility === 'shared'
+          && candidate.origin === 'ai-text'
+          && Boolean(origPc && typeof origPc === 'object')
+          && candidate.text === origPc.cutText
+          && candidate.startMs === origPc.cutStartMs
+          && (candidate.endMs === origPc.cutEndMs
+            || (Boolean(origVp) && Number.isSafeInteger(origVp.extendedEndMs) && candidate.endMs === origVp.extendedEndMs && origVp.baseEndMs === origPc.cutEndMs));
+        if (!fromJournal && !fromSharedBaselineCut) return unavailable('PRIVATE_CANDIDATES', `话术原话或起止时间与${baselineLabel}不同，请核对；不会覆盖个人修改`, 'private');
         excluded.add(publicId);
       }
       candidateMap.set(candidate.id, publicId); if (original.id) candidateMap.set(original.id, publicId);
@@ -754,7 +763,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       && (!liveRef || liveRef === baseline.result.sha256) ? savedAnalysis.visualReview : undefined;
     const visual = localVisual ?? snapshot.payload.visualReview;
     const visualFields = visual ? { visualReview: validateProductVisualReview(visual, scope), visualReviewOrigin: localVisual ? 'local' : visibility, visualReviewStale: typeof visual.productName === 'string' && visual.productName !== product.name } : {};
-    const rawLightVisual = visibility !== 'shared' && savedAnalysis?.lightVisualTags?.status === 'complete' ? savedAnalysis.lightVisualTags.tags : null;
+    const rawLightVisual = savedAnalysis?.lightVisualTags?.status === 'complete' ? savedAnalysis.lightVisualTags.tags : null;
     const lightVisualTags = rawLightVisual ? Object.fromEntries(candidates.flatMap(c => {
       const vt = rawLightVisual[c.id];
       const pubId = candidateMap.get(c.id);
@@ -766,7 +775,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       .filter(pubId => pubId && !excluded.has(pubId));
     return { source, scope, context, ...mediaFields, ...visualFields, ...(hasLightVisual ? { lightVisualTags } : {}), visibility, analysisVersion: baseline.result.sha256, semanticVersion, baselineDescriptor: baseline.descriptor,
       compositionEvidence: { mediaReview: snapshot.payload.mediaReview, visualReview: snapshot.payload.visualReview },
-      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates.filter(candidate => !excluded.has(candidate.id)), cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
+      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates.filter(candidate => !excluded.has(candidate.id)), cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { ...(visibility !== 'shared' ? { localVisualHash: sharedHash(lightVisualTags) } : {}), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
       localCandidateIds: Object.fromEntries(candidates.flatMap(c => { const id = candidateMap.get(c.id); return excluded.has(id) ? [] : [[id, c.id]]; })),
       issues: excluded.size ? [issue('LOCAL_INVALID_PHYSICAL_CUT', `已跳过 ${excluded.size} 条无法通过逐字切点校验或依赖这些切点的本地话术，原结果已保留`)] : [] };
   };

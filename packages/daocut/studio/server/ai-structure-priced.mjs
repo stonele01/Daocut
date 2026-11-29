@@ -264,6 +264,14 @@ const SEEDING_REJECT_TEASER_RE = /(?:还没想好要不要破价|没想好破不
 export function isEligibleNoPriceSeedingLecture(engineInput, decisions, eligibleCores = []) {
   if (!engineInput?.editorGradeRules) return false;
   if ([...decisions.values()].some(d => d.kind === 'current' || d.kind === 'future')) return false;
+  const hasRawCurrentOrFuture = (engineInput.candidates ?? []).some(c => {
+    const kind = c?.details?.composition?.price?.kind;
+    return kind === 'current' || kind === 'future';
+  }) || (engineInput.semanticReview?.entries ?? []).some(entry => {
+    const kind = entry?.price?.kind;
+    return kind === 'current' || kind === 'future';
+  });
+  if (hasRawCurrentOrFuture) return false;
   const scopeDur = Number.isFinite(engineInput.scope?.startMs) && Number.isFinite(engineInput.scope?.endMs)
     ? Math.max(0, engineInput.scope.endMs - engineInput.scope.startMs)
     : 0;

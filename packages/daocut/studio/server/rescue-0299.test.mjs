@@ -6,9 +6,11 @@ import { AI_STRUCTURE_VERSION, validateAiStructureResponse } from './ai-structur
 import { inspectAiOrderInput, isSuspenseOrAnchorContrastHook } from './ai-structure-order.mjs';
 import { flexibleInput, isEligibleNoPriceSeedingLecture } from './ai-structure-priced.mjs';
 import { classifyLocalRgbVisual } from './lightweight-visual-tags.mjs';
-import { createLiveAnalysis } from './live-analysis.mjs';
+import { createLiveAnalysis, structureTranscriptHash } from './live-analysis.mjs';
 import { writeProductAnalysis } from './product-analysis.mjs';
-import { isNonSellingPointCareOrSchedule } from './speech-granularity.mjs';
+import { sharedHash } from './shared-analysis.mjs';
+import { isHostHighEnergyClaim, isNonSellingPointCareOrSchedule } from './speech-granularity.mjs';
+import { createStructurePlanInputReader } from './structure-plans.mjs';
 import { PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_PROMPT } from './text-structure.mjs';
 import { createWholeLivePipeline } from './whole-live-pipeline.mjs';
 
@@ -506,4 +508,237 @@ test('0.2.99 #7: brand-new project with 1 empty placeholder product does not tri
   const after = await pipeline.status(root);
   assert.equal(after.status, 'complete');
   assert.equal(after.totalProducts, 1);
+});
+
+test('0.2.99 #8: shared-mode structure-plans skips unmodified physicalCut failure and forwards lightVisualTags without setting localVisualHash', async t => {
+  await mkdir(makeTempBase(), { recursive: true });
+  const root = await mkdtemp(join(makeTempBase(), 'shared-cut-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  await mkdir(join(root, '.film', 'live-analysis'), { recursive: true });
+  await mkdir(join(root, '.film', 'shared-analysis'), { recursive: true });
+  await mkdir(join(root, 'assets'), { recursive: true });
+  await writeFile(join(root, 'assets', 'live.mp4'), 'synthetic-video');
+
+  const cues = [
+    { startMs: 0, endMs: 5000, text: '气球裤我们卖98的哈，谁要不是卖98谁发不了财。' },
+    { startMs: 5500, endMs: 11000, text: '今天直接98上链接，姐妹们去拍！' },
+  ];
+  const transcript = { cues, words: [] };
+  const source = { id: 's-1', assetPath: 'assets/live.mp4', durationMs: 12000 };
+  const c0Base = {
+    cueRange: [0, 0],
+    tags: ['钩子', '卖点'],
+    details: {
+      subtypes: ['卖点'],
+      reason: '核心卖点',
+      evidence: ['ASR'],
+      context: '完整',
+      repetition: '首次',
+      review: ['仅依据 ASR；画面、声音和句级边界待核实'],
+      composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['hook', 'core'], subject: { kind: 'self', evidence: [0] }, coreIds: ['c-1'], requires: [], conditions: {}, excludes: [], speakerRole: 'host', openingPolicy: 'curated-openings-v1', opening: { group: 'price', followup: 'push' } },
+      granularity: {
+        physicalCut: {
+          mode: 'split-and-excised',
+          sourceStartMs: 0,
+          sourceEndMs: 5000,
+          sourceText: cues[0].text,
+          cutStartMs: 0,
+          cutEndMs: 5000,
+          cutText: '气球裤我们卖98的，谁要不是卖98谁发不了财。',
+          strippedInternal: ['哈'],
+        },
+      },
+    },
+  };
+  const c1Base = {
+    cueRange: [1, 1],
+    tags: ['价格机制', '行动指令'],
+    details: {
+      subtypes: ['报价'],
+      reason: '现价成交',
+      evidence: ['ASR'],
+      context: '完整',
+      repetition: '首次',
+      review: ['仅依据 ASR；画面、声音和句级边界待核实'],
+      composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: ['price', 'purchase'], subject: { kind: 'self', evidence: [1] }, price: { kind: 'current', evidence: [1] }, coreIds: [], requires: [], conditions: {}, excludes: [], speakerRole: 'host', openingPolicy: 'curated-openings-v1' },
+    },
+  };
+  const localCands = [
+    { id: 'loc-0', sourceId: 's-1', productId: 'p-1', intervalId: 'i-1', startMs: 0, endMs: 5000, text: c0Base.details.granularity.physicalCut.cutText, tags: c0Base.tags, details: c0Base.details, cueRange: [0, 0], origin: 'ai-text', version: 'text-structure-v2', runId: 'run-1' },
+    { id: 'loc-1', sourceId: 's-1', productId: 'p-1', intervalId: 'i-1', startMs: 5500, endMs: 11000, text: cues[1].text, tags: c1Base.tags, details: c1Base.details, cueRange: [1, 1], origin: 'ai-text', version: 'text-structure-v2', runId: 'run-1' },
+  ];
+  await writeProductAnalysis(root, {
+    version: 1,
+    sources: [source],
+    products: [{ id: 'p-1', name: '气球裤升级版', sourceIds: ['s-1'] }],
+    intervals: [{ id: 'i-1', productId: 'p-1', sourceId: 's-1', startMs: 0, endMs: 11000, scopeStatus: 'confirmed' }],
+    candidates: localCands,
+    discoveryApplied: [{ sourceId: 's-1', runId: 'run-0' }],
+  }, async () => ({ duration: 12 }));
+
+  const payload = { version: 'text-structure-v2', schema: 'complete-speech-v1', candidates: [c0Base, c1Base], issues: [] };
+  const snapshot = {
+    action: 'analysis',
+    scope: { startMs: 0, endMs: 11000 },
+    taskKey: 'tk-shared-1',
+    sourceIdentity: 'src-ident-1',
+    dataHash: sharedHash({ cues, cueIndices: [0, 1] }),
+    payload,
+  };
+  const receiptSha = sharedHash(snapshot);
+  await writeFile(join(root, '.film', 'shared-analysis', `${'a'.repeat(64)}.json`), JSON.stringify({
+    sourceId: 's-1',
+    status: 'complete',
+    descriptor: { taskKey: 'tk-shared-1', sourceIdentity: 'src-ident-1', localScope: { productId: 'p-1', intervalId: 'i-1' } },
+    snapshot,
+    result: { sha256: receiptSha },
+  }));
+  await writeFile(join(root, '.film', 'live-analysis', `${sharedHash('s-1')}.json`), JSON.stringify({
+    version: 1,
+    analyses: {
+      'i-1': {
+        status: 'complete',
+        currentRunId: 'run-1',
+        sharedRef: { sha256: receiptSha },
+        transcriptHash: structureTranscriptHash(transcript),
+        lightVisualTags: { status: 'complete', tags: { 'loc-1': { vlmLabel: 'host_up_facing', visualReject: false, shotScale: 'medium' } } },
+      },
+    },
+    attempts: { 'run-1': { id: 'run-1', status: 'complete', windows: [] } },
+  }));
+
+  const readInput = createStructurePlanInputReader({ readTranscript: async () => transcript });
+  const sharedRes = await readInput(root, { sourceId: 's-1', productId: 'p-1', intervalId: 'i-1' });
+  assert.equal(sharedRes.visibility, 'shared');
+  assert.equal(sharedRes.issues.some(i => i.code === 'PRIVATE_CANDIDATES'), false);
+  assert.equal(sharedRes.issues.some(i => i.code === 'LOCAL_INVALID_PHYSICAL_CUT'), true);
+  assert.equal(sharedRes.engineInput.candidates.length, 1);
+  assert.equal(Object.keys(sharedRes.engineInput.localVisualTags ?? {}).length, 1);
+  assert.equal(sharedRes.engineInput.localVisualHash, undefined);
+
+  // Manual text edit must STILL trigger PRIVATE_CANDIDATES
+  const tampered = structuredClone(localCands);
+  tampered[0].text = '人工改写的话术内容';
+  await writeProductAnalysis(root, {
+    version: 1,
+    sources: [source],
+    products: [{ id: 'p-1', name: '气球裤升级版', sourceIds: ['s-1'] }],
+    intervals: [{ id: 'i-1', productId: 'p-1', sourceId: 's-1', startMs: 0, endMs: 11000, scopeStatus: 'confirmed' }],
+    candidates: tampered,
+    discoveryApplied: [{ sourceId: 's-1', runId: 'run-0' }],
+  }, async () => ({ duration: 12 }));
+  const edited = await readInput(root, { sourceId: 's-1', productId: 'p-1', intervalId: 'i-1' });
+  assert.equal(edited.visibility, 'private');
+  assert.equal(edited.issues.some(i => i.code === 'PRIVATE_CANDIDATES'), true);
+});
+
+test('0.2.99 #9: blocks noPriceSeeding whenever raw candidates contain current/future quote and rescues high-energy host deals', () => {
+  const mkRev = (text, roles, priceKind = 'current', speakerRole = 'offscreen_assistant', emotionHook = true) => ({
+    candidate: { id: 'q1', text, cueRange: [0, 0], tags: ['价格机制'], details: { review: [] } },
+    review: {
+      roles,
+      requires: [],
+      conditions: {},
+      speakerRole,
+      emotionHook,
+      subject: { kind: 'self', evidence: [0] },
+      ...(priceKind ? { price: { kind: priceKind, evidence: [0] } } : {}),
+    },
+  });
+  for (const line of ['今天刷新去拍，999。', '只要你不要奶茶裤，我直接给你干59。', '999。', '59就是小衫的价格。']) {
+    const { candidate, review } = mkRev(line, ['price']);
+    assert.equal(isHostHighEnergyClaim(candidate, review), true, `expected host deal rescue for: ${line}`);
+  }
+  for (const chatter of ['改好了吗', '先不上']) {
+    const { candidate, review } = mkRev(chatter, ['purchase'], null);
+    assert.equal(isHostHighEnergyClaim(candidate, review), false, `must keep crew chatter blocked: ${chatter}`);
+  }
+
+  const seededRawPriceInput = {
+    editorGradeRules: true,
+    scope: { startMs: 0, endMs: 120000 },
+    cues: [{ startMs: 0, endMs: 5000, text: '今天刷新去拍，999。' }, { startMs: 6000, endMs: 12000, text: '羊毛大衣保暖显瘦。' }],
+    candidates: [
+      { id: 'p-raw', text: '今天刷新去拍，999。', tags: ['价格机制'], details: { composition: { roles: ['price'], price: { kind: 'current', evidence: [0] } } } },
+      { id: 'k1', text: '羊毛保暖。', tags: ['卖点'], details: { composition: { roles: ['core'], subject: { kind: 'self' } } } },
+      { id: 'k2', text: '显瘦版型。', tags: ['卖点'], details: { composition: { roles: ['core'], subject: { kind: 'self' } } } },
+    ],
+  };
+  assert.equal(isEligibleNoPriceSeedingLecture(seededRawPriceInput, new Map(), ['k1', 'k2']), false);
+});
+
+test('0.2.99 #10: normalizes strictly-valid 3D grouped variant plans into flat 2D sequences while keeping malformed items rejected', () => {
+  const cues = [
+    { startMs: 0, endMs: 10000, text: '怎么做的这个价格呀？这条裤子卖39太离谱了！' },
+    { startMs: 10200, endMs: 20500, text: '高腰微喇剪裁拉长腿部线条，小个子也能穿。' },
+    { startMs: 20800, endMs: 31000, text: '内里奥粒绒密实保暖，冬天一条过冬不臃肿。' },
+    { startMs: 31200, endMs: 41000, text: '今天只要39元，三二一上车抓紧拍！' },
+  ];
+  const candidates = [
+    { id: 'c0', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 0, endMs: 10000, cueRange: [0, 0], text: cues[0].text, tags: ['钩子'], details: { composition: comp(['hook'], { opening: { group: 'g1', followup: 'f1' } }) } },
+    { id: 'c1', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 10200, endMs: 20500, cueRange: [1, 1], text: cues[1].text, tags: ['卖点'], details: { composition: { ...comp(['core']), coreIds: ['k1'], coreTier: 'primary' } } },
+    { id: 'c2', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 20800, endMs: 31000, cueRange: [2, 2], text: cues[2].text, tags: ['卖点'], details: { composition: { ...comp(['core']), coreIds: ['k2'], coreTier: 'secondary' } } },
+    { id: 'c3', sourceId: 'src-1', productId: 'prod-1', intervalId: 'int-1', startMs: 31200, endMs: 41000, cueRange: [3, 3], text: cues[3].text, tags: ['价格机制', '行动指令'], details: { composition: comp(['price', 'purchase'], { price: { kind: 'current', evidence: [3] } }) } },
+  ];
+  const input = makeEditorInput({ cues, candidates, scopeEndMs: 41000, editorGradeRules: true, wholeLiveRules: true });
+  const ok = validateAiStructureResponse(input, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: [{ id: 'c3', kind: 'current', evidence: [3] }],
+    plans: [[['c0', 'c1', 'c2', 'c3']]],
+  });
+  assert.equal(ok.plans.length, 1);
+
+  assert.throws(() => validateAiStructureResponse(input, {
+    schema: AI_STRUCTURE_VERSION,
+    prices: [{ id: 'c3', kind: 'current', evidence: [3] }],
+    plans: [[{ id: 'bad' }]],
+  }), /每条变体/);
+});
+
+test('0.2.99 #11: whole-live-pipeline stores AI_STRUCTURE_FAILED reason in compose.error instead of misleading issues[0]', async t => {
+  await mkdir(makeTempBase(), { recursive: true });
+  const root = await mkdtemp(join(makeTempBase(), 'compose-err-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  await mkdir(join(root, 'assets'), { recursive: true });
+  await writeFile(join(root, 'assets', 'live.mp4'), 'synthetic-video');
+  await writeProductAnalysis(root, {
+    version: 1,
+    sources: [{ id: 'src-1', assetPath: 'assets/live.mp4', durationMs: 60000 }],
+    products: [{ id: 'prod-1', name: '棉马甲', sourceIds: ['src-1'] }],
+    intervals: [{ id: 'int-1', productId: 'prod-1', sourceId: 'src-1', startMs: 0, endMs: 60000, scopeStatus: 'confirmed' }],
+    candidates: [],
+    discoveryApplied: [{ sourceId: 'src-1', runId: 'run-0' }],
+  }, async () => ({ duration: 60 }));
+
+  const pipeline = createWholeLivePipeline({
+    productWorkflow: {
+      status: async () => ({ transcription: { status: 'complete' }, discoveryReady: true }),
+      plan: async () => ({ enabled: false }),
+      execute: async () => {},
+      wait: async () => {},
+    },
+    discovery: { view: async () => ({ status: 'complete', products: [{ id: 'prod-1', name: '棉马甲', intervals: [{ id: 'int-1' }] }] }) },
+    liveAnalysis: { analyze: async () => {}, wait: async () => {}, view: async () => ({ analysis: { status: 'complete', stale: false } }) },
+    structurePlans: {
+      status: async () => ({
+        status: 'failed',
+        taskKey: 'tk-err',
+        version: AI_STRUCTURE_VERSION,
+        plans: [],
+        issues: [
+          { code: 'AI_STRUCTURE_NOTICE', message: '“行缝工艺”疑为“绗缝工艺”ASR误识，按原话保留。' },
+          { code: 'AI_STRUCTURE_FAILED', message: '本批未完成：模型输出 JSON 无效；已有方案和返回保留，不自动重发' },
+        ],
+      }),
+      generate: async () => ({ status: 'failed', plans: [], issues: [] }),
+      wait: async () => {},
+    },
+  });
+
+  await pipeline.start(root, { confirmed: true, mode: 'resume', maxConcurrency: 1 });
+  await pipeline.wait(root);
+  const res = await pipeline.status(root);
+  assert.match(res.products['prod-1'].compose.error, /模型输出 JSON 无效/);
 });

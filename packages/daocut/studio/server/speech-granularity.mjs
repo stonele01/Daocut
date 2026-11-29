@@ -1499,8 +1499,8 @@ export function isNonSellingPointCareOrSchedule(text) {
 const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|改好了没|老板|扣个?[1一]|打个?[1一]|换好?电池|拿个?样板|拿一?下(?:样品|链接)|杂音|找我们啊|好了[，,]?过款了|多少米[？?]?$)/u;
 const OFFSCREEN_REVIEW_NOTE_RE = /助播\/场控插话|offscreen_assistant/u;
 const ADVISORY_NOTE_SELF_RE = /(?:仅依据\s*ASR|未检查原音及画面|库存还是名额|现场操作指令|数量关系不明确|依存前文|对比基准)/u;
-const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|只收你|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍)|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*(?:上|清)(?:$|[\s，,。！？!?])|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$)))/u;
-const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍|改价\s*(?:\d|[零一二两三四五六七八九十百])|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$))|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
+const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|只收你|直接给你(?:干|做|拍|上)\s*(?:\d|[零一二两三四五六七八九十百])|(?:今天)?刷新去拍|谈到了.{0,12}(?:\d+|[零一二两三四五六七八九十百]+)(?:块钱?|元)|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍)|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*(?:上|清)(?:$|[\s，,。！？!?])|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$)))/u;
+const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍|直接给你(?:干|做|拍|上)\s*(?:\d|[零一二两三四五六七八九十百])|(?:今天)?刷新去拍|谈到了.{0,12}(?:\d+|[零一二两三四五六七八九十百]+)(?:块钱?|元)|改价\s*(?:\d|[零一二两三四五六七八九十百])|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$))|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
 export const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但是|但|不过|而是|要不然|否则|然后|同时|另外|还有|以及|它这个|这也是为什么|正因为|那这样的话)/u;
 
 /**
@@ -1519,6 +1519,10 @@ export function isHostHighEnergyClaim(candidate, review, vt) {
   if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
   const text = String(candidate?.text ?? '').trim();
   if (!text || OFFSCREEN_EXCLUSION_RE.test(text)) return false;
+  const isStandaloneCurrentQuote = review.price?.kind === 'current'
+    && /(?:^\s*\d+(?:\.\d{1,2})?(?:块钱?|元)?[。！! ]*$|(?:\d+(?:\.\d{1,2})?)\s*就是.{0,8}(?:价格|价))/u.test(text)
+    && (review.emotionHook === true || review.emotion === 'angry' || review.emotion === 'excited' || review.roles.includes('price'));
+  if (isStandaloneCurrentQuote) return true;
   if (!HOST_HIGH_ENERGY_CLAIM_RE.test(text)) return false;
   return review.emotionHook === true
     || review.highVolume === true
