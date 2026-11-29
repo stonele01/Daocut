@@ -763,7 +763,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       && (!liveRef || liveRef === baseline.result.sha256) ? savedAnalysis.visualReview : undefined;
     const visual = localVisual ?? snapshot.payload.visualReview;
     const visualFields = visual ? { visualReview: validateProductVisualReview(visual, scope), visualReviewOrigin: localVisual ? 'local' : visibility, visualReviewStale: typeof visual.productName === 'string' && visual.productName !== product.name } : {};
-    const rawLightVisual = savedAnalysis?.lightVisualTags?.status === 'complete' ? savedAnalysis.lightVisualTags.tags : null;
+    const rawLightVisual = visibility !== 'shared' && savedAnalysis?.lightVisualTags?.status === 'complete' ? savedAnalysis.lightVisualTags.tags : null;
     const lightVisualTags = rawLightVisual ? Object.fromEntries(candidates.flatMap(c => {
       const vt = rawLightVisual[c.id];
       const pubId = candidateMap.get(c.id);
@@ -775,7 +775,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       .filter(pubId => pubId && !excluded.has(pubId));
     return { source, scope, context, ...mediaFields, ...visualFields, ...(hasLightVisual ? { lightVisualTags } : {}), visibility, analysisVersion: baseline.result.sha256, semanticVersion, baselineDescriptor: baseline.descriptor,
       compositionEvidence: { mediaReview: snapshot.payload.mediaReview, visualReview: snapshot.payload.visualReview },
-      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates.filter(candidate => !excluded.has(candidate.id)), cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { ...(visibility !== 'shared' ? { localVisualHash: sharedHash(lightVisualTags) } : {}), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
+      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates.filter(candidate => !excluded.has(candidate.id)), cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
       localCandidateIds: Object.fromEntries(candidates.flatMap(c => { const id = candidateMap.get(c.id); return excluded.has(id) ? [] : [[id, c.id]]; })),
       issues: excluded.size ? [issue('LOCAL_INVALID_PHYSICAL_CUT', `已跳过 ${excluded.size} 条无法通过逐字切点校验或依赖这些切点的本地话术，原结果已保留`)] : [] };
   };

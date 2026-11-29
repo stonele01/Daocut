@@ -510,7 +510,7 @@ test('0.2.99 #7: brand-new project with 1 empty placeholder product does not tri
   assert.equal(after.totalProducts, 1);
 });
 
-test('0.2.99 #8: shared-mode structure-plans skips unmodified physicalCut failure and forwards lightVisualTags without setting localVisualHash', async t => {
+test('0.2.99 #8: shared-mode structure-plans skips unmodified physicalCut failure and keeps local lightVisualTags out of shared engineInput', async t => {
   await mkdir(makeTempBase(), { recursive: true });
   const root = await mkdtemp(join(makeTempBase(), 'shared-cut-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
@@ -602,7 +602,7 @@ test('0.2.99 #8: shared-mode structure-plans skips unmodified physicalCut failur
         currentRunId: 'run-1',
         sharedRef: { sha256: receiptSha },
         transcriptHash: structureTranscriptHash(transcript),
-        lightVisualTags: { status: 'complete', tags: { 'loc-1': { vlmLabel: 'host_up_facing', visualReject: false, shotScale: 'medium' } } },
+        lightVisualTags: { status: 'complete', tags: { 'loc-1': { vlmLabel: 'head_down_reject', visualReject: true, shotScale: 'medium' } } },
       },
     },
     attempts: { 'run-1': { id: 'run-1', status: 'complete', windows: [] } },
@@ -614,8 +614,10 @@ test('0.2.99 #8: shared-mode structure-plans skips unmodified physicalCut failur
   assert.equal(sharedRes.issues.some(i => i.code === 'PRIVATE_CANDIDATES'), false);
   assert.equal(sharedRes.issues.some(i => i.code === 'LOCAL_INVALID_PHYSICAL_CUT'), true);
   assert.equal(sharedRes.engineInput.candidates.length, 1);
-  assert.equal(Object.keys(sharedRes.engineInput.localVisualTags ?? {}).length, 1);
+  assert.equal(sharedRes.lightVisualTags, undefined);
+  assert.equal(sharedRes.engineInput.localVisualTags, undefined);
   assert.equal(sharedRes.engineInput.localVisualHash, undefined);
+  assert.equal(inspectAiOrderInput(sharedRes.engineInput).issues.some(i => i.code === 'AI_ORDER_VISUAL_REJECT'), false);
 
   // Manual text edit must STILL trigger PRIVATE_CANDIDATES
   const tampered = structuredClone(localCands);
