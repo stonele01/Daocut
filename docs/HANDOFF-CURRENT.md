@@ -19,6 +19,8 @@
   - **02 提示词向后兼容（`prompts/02-analyze-speech-curated-v5.txt` / `approved-prompts.mjs` / `text-structure.mjs` / `live-analysis.mjs`）**：把 `0.2.98`（`e99c151`）原版 `02` 提示词保留为 `PREVIOUS_V5_*` 历史识别版本，确保升级到 `0.2.99` 后既有 `0.2.98` 话术分析缓存保持 `status: 'complete', stale: false` 可直接供 `03` 复用，不会误触发整场话术失效。
   - **11.24 隔离真实 `03`（`deepseek-flash`）7 品抽检 + 052 收尾拦截加固（`ai-structure-priced.mjs` / `rescue-0299.test.mjs`）**：
     - 在零修改 `.tmp/e2e-real-1124` 与生产目录前提下拷贝隔离副本跑完 `03`：`017 微喇加绒裤` `0 -> 5`（全部 `noPriceSeeding: true`，0 参考价泄漏）、`022 妆前隔离乳` `0 -> 5`（全部 `noPriceSeeding: true`，0 参考价泄漏）、`025 保温杯` 输出 `8` 条（命中 `hookImmediateReveal: true` 悬念即时承接）、`007 微喇加绒裤` `13 -> 16` 条；反例 `024 口红` `0` 条、`056 黄金裤` `0` 条；实测同时抓出 `052 羊毛外套` 因真实原话用「一会等我敏姐来了给你们报价 / 明天买行吗」收尾导致误出 `33` 条无价种草方案，已将 `等.{0,10}报价|报价.{0,8}等你|明天买|明天再(?:买|播|来)|你们累了吧` 补入 `SEEDING_REJECT_TEASER_RE` 与 `hasAbortedPriceTeaseWithoutCurrent`，随后在 `017/022/052/056` 真实输入重放与 `羊毛大衣`（`AI_ORDER_NON_SELLING_POINT` 命中「不能机洗」）离线校验全部通过（`55/55` 单元测试 + `typecheck` + `build` 均退出码 `0`）。
+  - **11.27 整场新工程空占位商品误报 409 修复（`whole-live-pipeline.mjs` / `StructureWorkspace.tsx` / `rescue-0299.test.mjs`）**：
+    - 实跑 `P:\往期录播\小米直播素材\11.27整场\11.27.mp4` 点火时发现新建空白工程默认自带 1 个未拆品空占位商品（`intervals: []`、无 `discoveryApplied`/`manualEdits`），导致 `inspectExisting` 与前端 `localHasData` 误判 `productCount = 1` 并弹出 `WHOLE_LIVE_EXISTING_DATA` 409 拦截。已收紧 `hasRealProducts` 判定（需存在 `intervalCount > 0`、`discoveryApplied`、`manualEdits` 或多商品才计入已有成果），补入回归测试 `0.2.99 #7`（`rescue-0299` + `milestone1-whole-live` 11/11 全通过，`npx pnpm@9.15.9 typecheck` 与 `build` 退出码 `0`）。
 - **待后续确认执行项**：
   - 确认后另行清理 `D:` 空间或指定产物目录打包并推送 `0.2.99` 到公司更新通道，并按需刷新 `011 一码通内衣` 等局部视觉标记或同步最新全量结构产物至 NAS。
 

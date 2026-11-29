@@ -132,8 +132,14 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     const progressPlans = Object.values(saved?.products ?? {}).reduce((sum, p) => sum + (Number(p?.compose?.planCount) || 0), 0);
 
     const transcriptCount = transcriptKeys.size;
-    const productCount = visibleProducts.length;
     const intervalCount = visibleIntervals.length;
+    const hasRealProducts = visibleProducts.length > 0 && (
+      intervalCount > 0
+      || (analysis.discoveryApplied?.length ?? 0) > 0
+      || (analysis.manualEdits?.length ?? 0) > 0
+      || visibleProducts.length > 1
+    );
+    const productCount = hasRealProducts ? visibleProducts.length : 0;
     const candidateCount = (analysis.candidates ?? []).length;
     const analyzedIntervalCount = analyzedKeys.size;
     const planCount = Math.max(planIds.size + fallbackDiskPlans, progressPlans);

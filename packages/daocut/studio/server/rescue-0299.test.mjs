@@ -427,3 +427,83 @@ test('0.2.99 #6: preserves 0.2.98 02-prompt compatibility via PREVIOUS_V5_* so e
   assert.equal(viewed.analysis.status, 'complete', JSON.stringify(viewed.analysis));
   assert.equal(viewed.analysis.stale, false);
 });
+
+test('0.2.99 #7: brand-new project with 1 empty placeholder product does not trigger WHOLE_LIVE_EXISTING_DATA 409', async t => {
+  await mkdir(makeTempBase(), { recursive: true });
+  const root = await mkdtemp(join(makeTempBase(), 'empty-placeholder-'));
+  const oldStudio = process.env.DAOCUT_STUDIO_HOME;
+  const oldShared = process.env.DAOCUT_SHARED_HOME;
+  process.env.DAOCUT_STUDIO_HOME = join(root, 'studio');
+  process.env.DAOCUT_SHARED_HOME = join(root, 'studio');
+  t.after(async () => {
+    if (oldStudio === undefined) delete process.env.DAOCUT_STUDIO_HOME;
+    else process.env.DAOCUT_STUDIO_HOME = oldStudio;
+    if (oldShared === undefined) delete process.env.DAOCUT_SHARED_HOME;
+    else process.env.DAOCUT_SHARED_HOME = oldShared;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await mkdir(join(root, 'assets'), { recursive: true });
+  await writeFile(join(root, 'assets', 'live.mp4'), 'synthetic-video');
+  await writeProductAnalysis(root, {
+    version: 1,
+    sources: [{ id: 'src-1', assetPath: 'assets/live.mp4', durationMs: null }],
+    products: [{ id: 'prod-default', name: '11.27整场', sourceIds: ['src-1'] }],
+    intervals: [],
+    candidates: [],
+  }, async () => ({ duration: 60 }));
+
+  let transcribed = false;
+  let discoveryDone = false;
+  const pipeline = createWholeLivePipeline({
+    productWorkflow: {
+      status: async () => transcribed
+        ? { transcription: { status: 'complete' }, discoveryReady: discoveryDone }
+        : { transcription: { status: 'idle' }, discoveryReady: false },
+      plan: async (_root, input) => ({ enabled: true, action: input.action, sourceId: input.sourceId }),
+      execute: async (_root, { plan }) => {
+        if (plan.action === 'transcription') {
+          transcribed = true;
+          return;
+        }
+        if (plan.action === 'discovery' && !discoveryDone) {
+          discoveryDone = true;
+          await writeProductAnalysis(root, {
+            version: 1,
+            sources: [{ id: 'src-1', assetPath: 'assets/live.mp4', durationMs: 60000 }],
+            products: [{ id: 'prod-1', name: '测试品', sourceIds: ['src-1'] }],
+            intervals: [{ id: 'int-1', productId: 'prod-1', sourceId: 'src-1', startMs: 0, endMs: 60000, scopeStatus: 'confirmed' }],
+            candidates: [],
+            discoveryApplied: [{ sourceId: 'src-1', runId: 'run-1' }],
+          }, async () => ({ duration: 60 }));
+        }
+      },
+      wait: async () => {},
+    },
+    discovery: {
+      view: async () => discoveryDone
+        ? { status: 'complete', products: [{ id: 'prod-1', name: '测试品', intervals: [{ id: 'int-1' }] }] }
+        : { status: 'idle', products: [] },
+    },
+    liveAnalysis: {
+      analyze: async () => {},
+      wait: async () => {},
+      view: async () => ({ analysis: { status: 'complete', stale: false } }),
+    },
+    structurePlans: {
+      status: async () => ({ status: 'complete', taskKey: 'tk-fresh', version: AI_STRUCTURE_VERSION, plans: [{ id: 'p-1', clips: [] }], issues: [] }),
+      generate: async () => ({ status: 'complete', taskKey: 'tk-fresh', version: AI_STRUCTURE_VERSION, plans: [{ id: 'p-1', clips: [] }], issues: [] }),
+      wait: async () => {},
+    },
+  });
+
+  const before = await pipeline.status(root, { includeExisting: true });
+  assert.equal(before.existing.hasExisting, false);
+  assert.equal(before.existing.productCount, 0);
+
+  await pipeline.start(root, { confirmed: true, mode: 'fresh', maxConcurrency: 1 });
+  await pipeline.wait(root);
+  const after = await pipeline.status(root);
+  assert.equal(after.status, 'complete');
+  assert.equal(after.totalProducts, 1);
+});

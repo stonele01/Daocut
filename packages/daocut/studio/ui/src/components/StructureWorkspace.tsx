@@ -543,10 +543,18 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
       acceptWholeLive(latest, false);
       if (latest.status === 'running') return;
       const local = localRes?.analysis;
-      const productCount = local?.products.filter(p => !p.sharedLayoutHidden && !p.joinedInto).length ?? 0;
-      const intervalCount = local?.intervals.filter(i => !i.sharedLayoutHidden && !i.joinedScopeIds?.length).length ?? 0;
+      const visibleProducts = local?.products.filter(p => !p.sharedLayoutHidden && !p.joinedInto) ?? [];
+      const visibleIntervals = local?.intervals.filter(i => !i.sharedLayoutHidden && !i.joinedScopeIds?.length) ?? [];
+      const hasRealProducts = visibleProducts.length > 0 && (
+        visibleIntervals.length > 0
+        || (local?.discoveryApplied?.length ?? 0) > 0
+        || (local?.manualEdits?.length ?? 0) > 0
+        || visibleProducts.length > 1
+      );
+      const productCount = hasRealProducts ? visibleProducts.length : 0;
+      const intervalCount = visibleIntervals.length;
       setLocalCounts({ productCount, intervalCount });
-      const localHasData = Boolean(local && (local.products.length > 0 || local.intervals.length > 0 || local.candidates.length > 0));
+      const localHasData = Boolean(local && (hasRealProducts || intervalCount > 0 || local.candidates.length > 0));
       if (latest.existing?.hasExisting || localHasData) setWholeLiveDialog('existing');
       else setWholeLiveDialog('fresh');
     } catch (e) {
