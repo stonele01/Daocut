@@ -418,8 +418,9 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     { kind: 'opening' as const, key: `opening:${group.key}`, group },
     ...(expandedOpenings.has(group.key) ? group.plans.map(plan => ({ kind: 'plan' as const, key: `plan:${plan.id}`, plan })) : []),
   ]);
-  const usablePlans = (plans?.plans ?? []).filter(plan => !plan.noPriceSeeding && isSavedStructurePlanUsable(plans, plan.id));
-  const usableShown = shown.filter(plan => !plan.noPriceSeeding && isSavedStructurePlanUsable(plans, plan.id));
+  const usablePlans = (plans?.plans ?? []).filter(plan => isSavedStructurePlanUsable(plans, plan.id));
+  const autoSelectPlans = usablePlans.filter(plan => !plan.noPriceSeeding);
+  const autoSelectShown = shown.filter(plan => !plan.noPriceSeeding && isSavedStructurePlanUsable(plans, plan.id));
   const selectedIds = selectedStructurePlanIds(usablePlans, selectedPlans);
   const exportSelected = async (options: StructureBatchExportOptions, overridePlanIds?: string[]) => {
     const targetIds = overridePlanIds ?? selectedIds;
@@ -645,21 +646,23 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
             onClick={() => void handleWholeLiveClick()}
             className={`${button} w-full`}
           >
-            {wholeLiveChecking ? '检测中…' : '整场分析'}
+            {wholeLiveChecking ? '检测中…' : (wholeLive?.status === 'complete' || wholeLive?.existing?.hasExisting ? '重新分析（复用转写）' : '整场分析')}
           </button>
         )}
-        {wholeLive && ['running', 'paused', 'interrupted', 'partial'].includes(wholeLive.status) && (() => {
+        {wholeLive && ['running', 'paused', 'interrupted', 'partial', 'complete'].includes(wholeLive.status) && (() => {
           const srcList = Object.values(wholeLive.sources ?? {});
           const prodList = Object.values(wholeLive.products ?? {});
           const transcribeDone = srcList.length > 0 && srcList.every(s => s.transcribe === 'complete');
           const discoverDone = srcList.length > 0 && srcList.every(s => s.discover === 'complete');
-          const totalProds = prodList.length;
+          const totalProds = Math.max(Number(wholeLive.totalProducts) || 0, prodList.length);
           const analyzedProds = prodList.filter(p => p.analyze?.status === 'complete').length;
           const composedProds = prodList.filter(p => ['complete', 'failed', 'skipped'].includes(p.compose?.status)).length;
           const totalPlans = prodList.reduce((sum, p) => sum + (Number(p.compose?.planCount) || 0), 0);
-          const pct = totalProds > 0
-            ? Math.min(100, Math.round(((transcribeDone ? 10 : 3) + (discoverDone ? 10 : 0) + ((analyzedProds + composedProds) / (totalProds * 2)) * 80)))
-            : (discoverDone ? 20 : transcribeDone ? 10 : 3);
+          const pct = wholeLive.status === 'complete'
+            ? 100
+            : totalProds > 0
+              ? Math.min(100, Math.round(((transcribeDone ? 10 : 3) + (discoverDone ? 10 : 0) + ((analyzedProds + composedProds) / (totalProds * 2)) * 80)))
+              : (discoverDone ? 20 : transcribeDone ? 10 : 3);
           return <div role="status" aria-label="整场分析进度" className="space-y-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[11px]">
             <div className="flex items-center justify-between gap-2 text-[var(--text)]">
               <span>{transcribeDone ? '转写 ✔' : '转写…'} · {discoverDone ? `拆品 ✔ (${totalProds}品)` : '拆品…'}</span>
@@ -686,8 +689,8 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
         {openingTypes.length > 1 && <select aria-label="按开头类型筛选" className="w-full rounded bg-[var(--surface)] p-1 transition" value={openingTypeFilter} onChange={event => setOpeningTypeFilter(event.target.value)}><option value="">全部开头 · {groups.length} 组</option>{openingTypes.map(type => <option key={type} value={type}>{type} · {groups.filter(group => structurePlanCard(group.plans[0]!).openingType === type).length} 组</option>)}</select>}
       </div>
       {!!plans?.plans.length && <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 py-2 text-[11px]">
-        <button className={button} disabled={switching || !usablePlans.length} onClick={() => setSelectedPlans(new Set(usablePlans.map(plan => plan.id)))}>全选全部方案</button>
-        {openingTypeFilter && <button className={button} disabled={switching || !usableShown.length} onClick={() => setSelectedPlans(previous => new Set([...previous, ...usableShown.map(plan => plan.id)]))}>全选筛选结果</button>}
+        <button className={button} disabled={switching || !autoSelectPlans.length} onClick={() => setSelectedPlans(new Set(autoSelectPlans.map(plan => plan.id)))}>全选全部方案</button>
+        {openingTypeFilter && <button className={button} disabled={switching || !autoSelectShown.length} onClick={() => setSelectedPlans(previous => new Set([...previous, ...autoSelectShown.map(plan => plan.id)]))}>全选筛选结果</button>}
         <button className={button} disabled={switching || !selectedIds.length} onClick={() => setSelectedPlans(new Set())}>清空选择</button>
       </div>}
       <div ref={listContainer} className="min-h-0 flex-1 overflow-hidden px-3 pb-3">

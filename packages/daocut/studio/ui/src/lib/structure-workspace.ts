@@ -17,6 +17,7 @@ export interface WholeLiveProgress {
   pauseRequested?: boolean;
   resumable?: boolean;
   error?: string;
+  totalProducts?: number;
   existing?: WholeLiveExistingSummary;
   sources: Record<string, { transcribe?: string; discover?: string; error?: string }>;
   products: Record<string, { productId: string; name: string; sourceId: string; intervalIds: string[]; analyze: { status: string; completedIntervals: string[]; failedIntervals: Record<string, string> }; compose: { status: string; planCount: number; error?: string } }>;

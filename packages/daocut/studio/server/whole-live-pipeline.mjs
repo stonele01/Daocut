@@ -450,6 +450,9 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
               const bPlans = saved?.products?.[b.product.id]?.compose?.planCount ?? 0;
               return (aPlans > 0 ? 1 : 0) - (bPlans > 0 ? 1 : 0);
             });
+            await updateProgress(root, s => {
+              s.totalProducts = productsBySource.length;
+            });
             const concurrency = Math.max(1, Math.min(8, Number(maxConcurrency) || 3));
             let cursor = 0;
             const worker = async () => {

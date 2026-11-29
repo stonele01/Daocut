@@ -291,7 +291,18 @@ test('0.2.99 #5: whole-live mode=reset preserves .film/product-transcripts and p
       plan: async (_r, req) => ({ enabled: true, req }),
       execute: async (_r, { plan }) => {
         if (plan.req.action === 'transcription') transcribeCalls += 1;
-        if (plan.req.action === 'discovery') { discoverCalls += 1; discoveryDone = true; }
+        if (plan.req.action === 'discovery') {
+          discoverCalls += 1;
+          discoveryDone = true;
+          await writeProductAnalysis(root, {
+            version: 1,
+            sources: [{ id: 'src-1', assetPath: 'assets/live.mp4', durationMs: 60000 }],
+            products: [{ id: 'prod-1', name: '测试品', sourceIds: ['src-1'] }],
+            intervals: [{ id: 'int-1', productId: 'prod-1', sourceId: 'src-1', startMs: 0, endMs: 60000, scopeStatus: 'confirmed' }],
+            candidates: [],
+            discoveryApplied: [{ sourceId: 'src-1', runId: 'run-1' }],
+          }, async () => ({ duration: 60 }));
+        }
       },
       wait: async () => {},
     },
@@ -317,6 +328,7 @@ test('0.2.99 #5: whole-live mode=reset preserves .film/product-transcripts and p
 
   assert.equal(transcribeCalls, 0, 'ASR must be reused, never re-transcribed on reset');
   assert.equal(discoverCalls, 1, 'product discovery should run cleanly on reset');
+  assert.equal((await pipeline.status(root)).totalProducts, 1);
   const cachedAsr = JSON.parse(await readFile(join(root, '.film', 'product-transcripts', 'prod-1.json'), 'utf8'));
   assert.equal(cachedAsr.text, 'cached asr');
 });

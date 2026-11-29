@@ -15,6 +15,7 @@
   - `node --test` 全套 10 项测试文件（`rescue-0299.test.mjs`、`rescue-0298.test.mjs`、`rescue-0296.test.mjs`、`upgrade-0294.test.mjs`、`ai-structure-priced.test.mjs`、`ai-structure-order.test.mjs`、`structure-composition.test.mjs`、`structure-local-plans.test.mjs`、`milestone1-whole-live.test.mjs`、`whats-new.test.ts`）：**108 / 108 全部通过**（`fail: 0`）。
   - `npx pnpm@9.15.9 typecheck`（`shared` + `daocut` server/ui + `desktop` chat/shell）：**通过（退出码 0）**。
   - `npx pnpm@9.15.9 build`（`daocut@0.2.99 build:ui` + `@daocut/desktop@0.2.99 build:shell`）：**通过（退出码 0）**。
+  - **UI 体验补修（`whole-live-pipeline.mjs` / `structure-workspace.ts` / `StructureWorkspace.tsx`）**：仅让「全选全部方案 / 全选筛选结果」排除 `noPriceSeeding`，允许人工单独勾选并导出纯种草方案；整场拆品完毕即持久化 `totalProducts` 防止进度条分母在并发期间涨跌、完成后展示 `100%` 完成摘要，并将已有整场分析的主按钮文案更新为「重新分析（复用转写）」（`rescue-0299` / `rescue-0298` / `milestone1-whole-live` 15/15 复核通过，`typecheck` 与 `build` 退出码 `0`）。
 - **待后续确认执行项**：
   - 确认后另行清理 `D:` 空间或指定产物目录打包并推送 `0.2.99` 到公司更新通道，并对 `011 一码通内衣`、`017 微喇加绒裤`、`022 妆前隔离乳` 等目标品执行定向 `03` 实测刷新。
 
