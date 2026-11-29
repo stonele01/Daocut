@@ -17,8 +17,10 @@
   - `npx pnpm@9.15.9 build`（`daocut@0.2.99 build:ui` + `@daocut/desktop@0.2.99 build:shell`）：**通过（退出码 0）**。
   - **UI 体验补修（`whole-live-pipeline.mjs` / `structure-workspace.ts` / `StructureWorkspace.tsx`）**：仅让「全选全部方案 / 全选筛选结果」排除 `noPriceSeeding`，允许人工单独勾选并导出纯种草方案；整场拆品完毕即持久化 `totalProducts` 防止进度条分母在并发期间涨跌、完成后展示 `100%` 完成摘要，并将已有整场分析的主按钮文案更新为「重新分析（复用转写）」（`rescue-0299` / `rescue-0298` / `milestone1-whole-live` 15/15 复核通过，`typecheck` 与 `build` 退出码 `0`）。
   - **02 提示词向后兼容（`prompts/02-analyze-speech-curated-v5.txt` / `approved-prompts.mjs` / `text-structure.mjs` / `live-analysis.mjs`）**：把 `0.2.98`（`e99c151`）原版 `02` 提示词保留为 `PREVIOUS_V5_*` 历史识别版本，确保升级到 `0.2.99` 后既有 `0.2.98` 话术分析缓存保持 `status: 'complete', stale: false` 可直接供 `03` 复用，不会误触发整场话术失效。
+  - **11.24 隔离真实 `03`（`deepseek-flash`）7 品抽检 + 052 收尾拦截加固（`ai-structure-priced.mjs` / `rescue-0299.test.mjs`）**：
+    - 在零修改 `.tmp/e2e-real-1124` 与生产目录前提下拷贝隔离副本跑完 `03`：`017 微喇加绒裤` `0 -> 5`（全部 `noPriceSeeding: true`，0 参考价泄漏）、`022 妆前隔离乳` `0 -> 5`（全部 `noPriceSeeding: true`，0 参考价泄漏）、`025 保温杯` 输出 `8` 条（命中 `hookImmediateReveal: true` 悬念即时承接）、`007 微喇加绒裤` `13 -> 16` 条；反例 `024 口红` `0` 条、`056 黄金裤` `0` 条；实测同时抓出 `052 羊毛外套` 因真实原话用「一会等我敏姐来了给你们报价 / 明天买行吗」收尾导致误出 `33` 条无价种草方案，已将 `等.{0,10}报价|报价.{0,8}等你|明天买|明天再(?:买|播|来)|你们累了吧` 补入 `SEEDING_REJECT_TEASER_RE` 与 `hasAbortedPriceTeaseWithoutCurrent`，随后在 `017/022/052/056` 真实输入重放与 `羊毛大衣`（`AI_ORDER_NON_SELLING_POINT` 命中「不能机洗」）离线校验全部通过（`55/55` 单元测试 + `typecheck` + `build` 均退出码 `0`）。
 - **待后续确认执行项**：
-  - 确认后另行清理 `D:` 空间或指定产物目录打包并推送 `0.2.99` 到公司更新通道，并对 `011 一码通内衣`、`017 微喇加绒裤`、`022 妆前隔离乳` 等目标品执行定向 `03` 实测刷新。
+  - 确认后另行清理 `D:` 空间或指定产物目录打包并推送 `0.2.99` 到公司更新通道，并按需刷新 `011 一码通内衣` 等局部视觉标记或同步最新全量结构产物至 NAS。
 
 ## 2026-11-28 0.2.98 根因修复（主讲声纹误杀 / 短句粘合 / 顺排自愈）、有价零方案工作流闭环与全量定向 03 放量发布
 

@@ -252,10 +252,10 @@ function hasAbortedPriceTeaseWithoutCurrent(engineInput, decisions) {
     ...(engineInput.cues ?? []).map(cue => String(cue?.text ?? '')),
     ...(engineInput.candidates ?? []).map(cand => String(cand?.text ?? '')),
   ].join('\n');
-  return /(?:还没想好要不要破价|没想好破不破价|拿\s*\d+\s*单宠|价格谈下来了|改价格(?!.*只要\d)|明天给你上|要下播|准备下播)/u.test(textPool);
+  return /(?:还没想好要不要破价|没想好破不破价|拿\s*\d+\s*单宠|价格谈下来了|改价格(?!.*只要\d)|明天给你上|要下播|准备下播|等.{0,10}报价|报价.{0,8}等你|明天买|明天再(?:买|播|来)|你们累了吧)/u.test(textPool);
 }
 
-const SEEDING_REJECT_TEASER_RE = /(?:还没想好要不要破价|没想好破不破价|价格谈下来了|明天给你上|要下播|准备下播)/u;
+const SEEDING_REJECT_TEASER_RE = /(?:还没想好要不要破价|没想好破不破价|价格谈下来了|明天给你上|要下播|准备下播|等.{0,10}报价|报价.{0,8}等你|明天买|明天再(?:买|播|来)|你们累了吧)/u;
 
 /**
  * Permit price-free "纯种草版" plans ONLY when a lecture has zero current/future deal quotes,

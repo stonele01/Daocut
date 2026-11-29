@@ -264,6 +264,26 @@ test('0.2.99 #4: No-Price Seeding admits long quote-free lectures (>=60s & >=2 c
   });
   assert.equal(teaserRes.plans.length, 0);
   assert.ok(teaserRes.issues.some(i => i.code === 'AI_PRICE_NOT_CURRENT'), JSON.stringify(teaserRes.issues));
+
+  // Block real 052 sign-off / waiting-for-quote wording ("一会等我敏姐来了给你们报价。明天买行吗？")
+  const signOffInput = makeEditorInput({
+    cues: [
+      ...cues,
+      { startMs: 55500, endMs: 62000, text: '一会等我敏姐来了给你们报价。明天买行吗？' },
+    ],
+    candidates,
+    scopeEndMs: 96000,
+    editorGradeRules: true,
+    wholeLiveRules: true,
+  });
+  assert.equal(isEligibleNoPriceSeedingLecture(signOffInput.engineInput, prices, [candidates[1], candidates[2]]), false);
+  const signOffRes = validateAiStructureResponse(signOffInput, {
+    schema: AI_STRUCTURE_VERSION,
+    prices,
+    plans: [['s0', 's1', 's2']],
+  });
+  assert.equal(signOffRes.plans.length, 0);
+  assert.ok(signOffRes.issues.some(i => i.code === 'AI_PRICE_NOT_CURRENT'), JSON.stringify(signOffRes.issues));
 });
 
 test('0.2.99 #5: whole-live mode=reset preserves .film/product-transcripts and permanently reuses ASR without calling transcribe', async t => {
