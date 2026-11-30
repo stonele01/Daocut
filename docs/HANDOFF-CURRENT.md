@@ -32,8 +32,12 @@
     - 对受影响商品在不重跑 ASR / 01 / 02 前提下补跑 `03` 拼结构：首轮救回 `羊毛裤`（70 条）、`米仓好物东北老式麻辣烫`（36 条）、`米仓好物卫生纸`（25 条）、`牛奶裤`（10 条）、`清洁膏`（43 条）、`兰花油`（12 条）；充值后补齐其余 12 品（`12/12 complete`，`面霜` 44、`定制牛翻绒鞋` 38、`奶茶裤` 22、`棉马甲` 22、`苏力羊毛狐狸毛领大衣` 20、`绿宝石95羽绒服` 17、`安睡裤` 16、`小羊裤` 14、`气球裤升级版` 7、`羊毛袜` 7、`加厚绒裤` 3，零 `noPriceSeeding`）。
     - 全量发布 `11.27整场` 共享缓存（`P:\往期录播\小米直播素材\11.27整场\.daocut-shared`）：`taskKey = 88db22e19a5c318ee961d977b6391d5037e078d4d4b540228fbba99511b806a8`，`published = true`，`requestCount = 0`，`coverage = { products: 50, intervals: 62, selectedProducts: 50, plans: 627, candidates: 2259 }`（`35/50` 品有成片方案，较修复前 `262 -> 627` 净增 `365` 条）。
     - 使用完全空白且无模型 Key 的隔离客户端（`DAOCUT_DESKTOP_FLAVOR=bench`，`.tmp/clean-reader-1127-0299`）打开 `P:\往期录播\小米直播素材\11.27整场`（`11.27.mp4`），`live-folder`、`live-project`（`sharedRead.requestCount = 0`，`warnings = []`）及逐品 50 张卡全部回读 `status = "complete"`、`requestCount = 0`，完整恢复 **50 品 / 62 段 / 2,259 条候选 / 627 条方案**（`苏力羊毛狐狸毛领大衣 = 20 / ¥999`、`加厚绒裤 = 3 / ¥59`）。
-- **待后续确认执行项**：
-  - 本地已有 `131c603` 旧安装包；如需将 `30c28e7` 与 `3160ffc` 修复同步给全员安装使用，待确认后重新构建并推送 `0.2.99` 到公司更新通道。
+- **2026-11-30 `0.2.99` 公司线上更新通道正式发布（基于提交 `3160ffc` / `b73c496`）**：
+  - 使用 `build-daocut.mjs --nsis --resume=apps/desktop/.release/win-x64-1795843038298` 构建最新安装包（输出目录 `apps/desktop/.release/win-x64-1795843038298/out-1796002464304`，`ASAR integrity: verified`），核验暂存 `structure-plans.mjs` 包含 `fromSharedBaselineCut` 与 `visibility !== 'shared' && savedAnalysis?.lightVisualTags` 全部修复。
+  - 已将原线上 `0.2.98` 清单备份至 `.tmp/latest.before-employee-299.yml`，调用 `publish-lan-update.mjs` 发布至 `D:\Daocut\CompanyData\updates\win\x64` 并经 HTTPS（`https://192.168.10.32:4715/updates/win/x64/latest.yml`，使用 `company-profile.json` 公钥证书校验）逐字节与 SHA-512 核验（回执 `.tmp/release299-https-verified.json`）：
+    - `latest.yml`：`352` bytes，SHA-512 `EeHtC/arid5a8y9aaK909K2Blf0m0aw5E9+YfkCr3DwQP26EWJCnYc7sQBfPPKzL9LAw8VZfHnZIQZpQjvmX3g==`（与本地逐字节一致）；
+    - `Daocut-Setup-0.2.99-x64.exe`：`281,088,195` bytes，SHA-512 `ksjGZ7mMPjHMPuyk4iefsZOOqErxxDD9Jahy2JBRCeNixTwe/0Xdafp+FZnvcSC+1oXaLRBsVGL5Z8YF/N7xsg==`；
+    - `Daocut-Setup-0.2.99-x64.exe.blockmap`：`293,006` bytes，SHA-512 `se52ciVf38R8QCBCqHP3miZ+vpFyvW9uUG6+48vpYdbce9WMCbVD6oSTra/VNEyyKAGD2Er6Tz/IXTEz/JWblg==`。
 
 ## 2026-11-28 0.2.98 根因修复（主讲声纹误杀 / 短句粘合 / 顺排自愈）、有价零方案工作流闭环与全量定向 03 放量发布
 
