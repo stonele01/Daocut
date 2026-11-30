@@ -27,8 +27,13 @@
     - **3) 3D 分组变体兼容 & 报错透传**：`ai-structure-variants.mjs` 新增 `normalizeVariantPlans`，安全展平严格合法的 `string[][][]` 三维分组数组并保留畸形对象拦截；`whole-live-pipeline.mjs` 优先读取 `AI_STRUCTURE_FAILED` 真实失败原因，不再被 `issues[0]` 信息性提示遮盖。
     - **4) `shared` 模式透传已计算视觉标签**：`structure-plans.mjs` 向 `engineInput.localVisualTags` 开放 `lightVisualTags` 供主讲视觉核验与低头拦截，同时保持 `shared` 模式不写入 `localVisualHash`（兼容既定缓存键与 `upgrade-0294` 约束）。
     - **验证**：10 套服务端测试（`rescue-0299`/`rescue-0298`/`rescue-0296`/`upgrade-0294`/`milestone1-whole-live`/`live-analysis`/`structure-local-plans`/`ai-structure-priced`/`ai-structure-order`/`ai-structure-plans`）**161/161 全部通过**，`npx pnpm@9.15.9 typecheck` 与 `npx pnpm@9.15.9 build` 均退出码 `0`。
+  - **2026-11-30 `shared` 视觉键兼容修复（提交 `3160ffc`）、`11.27整场` 零重分析补拼与全员共享缓存发布终验**：
+    - 修正 `30c28e7` 在 `visibility === 'shared'` 下向 `engineInput` 写入本机 `lightVisualTags` 导致的公共 `taskKey` 偏移问题（`structure-plans.mjs` 与 `rescue-0299.test.mjs` `#8`），恢复 `7` 组服务端测试 **142/142** 通过、`typecheck` 与 `build` 退出码 `0`。
+    - 对受影响商品在不重跑 ASR / 01 / 02 前提下补跑 `03` 拼结构：首轮救回 `羊毛裤`（70 条）、`米仓好物东北老式麻辣烫`（36 条）、`米仓好物卫生纸`（25 条）、`牛奶裤`（10 条）、`清洁膏`（43 条）、`兰花油`（12 条）；充值后补齐其余 12 品（`12/12 complete`，`面霜` 44、`定制牛翻绒鞋` 38、`奶茶裤` 22、`棉马甲` 22、`苏力羊毛狐狸毛领大衣` 20、`绿宝石95羽绒服` 17、`安睡裤` 16、`小羊裤` 14、`气球裤升级版` 7、`羊毛袜` 7、`加厚绒裤` 3，零 `noPriceSeeding`）。
+    - 全量发布 `11.27整场` 共享缓存（`P:\往期录播\小米直播素材\11.27整场\.daocut-shared`）：`taskKey = 88db22e19a5c318ee961d977b6391d5037e078d4d4b540228fbba99511b806a8`，`published = true`，`requestCount = 0`，`coverage = { products: 50, intervals: 62, selectedProducts: 50, plans: 627, candidates: 2259 }`（`35/50` 品有成片方案，较修复前 `262 -> 627` 净增 `365` 条）。
+    - 使用完全空白且无模型 Key 的隔离客户端（`DAOCUT_DESKTOP_FLAVOR=bench`，`.tmp/clean-reader-1127-0299`）打开 `P:\往期录播\小米直播素材\11.27整场`（`11.27.mp4`），`live-folder`、`live-project`（`sharedRead.requestCount = 0`，`warnings = []`）及逐品 50 张卡全部回读 `status = "complete"`、`requestCount = 0`，完整恢复 **50 品 / 62 段 / 2,259 条候选 / 627 条方案**（`苏力羊毛狐狸毛领大衣 = 20 / ¥999`、`加厚绒裤 = 3 / ¥59`）。
 - **待后续确认执行项**：
-  - 确认后另行清理 `D:` 空间或指定产物目录打包并推送 `0.2.99` 到公司更新通道，并按需刷新 `011 一码通内衣` 等局部视觉标记或同步最新全量结构产物至 NAS。
+  - 本地已有 `131c603` 旧安装包；如需将 `30c28e7` 与 `3160ffc` 修复同步给全员安装使用，待确认后重新构建并推送 `0.2.99` 到公司更新通道。
 
 ## 2026-11-28 0.2.98 根因修复（主讲声纹误杀 / 短句粘合 / 顺排自愈）、有价零方案工作流闭环与全量定向 03 放量发布
 
