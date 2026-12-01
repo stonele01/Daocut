@@ -1,5 +1,30 @@
 # Daocut 当前交接
 
+## 2026-12-01 0.2.102 左侧整场控台收敛、01 同族截断合并与 11.29 全品补齐修订
+
+分支 `feat/whole-live-pipeline-0.2.91`，基于 `0.2.101`（`7a226d7`），代码提交 **`513666e`**，版本升至 `0.2.102`。按用户要求先把 `11.29` 剩余可补的 4 个问题商品合并与手工补全成片、干跑核验无误后，再一并升级打包发布 `0.2.102` 并推送更新后的 `11.29` 干净修订。
+
+- **UI 与 01 跨窗修复（代码提交 `513666e`，10 个文件，Codex R2 判定 `可以放行`）**：
+  - `packages/daocut/studio/ui/src/lib/structure-workspace.ts`、`structure-workspace.test.ts`、`StructureWorkspace.tsx`、`ProjectView.tsx`、`ProductPanel.tsx`：新增 `wholeLiveControlMode`，将整场分析按钮、进度条与状态提示从右侧边栏收进左侧「已有分析读取状态」卡片；仅在页面已加载且尚无正常单品分析与整场记录时显示「整场分析」，运行/中断保留进度与续跑控件，已有正常分析后自动隐藏；`api.wholeLiveStatus` 补 `{ includeExisting: true }` 并修复异步取消态。
+  - `packages/daocut/studio/server/product-discovery.mjs` & `upgrade-02100.test.mjs`：新增 `sameProductNameFamily` 与别名保留，修复同品跨窗口因截断名补全/规范化被拆卡问题（如 `双参次抛 -> 双参紧致亮肤次抛`、`江南印象小油珠精华油 -> 小油珠精华油`，同时阻断跨品类如 `双参精华` vs `双参面霜` 与不同规格 `洁颜蜜 200ml` vs `50g`）。实测对 `11.29` 真实 28 窗重放（`combineDiscoveryWindows`），产出由 `61 品 / 72 区间` 降为 `59 品 / 71 区间`（`双参紧致亮肤次抛` 自动缝合 `1228..1580`）。
+  - `apps/desktop/package.json`、`packages/daocut/package.json`、`packages/daocut/studio/ui/src/lib/whats-new.ts`（五语版本说明更新至 `0.2.102`）。
+
+- **`11.29` 4 品数据合并与 `03`（`v12`）零费用成片补齐（`.tmp/stage-1129-02102`）**：
+  - **《贵妇膏》**（`product-a97f4bcb54ce46f2ecf664c3`）：原 `W0` 窗口因 `MODEL_CONSTRAINT` 报错导致候选池为 `0`；从本地保存的 `receipt.rawText` 离线解析恢复 `W0` 28 条 + `W1` 24 条（共 52 条，合格 41 条），手动组出 **`8` 条**（原 `0 -> 8`，现价 `¥68` / 50g 与 `¥58` / 20g 分规格不混淆，示例成片 12.2s：`20g升级50g -> 送勺 -> 68发50克`）。
+  - **《葡萄籽面霜》**（`product-23468a3b8b417e8bd0129369`）：原拆为 3 卡（`0 / 5 / 1` 条，其中主卡因唯一催单句触发 `AI_UNFINISHED_TRAILING_BECAUSE` / `AI_PREMATURE_PURCHASE_CTA` / `AI_MISSING_CLOSING_PURCHASE` 卡死）；3 段合并后共用 `"321"` 收尾逼单，组出 **`11` 条**（现价 `¥29.9`，示例成片 11.7s：`紧亮状态 -> 淡纹提亮保湿 -> 2028年4月保质期 -> 89改29.9 -> 321拼手速`）。
+  - **《美白祛斑身体乳》**（`product-3b5d0a09c577ffcfdd0ebd30`）：原拆为 3 卡（`11 / 0 / 4` 条，其中中段仅有 `future` 预告价无当前实价导致 `0` 条）；3 段合并并排除 `future` 句，以确认 `¥79 / 300毫升` 重编去重出 **`9` 条**（示例成片 16.2s：`白雪肤色对比 -> 可抹脸+美白特证 -> 79/300毫升1000单 -> 一号链接直拍`）。
+  - **《双参紧致亮肤次抛》**（`product-6671e25586c3c04de17180dc`）：将原拆分 3 卡（`双参次抛` `49 + 33` 条含旧价 `¥358` 与 `双参紧致亮肤次抛` `12` 条）合为 1 卡 3 段；把 `"卖358"` 正确标为 `superseded`（`replacedBy` 指向 `¥158`），合法配对 `158->138`，去重编出 **`21` 条**（终价 `¥138`，示例成片 15.9s：`本想158首发便宜20 -> 早晚可用 -> 一块钱一次 -> 最后350人`）。
+  - `小油珠精华油` 暂保持原状、`6` 个纯无报价短段/比照品维持 `0` 条；其余 `54` 品直接复用 `0.2.101` 成果。
+
+- **单测、构建、内网发布与双端 0 请求实测**：
+  - 核心测试（`whats-new.test.ts`、`structure-workspace.test.ts`、`product-discovery.test.mjs`、`product-discovery-route.test.mjs`、`upgrade-02100.test.mjs`）：**`83 / 83` 通过**；`npx pnpm@9.15.9 typecheck` 与 `npx pnpm@9.15.9 build` 均退出码 `0`。
+  - Windows NSIS 构建目录：`apps/desktop/.release/win-x64-1795843038298/out-1796132782612`（`ASAR integrity: verified`）；已备份旧清单至 `.tmp/latest.before-employee-2102.yml` 并发布至 `D:\Daocut\CompanyData\updates\win\x64`，经 HTTPS（`https://192.168.10.32:4715/updates/win/x64`）校验写入 `.tmp/release2102-https-verified.json`：
+    - `latest.yml`：`355` bytes，HTTP `200`，`byteExact: true`，SHA-512 `yTSb3QPmOSCZLZ/Th7iymmTPRsaL/glQhwvH3lo3JqP6aLDjnsflxYmx3qMkK+ENoC1Y9kyn0hbv0o3KJba7yw==`
+    - `Daocut-Setup-0.2.102-x64.exe`：`285,189,787` bytes，HTTP `200`，`matchLocal: true`，SHA-512 `h2A1PwofcOPM8VvW3LqrGuCE9ba7zRdjnPrj3XwmgAGYD+TLxzISyViLzleJ4mU2e1+P8XYufpOg01nAnh4Whg==`
+    - `Daocut-Setup-0.2.102-x64.exe.blockmap`：`297,710` bytes，HTTP `200`，`matchLocal: true`，SHA-512 `1gvxean4WaGeX/kV+QR0xMQGxuEZATQgiQRT+RIr/UEc6201j0woN0R15MTxVig0pUcb9nsiimeyEGLzUtPvaA==`
+  - **NAS `11.29` 新修订发布**（打包端 `.tmp/publish-client-02102` 实发）：`taskKey` `2f9d0600a6ed4e3ae35f441e49384d2ab631e645ab90af9f89226ed8254136be`，覆盖 **`58` 品 / `72` 区间 / `58` 已选品 / `807` 条方案 / `2334` 候选**，`requestCount: 0`。
+  - **全新空白 `0.2.102` 端**（`.tmp/verify-1129-02102-blank.json`）与 **老工程 `0.2.99 -> 0.2.102` 升级端**（`.tmp/verify-1129-02102-upgrade.json`）：打开或刷新均 `requestCount: 0`、`warnings: []`、`readerRevision: 3`、`activeProducts: 58`、`activeIntervals: 72`、`totalPlans: 807`、`nonZeroReq: 0`、`nonComplete: 0`；8 个重点商品数与终价完全一致（眼霜 `54`/`¥99.9`、牡丹籽油 `41`/`¥119`、兰花油 `13`/`¥20`、肌底液 `8`/`¥78`、贵妇膏 `8`/`¥68`、葡萄籽面霜 `11`/`¥29.9`、身体乳 `9`/`¥79`、双参次抛 `21`/`¥138`，且 `纯油护肤品` 与 `双参次抛` 拆分卡均已清除）。
+
 ## 2026-12-01 0.2.101 整场共享缓存干净修订发布与 11.29 双端零费用复测
 
 分支 `feat/whole-live-pipeline-0.2.91`，基于 `0.2.100`（`fe6ec9f` / `8877dd3`），版本升至 `0.2.101`（提交 `413e30a`）。通过 `scoped-live-cache-revision-v1` 在不动 `0.2.99 / 0.2.100` 原缓存链的前提下发布整场干净修订，使同事端升到 `0.2.101` 后打开或刷新共享分析即可零模型调用直接拉取最新合并卡与重跑方案。
