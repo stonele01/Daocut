@@ -59,17 +59,21 @@ function parseSpokenAmountToken(raw) {
   return n !== null && n > 0 && n < 100000 ? n : null;
 }
 
-const ANCHOR_CLAUSE_RE = /(?:专柜|线下|商场|平时|一直卖|一直的价格|从来没破|双十一|原价|日常价|市场价|外边|外面|别人|同行|人家卖|某音|对面平台|超市|夜市|楼下|恢复正常价格)/u;
+const ANCHOR_CLAUSE_RE = /(?:专柜|线下|商场|平时|一直卖|一直的价格|从来没破|双十一|原价|日常价|市场价|外边|外面|别人|同行|人家卖|某音|对面平台|超市|夜市|楼下|恢复(?:正常价格?|原价|到?\s*(?:\d|[零〇一二两三四五六七八九十百])))/u;
 const DEAL_MARKER_RE = /(?:改成|改价|改了?(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|清货|清仓|破价|只要|到手|合共|我卖|成交价|卖你|收你|补贴后)/gu;
 const CHALLENGE_COMPARE_RE = /(?:谁能做到|别人都做不到|随便比|外面都买不到|外边都买不到)/u;
 const NON_CURRENCY_TOKEN_RE = /(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百]+)\s*(?:多|几|单|件|条|袋|包|瓶|盒|套|双|个人|人|公分|厘米|毫米|cm|mm|米|码|斤|公斤|kg|克|g|毫升|ml|%|折|号链接|号|天|年|倍|毫安|W|瓦)/giu;
 const STOCK_PREFIX_TOKEN_RE = /(?:再加|加|再上|上|再贴|限|一共|共|约|大概|好几)\s*(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百]+)/giu;
 const DATE_ACTIVITY_RE = /9\.9\s*新品首发|双十[一二]/gu;
+const COUNTDOWN_TOKEN_RE = /(?:(?:倒数|倒计时|数[三3]个数|拼手速|上链接|准备|最后)[，,、\s]*)?(?:3[，,、\s]*2[，,、\s]*1|三[，,、\s]*二[，,、\s]*一)(?=$|[，,。！？!；;\s]|上链接|链接|拍|抢|冲)/gu;
+const COUNT_WORDS_RE = /数[三3]个数/gu;
 const AMOUNT_TOKEN_RE = /(?:[零〇一二两三四五六七八九十百\d]+\s*[块元]\s*[零〇一二两三四五六七八九\d]|(?:\d+(?:\.\d{1,2})?|[一二两三四五六七八九]?十[一二两三四五六七八九]?|[一二两三四五六七八九]百(?:零?[一二两三四五六七八九十]*)?|[一二三四五六七八九][零〇一二三四五六七八九]{1,2}(?![十百\d]))(?:\s*(?:块钱|块|元))?)/gu;
 
 function cleanNonCurrencyTokens(clause) {
   return String(clause ?? '')
     .replace(DATE_ACTIVITY_RE, ' ')
+    .replace(COUNTDOWN_TOKEN_RE, ' ')
+    .replace(COUNT_WORDS_RE, ' ')
     .replace(/\d+[-~～]\d+\s*(?:块钱|块|元|单|件)?/gu, ' ')
     .replace(/[一二两三四五六七八九]{2}百/gu, ' ')
     .replace(STOCK_PREFIX_TOKEN_RE, ' ')

@@ -72,15 +72,31 @@ export function analyzeAcousticIntensity(cues = [], baselineCues = []) {
   return { highVolume, fastSpeechRate, acousticBoost, maxVolume, maxSpeechRate };
 }
 
+export const ASR_SPEAKER_SEGMENT_MS = 20 * 60_000;
+
+/** @param {any} cue @param {number} [segmentMs] */
+function speakerBucketForCue(cue, segmentMs = ASR_SPEAKER_SEGMENT_MS) {
+  if (cue?.segmentId !== undefined && cue?.segmentId !== null && String(cue.segmentId).trim()) {
+    return `seg:${String(cue.segmentId).trim()}`;
+  }
+  const startMs = Number.isFinite(cue?.startMs) ? Number(cue.startMs) : 0;
+  const endMs = Number.isFinite(cue?.endMs) ? Number(cue.endMs) : startMs;
+  const mid = endMs > startMs ? (startMs + endMs) / 2 : startMs;
+  return String(Math.floor(Math.max(0, mid) / segmentMs));
+}
+
 /**
- * Analyze Seed-ASR 2.0 speaker diarization statistics across a product range or recording.
- * Returns `enabled: false` safely when fewer than 2 distinct speakers exist.
- * Locks `primarySpeaker` to the dominant speaker and marks 100% of non-primary speakers as offscreen assistants.
- * @param {Array<{ startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }>} [cues]
+ * Analyze Seed-ASR 2.0 speaker diarization statistics per 20-min ASR segment (or recording).
+ * Returns `enabled: false` safely when fewer than 2 distinct speakers exist within every segment.
+ * Locks each segment's `primarySpeaker` independently so cross-chunk speaker ID renumbering never kills the host.
+ * @param {Array<{ startMs?: number, endMs?: number, segmentId?: string | number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }>} [cues]
+ * @param {{ segmentMs?: number }} [options]
  */
-export function analyzeSpeakers(cues = []) {
+export function analyzeSpeakers(cues = [], { segmentMs = ASR_SPEAKER_SEGMENT_MS } = {}) {
   /** @type {Map<string, { durationMs: number, cueCount: number, firstStartMs: number }>} */
   const stats = new Map();
+  /** @type {Map<string, Map<string, { durationMs: number, cueCount: number, firstStartMs: number }>>} */
+  const bucketStats = new Map();
   let totalLabeledMs = 0;
   for (const cue of cues) {
     if (cue?.acousticMismatch) continue;
@@ -95,28 +111,81 @@ export function analyzeSpeakers(cues = []) {
     prev.cueCount += 1;
     prev.firstStartMs = Math.min(prev.firstStartMs, startMs);
     stats.set(speaker, prev);
+
+    const bucket = speakerBucketForCue(cue, segmentMs);
+    let segMap = bucketStats.get(bucket);
+    if (!segMap) { segMap = new Map(); bucketStats.set(bucket, segMap); }
+    const segPrev = segMap.get(speaker) ?? { durationMs: 0, cueCount: 0, firstStartMs: startMs };
+    segPrev.durationMs += dur;
+    segPrev.cueCount += 1;
+    segPrev.firstStartMs = Math.min(segPrev.firstStartMs, startMs);
+    segMap.set(speaker, segPrev);
     totalLabeledMs += dur;
   }
-  if (stats.size < 2 || totalLabeledMs <= 0) {
+
+  /** @type {Map<string, { enabled: boolean, primarySpeaker: string, offscreenSpeakers: Set<string>, speakerDurations: Record<string, number>, totalLabeledMs: number }>} */
+  const segments = new Map();
+  let anyBucketMultiSpeaker = false;
+  for (const [bucket, segMap] of bucketStats.entries()) {
+    const segRanked = [...segMap.entries()].sort((a, b) => b[1].durationMs - a[1].durationMs || a[1].firstStartMs - b[1].firstStartMs);
+    if (!segRanked.length) continue;
+    const segEnabled = segRanked.length >= 2;
+    if (segEnabled) anyBucketMultiSpeaker = true;
+    const segPrimary = segRanked[0][0];
+    const segOffscreen = new Set(segRanked.slice(1).map(([id]) => id));
+    const segDurations = Object.fromEntries(segRanked.map(([id, info]) => [id, info.durationMs]));
+    const segTotal = segRanked.reduce((sum, [, info]) => sum + info.durationMs, 0);
+    segments.set(bucket, { enabled: segEnabled, primarySpeaker: segPrimary, offscreenSpeakers: segOffscreen, speakerDurations: segDurations, totalLabeledMs: segTotal });
+  }
+
+  if (!stats.size || totalLabeledMs <= 0 || (!anyBucketMultiSpeaker && stats.size < 2) || !anyBucketMultiSpeaker) {
     return {
       enabled: false,
       primarySpeaker: /** @type {string | null} */ (null),
       speakerDurations: /** @type {Record<string, number>} */ ({}),
       totalLabeledMs,
       offscreenSpeakers: new Set(),
+      segments,
+      segmentMs,
     };
   }
   const ranked = [...stats.entries()].sort((a, b) => b[1].durationMs - a[1].durationMs || a[1].firstStartMs - b[1].firstStartMs);
   const primarySpeaker = ranked[0][0];
   const offscreenSpeakers = new Set(ranked.slice(1).map(([id]) => id));
   const speakerDurations = Object.fromEntries(ranked.map(([id, info]) => [id, info.durationMs]));
-  return { enabled: true, primarySpeaker, speakerDurations, totalLabeledMs, offscreenSpeakers };
+  return { enabled: true, primarySpeaker, speakerDurations, totalLabeledMs, offscreenSpeakers, segments, segmentMs };
+}
+
+/**
+ * Check whether a labeled cue matches the primary speaker of its own 20-min ASR segment (including 10s seam overlap).
+ * @param {any} cue
+ * @param {ReturnType<typeof analyzeSpeakers> | null} speakerStats
+ * @param {string} speaker
+ */
+function isPrimarySpeakerForCue(cue, speakerStats, speaker) {
+  if (!speakerStats?.segments?.size) return speaker === speakerStats?.primarySpeaker;
+  const segMs = speakerStats.segmentMs ?? ASR_SPEAKER_SEGMENT_MS;
+  const bucket = speakerBucketForCue(cue, segMs);
+  const seg = speakerStats.segments.get(bucket);
+  if (seg && speaker === seg.primarySpeaker) return true;
+  if (cue?.segmentId === undefined || cue?.segmentId === null) {
+    const startMs = Number.isFinite(cue?.startMs) ? Number(cue.startMs) : 0;
+    const endMs = Number.isFinite(cue?.endMs) ? Number(cue.endMs) : startMs;
+    const mid = endMs > startMs ? (startMs + endMs) / 2 : startMs;
+    const idx = Number(bucket);
+    if (Number.isFinite(idx)) {
+      const rem = mid % segMs;
+      if (segMs - rem <= 5000 && speakerStats.segments.get(String(idx + 1))?.primarySpeaker === speaker) return true;
+      if (rem <= 5000 && idx > 0 && speakerStats.segments.get(String(idx - 1))?.primarySpeaker === speaker) return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Determine whether an individual cue belongs to a non-primary speaker or acoustically mismatched voice.
  * 100% hard-blocks every non-primary speaker cue regardless of utterance duration or text length.
- * @param {{ text?: string, startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }} cue
+ * @param {{ text?: string, startMs?: number, endMs?: number, segmentId?: string | number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }} cue
  * @param {ReturnType<typeof analyzeSpeakers> | null} [speakerStats]
  */
 export function isOffscreenAssistantCue(cue, speakerStats = null) {
@@ -125,13 +194,13 @@ export function isOffscreenAssistantCue(cue, speakerStats = null) {
   if (!speakerStats?.enabled) return false;
   const raw = cue.speaker ?? cue.additions?.speaker;
   const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
-  return Boolean(speaker && speaker !== speakerStats.primarySpeaker);
+  return Boolean(speaker && !isPrimarySpeakerForCue(cue, speakerStats, speaker));
 }
 
 /**
  * Classify a candidate segment's dominant speaker (`host` or `offscreen_assistant`).
  * Any candidate dominated by a non-primary speaker or >=35% non-primary/mismatched audio is blocked as `offscreen_assistant`.
- * @param {Array<{ text?: string, startMs?: number, endMs?: number, speaker?: string, acousticMismatch?: boolean, emotion?: string, events?: string[], volume?: number, speechRate?: number, additions?: { speaker?: string, emotion?: string, events?: string[], volume?: number, speechRate?: number } }>} lines
+ * @param {Array<{ text?: string, startMs?: number, endMs?: number, segmentId?: string | number, speaker?: string, acousticMismatch?: boolean, emotion?: string, events?: string[], volume?: number, speechRate?: number, additions?: { speaker?: string, emotion?: string, events?: string[], volume?: number, speechRate?: number } }>} lines
  * @param {ReturnType<typeof analyzeSpeakers> | null} [speakerStats]
  */
 export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
@@ -145,8 +214,10 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
   }
   if (totalDuration > 0 && acousticMismatchDuration / totalDuration >= 0.35) {
     const joinedText = lines.map(c => String(c?.text ?? '').trim()).join('');
-    const speakerLabels = lines.map(c => String(c?.speaker ?? c?.additions?.speaker ?? '').trim()).filter(Boolean);
-    const noOtherSpeaker = !speakerStats?.enabled || speakerLabels.every(sp => sp === speakerStats.primarySpeaker);
+    const noOtherSpeaker = !speakerStats?.enabled || lines.every((c) => {
+      const sp = String(c?.speaker ?? c?.additions?.speaker ?? '').trim();
+      return !sp || isPrimarySpeakerForCue(c, speakerStats, sp);
+    });
     const isHighEnergyHostShout = noOtherSpeaker
       && !OFFSCREEN_EXCLUSION_RE.test(joinedText)
       && !isStandaloneBackchannelClause(joinedText, totalDuration)
@@ -165,6 +236,8 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
   const perSpeaker = new Map();
   let labeledDuration = 0;
   let nonPrimaryDuration = 0;
+  let primaryDuration = 0;
+  let dominantPrimarySpeaker = null;
   for (const cue of lines) {
     const raw = cue?.speaker ?? cue?.additions?.speaker;
     const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
@@ -172,13 +245,16 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
     const dur = Number.isFinite(cue?.startMs) && Number.isFinite(cue?.endMs) ? Math.max(250, Number(cue.endMs) - Number(cue.startMs)) : 250;
     labeledDuration += dur;
     perSpeaker.set(speaker, (perSpeaker.get(speaker) ?? 0) + dur);
-    if (speaker !== speakerStats.primarySpeaker) {
+    if (isPrimarySpeakerForCue(cue, speakerStats, speaker)) {
+      primaryDuration += dur;
+      dominantPrimarySpeaker ??= speaker;
+    } else {
       nonPrimaryDuration += dur;
     }
   }
   if (!labeledDuration || !perSpeaker.size) return null;
   const dominantSpeaker = [...perSpeaker.entries()].sort((a, b) => b[1] - a[1])[0][0];
-  if (dominantSpeaker !== speakerStats.primarySpeaker || nonPrimaryDuration / labeledDuration >= 0.35) {
+  if (nonPrimaryDuration / labeledDuration >= 0.35 || primaryDuration <= nonPrimaryDuration) {
     return {
       speaker: dominantSpeaker,
       isPrimarySpeaker: false,
@@ -187,14 +263,14 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
     };
   }
   return {
-    speaker: dominantSpeaker,
+    speaker: dominantPrimarySpeaker ?? dominantSpeaker,
     isPrimarySpeaker: true,
     isOffscreenAssistant: false,
     speakerRole: /** @type {const} */ ('host'),
   };
 }
 
-const VISUAL_ACTION_RE = /(?:(?:你看|看看|看这|看下|摸摸?|拉一?拉|扯一?扯|涂了?|试一?试|测一?测|展示|特写).{0,10}(?:弹性|弹力|区别|纹路|饱满|包边|走线|厚度|毛|绒|面料|水分|油分|上身|版型|细节|好评|截图|报告|对比|色沉)|给你(?:试|看)一下|你摸摸|看区别|看这里|立马饱满|这是涂了的手|这是没涂|上身的感觉|多顺多亮)/u;
+const VISUAL_ACTION_RE = /(?:(?:你看|看看|看这|看下|摸摸?|拉一?拉|扯一?扯|涂了?|试一?试|测一?测|展示|特写).{0,10}(?:弹性|弹力|区别|纹路|饱满|包边|走线|厚度|毛|绒|面料|水分|油分|上身|版型|细节|好评|截图|报告|对比|色沉)|给你(?:试|看)一下|你摸摸|看区别|看这里|立马饱满|这是涂了的手|这是没涂|上身的感觉|多顺多亮|以前什么样|看这张照片|找.{0,6}照片|前后对比|对比现在|拍照(?:实测|对比|记录)|三天.{0,6}七天|七天.{0,6}十五天)/u;
 
 const MEASUREMENT_UNIT_RE = /\d+(?:\.\d+)?\s*(?:公分|厘米|毫米|cm|mm|斤|公斤|kg|克|g|毫升|ml|码|号|°|度)/giu;
 const PRICE_COMPARISON_RE = /(?:全网比|价格对比|对比价格|市场价|平时卖|四五百|五六百|人家卖|别人卖|他们卖|外面卖|同行(?:拿货|卖)?|比.{0,8}(?:便宜|划算|值)|(?:\d+(?:\.\d+)?|[零一二三四五六七八九十百千]+).{0,24}(?:只收|包装钱|改价|破价|清货(?:价)?|恢复到|到手))|(?:原价|专柜价?|平时|清货|多少钱|多少米|269|251|219|150|129|79|77|69|59|39|29)(?=.*?(?:\d+(?:\.\d+)?\s*(?:元|块|钱|米|折)|[一二三四五六七八九]?十[一二三四五六七八九]?|百|70|69|59|39|29|25|只收|包装钱|改价|破价|清货))/u;
@@ -1498,7 +1574,7 @@ export function isNonSellingPointCareOrSchedule(text) {
 
 const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|改好了没|老板|扣个?[1一]|打个?[1一]|换好?电池|拿个?样板|拿一?下(?:样品|链接)|杂音|找我们啊|好了[，,]?过款了|多少米[？?]?$)/u;
 const OFFSCREEN_REVIEW_NOTE_RE = /助播\/场控插话|offscreen_assistant/u;
-const ADVISORY_NOTE_SELF_RE = /(?:仅依据\s*ASR|未检查原音及画面|库存还是名额|现场操作指令|数量关系不明确|依存前文|对比基准)/u;
+const ADVISORY_NOTE_SELF_RE = /(?:仅依据\s*ASR|未检查原音及画面|库存还是名额|现场操作指令|数量关系不明确|依存前文|对比基准|拍照.{0,8}依赖前文|单眼试用语境)/u;
 const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|只收你|直接给你(?:干|做|拍|上)\s*(?:\d|[零一二两三四五六七八九十百])|(?:今天)?刷新去拍|谈到了.{0,12}(?:\d+|[零一二两三四五六七八九十百]+)(?:块钱?|元)|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍)|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*(?:上|清)(?:$|[\s，,。！？!?])|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$)))/u;
 const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍|直接给你(?:干|做|拍|上)\s*(?:\d|[零一二两三四五六七八九十百])|(?:今天)?刷新去拍|谈到了.{0,12}(?:\d+|[零一二两三四五六七八九十百]+)(?:块钱?|元)|改价\s*(?:\d|[零一二两三四五六七八九十百])|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$))|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
 export const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但是|但|不过|而是|要不然|否则|然后|同时|另外|还有|以及|它这个|这也是为什么|正因为|那这样的话)/u;
@@ -1554,6 +1630,55 @@ export function isVisuallyVerifiedHostSpeech(candidate, review, vt) {
   const hasBlockingNote = notes.some((/** @type {unknown} */ n) => typeof n === 'string' && n.trim() && !OFFSCREEN_REVIEW_NOTE_RE.test(n) && !ADVISORY_NOTE_SELF_RE.test(n));
   if (hasBlockingNote) return false;
   return true;
+}
+
+/**
+ * Rescue saved candidates previously mislabeled `offscreen_assistant` solely due to a 20-min ASR chunk speaker-ID switch.
+ * Verifies per-segment speaker dominance alongside visual & blocking-note guards without re-running 02.
+ * @param {any} candidate
+ * @param {any} review
+ * @param {any[]} lines
+ * @param {ReturnType<typeof analyzeSpeakers> | null} speakerStats
+ * @param {any} [vt]
+ * @returns {boolean}
+ */
+export function isCrossSegmentRescuedHost(candidate, review, lines, speakerStats, vt) {
+  if (!review || review.speakerRole !== 'offscreen_assistant') return false;
+  if (!speakerStats || (speakerStats.segments?.size ?? 0) < 2) return false;
+  if (!Array.isArray(lines) || !lines.length) return false;
+  if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
+  if (review.subject?.kind === 'other' || review.subject?.kind === 'unknown') return false;
+  if (!Array.isArray(review.roles) || !review.roles.length) return false;
+  if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
+  const text = String(candidate?.text ?? '').trim();
+  const dur = Math.max(0, Number(candidate?.endMs ?? 0) - Number(candidate?.startMs ?? 0));
+  if (!text || OFFSCREEN_EXCLUSION_RE.test(text) || isStandaloneBackchannelClause(text, dur)) return false;
+  const notes = Array.isArray(candidate?.details?.review) ? candidate.details.review : [];
+  const hasBlockingNote = notes.some((/** @type {unknown} */ n) => typeof n === 'string' && n.trim() && !OFFSCREEN_REVIEW_NOTE_RE.test(n) && !ADVISORY_NOTE_SELF_RE.test(n));
+  if (hasBlockingNote) return false;
+  if (speakerStats.enabled) {
+    const reclassified = classifyCandidateSpeaker(lines, speakerStats);
+    return reclassified?.speakerRole === 'host';
+  }
+  // When every 20-min chunk has only one distinct speaker (`enabled === false`), legacy 0.2.99
+  // caches that were mislabeled `offscreen_assistant` across chunk speaker-ID switches can
+  // still be verified directly against each segment's sole `primarySpeaker`.
+  let totalDur = 0;
+  let mismatchDur = 0;
+  let labeledDur = 0;
+  let primaryDur = 0;
+  for (const cue of lines) {
+    const d = Number.isFinite(cue?.startMs) && Number.isFinite(cue?.endMs) ? Math.max(250, Number(cue.endMs) - Number(cue.startMs)) : 250;
+    totalDur += d;
+    if (cue?.acousticMismatch === true) mismatchDur += d;
+    const raw = cue?.speaker ?? cue?.additions?.speaker;
+    const speaker = typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+    if (!speaker) continue;
+    labeledDur += d;
+    if (isPrimarySpeakerForCue(cue, speakerStats, speaker)) primaryDur += d;
+  }
+  if (totalDur > 0 && mismatchDur / totalDur >= 0.35) return false;
+  return labeledDur > 0 && (primaryDur / labeledDur) >= 0.65;
 }
 
 /**

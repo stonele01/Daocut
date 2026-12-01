@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { providersFile as defaultProvidersFile, providerKey } from './keys.mjs';
 import { transcribeProductSource } from './product-transcription.mjs';
 import doubao, { DOUBAO_FLASH_ENDPOINT, DOUBAO_STANDARD_QUERY_ENDPOINT, DOUBAO_STANDARD_SUBMIT_ENDPOINT, resolveDoubaoAsrConfig } from './providers/doubao.mjs';
-import { DEEPSEEK_TEXT_POLICY, DEEPSEEK_COMPOSITION_POLICY } from './text-structure.mjs';
+import { DEEPSEEK_TEXT_POLICY, DEEPSEEK_DISCOVERY_POLICY, DEEPSEEK_COMPOSITION_POLICY } from './text-structure.mjs';
 export { createDeepSeekTextClient } from './text-structure.mjs';
 export { createDeepSeekVisionClient } from './deepseek-vision-client.mjs';
 
@@ -34,7 +34,12 @@ export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSetting
     return { info: { ...defaultInfo(asrConfig), enabled: !!enabled, ...(!enabled ? { error: '请在设置的服务中选择豆包转写并配置密钥' } : {}) }, key, asrConfig };
   }
   const publicText = async () => await textBridge({ operation: 'public-config' });
-  const identity = (config, purpose) => config ? { provider: 'deepseek', endpoint: `${config.baseUrl.replace(/\/$/, '')}/responses`, model: config.model, ...(purpose === 'curated-composition' ? DEEPSEEK_COMPOSITION_POLICY : DEEPSEEK_TEXT_POLICY), configurationId: config.id } : null;
+  const policyFor = (purpose) => purpose === 'curated-composition'
+    ? DEEPSEEK_COMPOSITION_POLICY
+    : purpose === 'product-discovery'
+      ? DEEPSEEK_DISCOVERY_POLICY
+      : DEEPSEEK_TEXT_POLICY;
+  const identity = (config, purpose) => config ? { provider: 'deepseek', endpoint: `${config.baseUrl.replace(/\/$/, '')}/responses`, model: config.model, ...policyFor(purpose), configurationId: config.id } : null;
   const modelClient = async ({ system, input, onReceipt, expectedIdentity, purpose }) => {
     const expectedConfig = await publicText();
     if (!expectedConfig) throw Object.assign(new Error('请在模型设置中选择一个直播文字分析模型'), { code: 'MODEL_CLIENT_UNAVAILABLE' });

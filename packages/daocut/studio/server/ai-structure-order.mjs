@@ -31,6 +31,30 @@ export function isSuspenseOrAnchorContrastHook(clip, priceDecisions) {
   if (isPriceComparisonText(clip.text, clip.roles)) return true;
   return SUSPENSE_HOOK_RE.test(String(clip.text ?? ''));
 }
+
+/**
+ * Return true when an eligible unit would unconditionally trigger AI_ISOLATED_MICRO_PATCH
+ * (< 1000ms, <= 4 non-punctuation chars, and no contiguous same-source eligible neighbor within 1200ms).
+ * Used to exclude un-closable micro-patches when counting usable closing purchases.
+ */
+export function isStandaloneIsolatedMicroPatch(item, eligibleItems = [], byId = null, fallbackSourceId = '', { closingOnly = false } = {}) {
+  if (!item || isAttachedSpecOfferPatch(item.text)) return false;
+  const dur = (item.endMs ?? 0) - (item.startMs ?? 0);
+  const cleanLen = String(item.text ?? '').replace(/[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu, '').length;
+  if (!(dur < 1000 && cleanLen <= 4)) return false;
+  const selfId = item.candidateId ?? item.id;
+  const selfSourceId = byId?.get(selfId)?.sourceId ?? item.sourceId ?? fallbackSourceId;
+  const hasContiguousEligibleNeighbor = (eligibleItems ?? []).some((other) => {
+    const otherId = other?.candidateId ?? other?.id;
+    if (!other || otherId === selfId) return false;
+    const otherSourceId = byId?.get(otherId)?.sourceId ?? other.sourceId ?? fallbackSourceId;
+    if (selfSourceId && otherSourceId && otherSourceId !== selfSourceId) return false;
+    const contiguousPrev = item.startMs >= other.endMs && (item.startMs - other.endMs) <= 1200;
+    const contiguousNext = other.startMs >= item.endMs && (other.startMs - item.endMs) <= 1200;
+    return closingOnly ? contiguousPrev : (contiguousPrev || contiguousNext);
+  });
+  return !hasContiguousEligibleNeighbor;
+}
 const SPEED = 1.3;
 const STANDARD_MIN_SOURCE_MS = 39000;
 const SHORT_MIN_SOURCE_MS = 18000;
@@ -334,6 +358,15 @@ function checkedSequences(input, sequences, inspected, options = {}) {
   const eligibleItems = inspected.reviewItems.filter(item => !item.issues.length);
   const priceDecisions = options.priceDecisions instanceof Map ? options.priceDecisions : null;
   const siblingsByOpening = new Map();
+  const allAcceptedSequences = [];
+  if (engine.editorGradeRules) {
+    for (const prev of options.previous ?? []) {
+      if (!Array.isArray(prev) || !prev.length) continue;
+      allAcceptedSequences.push(prev);
+      if (!siblingsByOpening.has(prev[0])) siblingsByOpening.set(prev[0], []);
+      siblingsByOpening.get(prev[0]).push(prev);
+    }
+  }
   const plans = [], accepted = [], issues = [], seen = new Set();
   const visual = visualFor(input);
   sequences.forEach((sequence, row) => {
@@ -708,6 +741,7 @@ function checkedSequences(input, sequences, inspected, options = {}) {
     const coreIds = unique(clips.flatMap(clip => clip.coreIds));
     const validPurchaseCount = inspected.reviewItems.filter(item => !item.issues.length && item.candidateId !== sequence[0] && item.review.roles.includes('purchase')
       && !(engine.editorGradeRules && (isSoftAudienceRecommendation(item.text) || isLiveInteractionPurchaseFiller(item.text)
+        || isStandaloneIsolatedMicroPatch(item, eligibleItems, byId, scope.sourceId, { closingOnly: true })
         || (item.review.roles.includes('intro') && item.review.roles.includes('core')
           && !/(?:去拍|下单|锁单|抢|秒|倒数|下架|手慢|库存|小黄车)[。！？!~～\s]*$/u.test(String(item.text ?? '')))))).length;
     const needsPurchase = !engine.flexibleClosing || validPurchaseCount > 0;
@@ -855,12 +889,14 @@ function checkedSequences(input, sequences, inspected, options = {}) {
     const healedSequence = activeEntries.map(entry => entry.id);
     if (engine.editorGradeRules) {
       const priorSiblings = siblingsByOpening.get(healedSequence[0]) ?? [];
-      if (priorSiblings.length) {
+      if (priorSiblings.length || allAcceptedSequences.length) {
         const sibCheck = validateSiblingVariantExclusion({
           sequence: healedSequence,
           priorSiblings,
+          allPriorSequences: allAcceptedSequences,
           eligibleItems,
           candidatesById: byId,
+          prices: priceDecisions,
         });
         if (!sibCheck.ok) {
           reject(sibCheck.code, sibCheck.message);
@@ -872,6 +908,7 @@ function checkedSequences(input, sequences, inspected, options = {}) {
     if (engine.editorGradeRules) {
       if (!siblingsByOpening.has(healedSequence[0])) siblingsByOpening.set(healedSequence[0], []);
       siblingsByOpening.get(healedSequence[0]).push([...healedSequence]);
+      allAcceptedSequences.push([...healedSequence]);
     }
     const visualContinuityScore = engine.editorGradeRules ? scorePlanVisualContinuity(clips) : undefined;
     const rawCleanClips = clips.map(({ visualTag, closingMicroBoundGapMs, ...rest }) => rest);

@@ -12,7 +12,7 @@ import { mediaReviewCandidatesHash, validateProductMediaReview } from './product
 import { visualReviewCandidatesHash, validateProductVisualReview } from './product-visual-review.mjs';
 import { structureTranscriptHash, withSavedVisualPayoff } from './live-analysis.mjs';
 import { hasNumericPriceDigit, isVerifiedPhysicalCut } from './speech-granularity.mjs';
-import { combineTextStructureWindows } from './text-structure.mjs';
+import { combineTextStructureWindows, healMainLectureSubjectAttribution } from './text-structure.mjs';
 
 const schema = 'daocut.structure-plans.v1';
 const hex = /^[a-f0-9]{64}$/;
@@ -747,7 +747,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     } while (added);
     const entries = mappedEntries.filter(entry => !excluded.has(entry.candidateId));
     const semanticReview = { version: originalReview.version, entries, ...(originalReview.coreLabels ? { coreLabels: originalReview.coreLabels } : {}) };
-    const semanticVersion = sharedHash(semanticReview);
+    let semanticVersion = sharedHash(semanticReview);
     const completeSpeech = snapshot.payload.schema === 'complete-speech-v1' || entries.some(entry => entry.contract === 'complete-speech-v1');
     // Preserve incomplete-reading/ambiguity reports. The standard ASR-only notice
     // describes evidence, not whether enumeration of the supplied text is done.
@@ -773,9 +773,30 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     const crossRejectPubIds = crossRejectLocalIds
       .map(id => candidateMap.get(id))
       .filter(pubId => pubId && !excluded.has(pubId));
+    const localCandidates = publicCandidates.filter(candidate => !excluded.has(candidate.id));
+    if (visibility === 'local' && interval.scopeStatus !== 'uncertain') {
+      healMainLectureSubjectAttribution(localCandidates, {
+        productName: product.name,
+        cues: selected.segments,
+        scopeStatus: interval.scopeStatus ?? 'confirmed',
+      });
+      const entryByCandId = new Map(semanticReview.entries.map(item => [item.candidateId, item]));
+      let semanticChanged = false;
+      for (const cand of localCandidates) {
+        const comp = cand?.details?.composition;
+        const semEntry = entryByCandId.get(cand.id);
+        if (!comp || !semEntry) continue;
+        if (semEntry.subject?.kind !== comp.subject?.kind || semEntry.status !== comp.status) {
+          if (comp.subject) semEntry.subject = structuredClone(comp.subject);
+          if (comp.status) semEntry.status = comp.status;
+          semanticChanged = true;
+        }
+      }
+      if (semanticChanged) semanticVersion = sharedHash(semanticReview);
+    }
     return { source, scope, context, ...mediaFields, ...visualFields, ...(hasLightVisual ? { lightVisualTags } : {}), visibility, analysisVersion: baseline.result.sha256, semanticVersion, baselineDescriptor: baseline.descriptor,
       compositionEvidence: { mediaReview: snapshot.payload.mediaReview, visualReview: snapshot.payload.visualReview },
-      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: publicCandidates.filter(candidate => !excluded.has(candidate.id)), cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
+      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: localCandidates, cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
       localCandidateIds: Object.fromEntries(candidates.flatMap(c => { const id = candidateMap.get(c.id); return excluded.has(id) ? [] : [[id, c.id]]; })),
       issues: excluded.size ? [issue('LOCAL_INVALID_PHYSICAL_CUT', `已跳过 ${excluded.size} 条无法通过逐字切点校验或依赖这些切点的本地话术，原结果已保留`)] : [] };
   };

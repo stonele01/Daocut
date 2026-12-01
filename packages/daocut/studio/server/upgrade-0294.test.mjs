@@ -1062,7 +1062,7 @@ test('Doubao 2.0 ASR enhanced parameters: speech_rate, volume, speaker diarizati
     prices: editorPrices,
     plans: [
       ['c0', 'c2', 'c3', 'c6', 'c10', 'c9'], // calm price opening + climax push
-      ['c8', 'c2', 'c3', 'c6', 'c10', 'c9'], // shout price opening + climax push
+      ['c8', 'c4', 'c11', 'c12', 'c10', 'c9'], // shout price opening + distinct body + climax push
     ],
   });
   assert.equal(rankRes.plans.length, 2);

@@ -17,6 +17,50 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.100', date: '2026-12-01', notes: {
+      en: [
+        { kind: 'fixed', text: 'Aligned speaker IDs per 20-minute ASR chunk so host segments are never dropped after chunk renumbering.' },
+        { kind: 'improved', text: 'Upgraded 03 composition with cross-opening least-used rotation and unordered body deduplication.' },
+        { kind: 'fixed', text: 'Preserved No-Price Seeding and immediate-reveal badges across shared live caches.' },
+        { kind: 'fixed', text: 'Unified 50ml/50g skin-care variants and bridged brief chitchat across 01 discovery windows.' },
+        { kind: 'fixed', text: 'Protected old-model comparison quotes, blocked "321" countdown false prices, and kept comparison tags valid.' },
+        { kind: 'improved', text: 'Eliminated global wait blocking and raised whole-live default concurrency for faster full-session runs.' },
+      ],
+      'zh-CN': [
+        { kind: 'fixed', text: '修复 20 分钟 ASR 分段重编号导致跨界前半段主播原声被误杀为助播的问题。' },
+        { kind: 'improved', text: '升级 03 跨开头全局柔性控频与最少使用轮转，并补强找旧照/前后对比钩子捕获。' },
+        { kind: 'fixed', text: '修复共享缓存读取后丢失琥珀色「无报价·纯种草版」徽章与悬念承接标记的问题。' },
+        { kind: 'fixed', text: '合并 50 毫升与 50 克等价规格商品卡，并支持 01 跨窗闲聊续接及漏写证据自动补全。' },
+        { kind: 'fixed', text: '修复“对比”标签误拒、主售近音错字/顺嘴搭配连坐封杀、老款旧价阻塞及 321 误标现价。' },
+        { kind: 'improved', text: '改按当前任务精准等待并提升整场默认并发与 01 推理效率，大幅压缩整场耗时。' },
+      ],
+      ja: [
+        { kind: 'fixed', text: '20分ASRチャンク間の話者ID再採番による配信者音声の誤除外を修正しました。' },
+        { kind: 'improved', text: '03構成にオープニング横断の最小使用ローテーションと重複制御を導入しました。' },
+        { kind: 'fixed', text: '共有キャッシュ読み込み時に「価格なし種まき版」等のバッジが欠落する問題を修正しました。' },
+        { kind: 'fixed', text: '50ml/50gの規格統一と01ウィンドウ間の雑談スキップ継続に対応しました。' },
+        { kind: 'fixed', text: '「对比」タグの誤拒否、旧モデル比較価格の誤判定、および「321」カウント誤検出を修正しました。' },
+        { kind: 'improved', text: 'タスク単位の待機と並列数引き上げによりライブ全体の処理時間を大幅に短縮しました。' },
+      ],
+      ko: [
+        { kind: 'fixed', text: '20분 ASR 분할 경계에서 화자 ID 재번호로 인해 진행자 음성이 제외되던 문제를 수정했습니다.' },
+        { kind: 'improved', text: '03 구성에 오프닝 간 최소 사용 우선 순환 및 본문 중복 제어를 적용했습니다.' },
+        { kind: 'fixed', text: '공유 캐시 로드 시 무호가 시딩 및 즉시 공개 배지가 누락되던 문제를 해결했습니다.' },
+        { kind: 'fixed', text: '50ml/50g 규격을 통합하고 01 창 경계의 짧은 잡담을 건너뛰어 상품을 이어줍니다.' },
+        { kind: 'fixed', text: '중국어 비교 태그 오류, 구형 참고가 오차단, 321 카운트다운 가격 오인식을 수정했습니다.' },
+        { kind: 'improved', text: '작업별 정밀 대기 및 기본 동시성 상향으로 전체 라이브 처리 속도를 개선했습니다.' },
+      ],
+      es: [
+        { kind: 'fixed', text: 'Se alinea la identidad del hablante por segmento ASR de 20 min evitando falsos descartes del presentador.' },
+        { kind: 'improved', text: 'La composición 03 ahora rota clips menos usados entre aperturas y evita repeticiones.' },
+        { kind: 'fixed', text: 'Se conservan las insignias de Siembra sin precio y revelación inmediata en caché compartida.' },
+        { kind: 'fixed', text: 'Se unifican variantes 50ml/50g y se continúa el mismo producto tras breves charlas entre ventanas.' },
+        { kind: 'fixed', text: 'Corregidos falsos bloqueos por etiqueta de comparación, precios de modelos anteriores y conteos 321.' },
+        { kind: 'improved', text: 'Espera por tarea individual y mayor concurrencia por defecto aceleran el procesamiento completo.' },
+      ],
+    },
+  },
+  {
     version: '0.2.99', date: '2026-11-29', notes: {
       en: [
         { kind: 'improved', text: 'Whole-live re-analysis now permanently reuses existing transcripts with live phased progress.' },

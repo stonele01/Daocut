@@ -5,7 +5,7 @@
  * Zero external npm dependencies; fails open cleanly if media/FFmpeg is unavailable.
  */
 import { execFile } from 'node:child_process';
-import { analyzeSpeakers } from './speech-granularity.mjs';
+import { ASR_SPEAKER_SEGMENT_MS, analyzeSpeakers, isOffscreenAssistantCue } from './speech-granularity.mjs';
 
 const SAMPLE_RATE = 16000;
 const FRAME_SAMPLES = 400; // 25ms
@@ -247,7 +247,11 @@ export function alignSpeakersAcrossSegments(cues = [], profiles = []) {
       if (i > 0 && (Number(cues[i]?.startMs ?? 0) - Number(cues[i - 1]?.endMs ?? 0)) >= 600_000) {
         autoSeg += 1;
       }
-      segIds.push(String(autoSeg));
+      const startMs = Number(cues[i]?.startMs ?? 0);
+      const endMs = Number(cues[i]?.endMs ?? startMs);
+      const mid = endMs > startMs ? (startMs + endMs) / 2 : startMs;
+      const timeBucket = Math.floor(Math.max(0, mid) / ASR_SPEAKER_SEGMENT_MS);
+      segIds.push(`${timeBucket}:${autoSeg}`);
     }
   }
   const distinctSegs = [...new Set(segIds)];
@@ -368,8 +372,9 @@ export function verifyAcousticSpeakerConsistency(cues = [], profiles = [], speak
   const baseHighFreqs = [];
 
   for (let i = 0; i < cues.length; i++) {
+    if (speakerStats?.enabled && isOffscreenAssistantCue(cues[i], speakerStats)) continue;
     const rawSpk = String(cues[i]?.speaker ?? cues[i]?.additions?.speaker ?? '').trim();
-    if (primaryId && rawSpk && rawSpk !== primaryId) continue;
+    if (!speakerStats?.enabled && primaryId && rawSpk && rawSpk !== primaryId) continue;
     const p = profiles[i];
     if (!p || p.voicedFrames < 4 || p.f0Hz === null || p.centroidHz === null) continue;
     baseF0s.push(p.f0Hz);

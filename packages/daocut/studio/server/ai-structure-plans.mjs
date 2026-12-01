@@ -39,6 +39,7 @@ const SIBLING_REFINEMENT_CODES = new Set([
   'AI_VARIANT_OVERLAP_EXCEEDED',
   'AI_VARIANT_SIBLING_POOL_CONFLICT',
   'AI_VARIANT_CLOSING_DUPLICATE',
+  'AI_VARIANT_CROSS_OPENING_OVERLAP',
   'AI_FISSION_QUOTA_MISMATCH',
 ]);
 const isPriced = version => isFlexibleVersion(version) || version === AI_STRUCTURE_PRICED_VERSION;
@@ -48,7 +49,18 @@ const isOrdered = m => m.version === AI_STRUCTURE_ORDER_VERSION || isVariants(m)
 
 /** Confirmed requests are persisted per round. Reuse/recovery never sends them again. */
 export function createAiStructurePlans({ readInput = createStructurePlanInputReader(), modelClient, modelIdentity, sharedAnalysis, saveRecord = save } = {}) {
-  const starts = new Map(), jobs = new Map(), storageErrors = new Map();
+  const starts = new Map(), jobs = new Map(), taskKeyToLock = new Map(), storageErrors = new Map();
+  const trackJob = (taskKey, lock, job) => {
+    if (typeof taskKey === 'string' && taskKey) taskKeyToLock.set(taskKey, lock);
+    const tracked = job.finally(() => {
+      jobs.delete(lock);
+      if (typeof taskKey === 'string' && taskKey && taskKeyToLock.get(taskKey) === lock) {
+        taskKeyToLock.delete(taskKey);
+      }
+    });
+    jobs.set(lock, tracked);
+    return tracked;
+  };
   const persist = saveRecord;
   const purposeFor = m => isCurated(m) ? { purpose: 'curated-composition' } : {};
   const identity = async m => typeof modelIdentity === 'function' ? modelIdentity(purposeFor(m)) : modelIdentity ?? await modelClient?.getCacheIdentity?.(purposeFor(m));
@@ -737,8 +749,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         } else round.error = `公共保存未完成：${e.message}；本机 AI 返回已保留，请补存`;
         await persist(root, m.key, m.saved);
       }
-    }).catch(error => { storageErrors.set(key, `AI 请求后的记录保存失败：${error.message}；请恢复已保存返回，不会重发模型`); }).finally(() => jobs.delete(key));
-    jobs.set(key, job);
+    }).catch(error => { storageErrors.set(key, `AI 请求后的记录保存失败：${error.message}；请恢复已保存返回，不会重发模型`); });
+    trackJob(m.key, key, job);
     return view(m, 'running');
   }
   // One confirmed operation owns a bounded pass across every uncovered opening.
@@ -792,8 +804,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     }).catch(async error => {
       m.saved.operationError = error.message; storageErrors.set(key, error.message);
       try { await persist(root, m.key, m.saved); } catch (saveError) { storageErrors.set(key, `${error.message}；停止原因保存失败：${saveError.message}`); }
-    }).finally(() => jobs.delete(key));
-    jobs.set(key, job);
+    });
+    trackJob(m.key, key, job);
     return view(m, 'running');
   }
   async function generateVariants(m, request, model, initialPrepared, { coverage: overrideCoverage, fillMissingOpenings = false, extraFeedback = [] } = {}) {
@@ -876,8 +888,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     }).catch(async error => {
       m.saved.operationError = error.message; storageErrors.set(key, error.message);
       try { await persist(root, m.key, m.saved); } catch (saveError) { storageErrors.set(key, `${error.message}；停止原因保存失败：${saveError.message}`); }
-    }).finally(() => jobs.delete(key));
-    jobs.set(key, job);
+    });
+    trackJob(m.key, key, job);
     return view(m, 'running');
   }
   function generate(root, request) {
@@ -947,8 +959,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         round.error = `本批未完成：${failureMessage(error)}；已有方案和返回保留，不自动重发`;
         await persist(root, m.key, m.saved);
       }
-    }).catch(error => storageErrors.set(key, error.message)).finally(() => jobs.delete(key));
-    jobs.set(key, job);
+    }).catch(error => storageErrors.set(key, error.message));
+    trackJob(m.key, key, job);
     return view(m, 'running');
   }
   function retry(root, request) {
@@ -1016,5 +1028,27 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     round.status = 'complete'; delete round.error; await persist(root, saved.key, saved);
     return { status: 'complete', taskKey: saved.key, requestCount: 0 };
   }
-  return { status, generate, retry, recover, publish, wait: async () => { await Promise.all([...starts.values()].map(item => item.pending)); await Promise.all([...jobs.values()]); } };
+  async function wait(target) {
+    if (!target) {
+      await Promise.all([...starts.values()].map(item => item.pending));
+      await Promise.all([...jobs.values()]);
+      return;
+    }
+    const resolveKey = () => {
+      if (typeof target === 'string') return taskKeyToLock.get(target);
+      if (target && typeof target === 'object') {
+        if (target.root && target.sourceId && target.productId && target.intervalId) {
+          return lockKey(target.root, target);
+        }
+        if (typeof target.taskKey === 'string') return taskKeyToLock.get(target.taskKey);
+      }
+      return undefined;
+    };
+    const key = resolveKey();
+    if (!key) return;
+    if (starts.has(key)) await starts.get(key).pending.catch(() => {});
+    const resolvedKey = resolveKey() ?? key;
+    if (jobs.has(resolvedKey)) await jobs.get(resolvedKey).catch(() => {});
+  }
+  return { status, generate, retry, recover, publish, wait };
 }

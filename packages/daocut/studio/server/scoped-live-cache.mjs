@@ -20,6 +20,9 @@ const fail = message => { throw new HttpError(409, `整场共享缓存：${messa
 const need = (condition, message) => { if (!condition) fail(message); };
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const shape = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const shapeWithOptional = (value, required, optional = []) => object(value)
+  && required.every(key => Object.hasOwn(value, key))
+  && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
 const string = value => typeof value === 'string' && value.trim().length > 0;
 const list = value => Array.isArray(value) && value.every(string);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
@@ -66,10 +69,12 @@ export function validateScopedLiveCache(payload) {
       && Array.isArray(row.cueRange) && row.cueRange.length === 2 && row.cueRange.every(integer) && row.cueRange[0] <= row.cueRange[1], '话术候选字段或归属无效');
   }
   for (const plan of plans.values()) {
-    need(shape(plan, ['id', 'version', 'productId', 'intervalId', 'startMs', 'endMs', 'durationMs', 'sourceDurationMs', 'speed', 'durationVariant', 'clips', 'priceReview', 'coreIds', 'coreLabels']) && /^[a-zA-Z0-9_-]+$/u.test(plan.id)
+    need(shapeWithOptional(plan, ['id', 'version', 'productId', 'intervalId', 'startMs', 'endMs', 'durationMs', 'sourceDurationMs', 'speed', 'durationVariant', 'clips', 'priceReview', 'coreIds', 'coreLabels'], ['noPriceSeeding', 'hookImmediateReveal']) && /^[a-zA-Z0-9_-]+$/u.test(plan.id)
       && plan.version === AI_STRUCTURE_VERSION && selected.has(plan.productId) && span(plan, source.durationMs)
       && Number.isFinite(plan.durationMs) && plan.durationMs > 0 && integer(plan.sourceDurationMs) && Number.isFinite(plan.speed) && plan.speed > 0
       && ['short', 'standard', 'long'].includes(plan.durationVariant) && list(plan.coreIds) && object(plan.coreLabels)
+      && (plan.noPriceSeeding === undefined || typeof plan.noPriceSeeding === 'boolean')
+      && (plan.hookImmediateReveal === undefined || typeof plan.hookImmediateReveal === 'boolean')
       && Object.entries(plan.coreLabels).every(([id, label]) => plan.coreIds.includes(id) && string(label)), '方案基础字段无效');
     const allowed = [...intervals.values()].filter(row => row.productId === plan.productId && (plan.intervalId === '__all__' ? encloses(plan, row) : row.id === plan.intervalId));
     need(allowed.length > 0 && plan.startMs === Math.min(...allowed.map(row => row.startMs)) && plan.endMs === Math.max(...allowed.map(row => row.endMs)), '方案作用域与商品讲解段不一致');
@@ -104,6 +109,8 @@ const projectPlan = (plan, productId, intervalId, mapCandidate) => {
   return {
     id: plan.id, version: plan.version, productId, intervalId, ...times(plan.scope), durationMs: plan.durationMs, sourceDurationMs: plan.sourceDurationMs,
     speed: plan.speed, durationVariant: plan.durationVariant, coreIds: plan.coreIds ?? [], coreLabels: plan.coreLabels ?? {},
+    ...(plan.noPriceSeeding === true ? { noPriceSeeding: true } : {}),
+    ...(plan.hookImmediateReveal === true ? { hookImmediateReveal: true } : {}),
     clips: plan.clips.map(clip => ({ candidateIds: clipIds(clip).map(mapCandidate), ...times(clip), text: clip.text, roles: clip.roles, tags: clip.tags ?? [], coreIds: clip.coreIds ?? [] })),
     priceReview: (plan.priceReview ?? []).map(item => {
       const id = mapCandidate(item.id);

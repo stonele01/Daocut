@@ -1,6 +1,6 @@
 /** Pure composition of verified source ranges. No provider, filesystem or media operations. */
 import { createHash } from 'node:crypto';
-import { hasNumericPriceDigit, isHostConfirmedSpeech, isVerifiedPhysicalCut } from './speech-granularity.mjs';
+import { analyzeSpeakers, hasNumericPriceDigit, isCrossSegmentRescuedHost, isHostConfirmedSpeech, isVerifiedPhysicalCut } from './speech-granularity.mjs';
 
 export const STRUCTURE_COMPOSITION_VERSION = 'structure-composition-v1';
 export const STRUCTURE_COMPOSITION_ROLES = Object.freeze(['hook', 'core', 'purchase', 'pain', 'offer', 'price', 'trust', 'story', 'intro', 'display']);
@@ -72,6 +72,7 @@ function prepare(input = {}, { aiComposition = false } = {}) {
   const cues = Array.isArray(input.cues) ? input.cues : [];
   const cueIndices = Array.isArray(input.cueIndices) ? input.cueIndices : cues.map((_, index) => index);
   const cueMapValid = cueIndices.length === cues.length && cueIndices.every(index => Number.isSafeInteger(index) && index >= 0) && new Set(cueIndices).size === cueIndices.length;
+  const cueSpeakerStats = analyzeSpeakers(cues);
   const reviewed = new Map((Array.isArray(input.semanticReview?.entries) ? input.semanticReview.entries : []).filter(record).map(value => [value.candidateId, value]));
   const lookupReview = candidate => reviewed.get(candidate.id) ?? candidate.composition ?? candidate.details?.composition;
   const groups = new Map(), candidateToGroup = new Map();
@@ -119,7 +120,11 @@ function prepare(input = {}, { aiComposition = false } = {}) {
     }
     if (input.semanticReview?.version !== undefined && input.semanticReview.version !== 1) issue('SEMANTIC_VERSION_UNSUPPORTED', '语义核对记录版本无法识别，已有原话保留。', candidate);
     const vt = candidate?.details?.visualTag ?? input.localVisualTags?.[candidate.id];
-    const rescuedHostClaim = isHostConfirmedSpeech(candidate, review, vt);
+    const rescuedCrossSegmentHost = linesOk && isCrossSegmentRescuedHost(candidate, review, lines, cueSpeakerStats, vt);
+    if (rescuedCrossSegmentHost && clue.review) {
+      clue.review.speakerRole = 'host';
+    }
+    const rescuedHostClaim = isHostConfirmedSpeech(candidate, review, vt) || rescuedCrossSegmentHost;
     const rescuedAdvisoryPrice = isRescuableAdvisoryPendingPrice(candidate, review, vt);
     const crossRejectIds = input.crossProductFilter?.rejectIds;
     if (Array.isArray(crossRejectIds) && crossRejectIds.includes(candidate.id)) {
@@ -365,6 +370,8 @@ export function enumerateStructureCompositions(input, { cursor = null, limit = 5
 export const SIBLING_SUFFICIENT_CANDIDATES = 20;
 export const SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL = 0.75;
 export const SIBLING_MAX_POST_HOOK_OVERLAP_SHORT = 0.75;
+export const CROSS_OPENING_MAX_BODY_OVERLAP_LONG = 0.48;
+export const CROSS_OPENING_MAX_BODY_OVERLAP_SHORT = 0.60;
 export const SIBLING_EXEMPT_PRICE_ANCHOR_MAX_MS = 3000;
 export const SIBLING_COOLDOWN_ROLES = Object.freeze(['purchase']);
 
@@ -622,12 +629,195 @@ export function buildSiblingExclusionPool({
   };
 }
 
+const BODY_CONTENT_ROLES = new Set(['core', 'pain', 'trust', 'story', 'intro']);
+
 /**
- * Code-level hard validation of post-hook overlap (<=75%), subset/exact/order-duplicate prevention, and closing diversity.
+ * Extract unordered body unit IDs after stripping optional hook, `requires`-bound context prerequisites,
+ * and pure price/purchase closing lines so cross-opening dedup focuses on substantive body reuse.
+ */
+export function extractUnorderedBodyIds(sequence, { eligibleById, prices = null, stripHook = true } = {}) {
+  if (!Array.isArray(sequence) || !sequence.length) return [];
+  const requiresBound = new Set();
+  for (const id of sequence) {
+    const reqs = eligibleById?.get(id)?.review?.requires ?? [];
+    for (const reqId of reqs) requiresBound.add(reqId);
+  }
+  const slice = stripHook ? sequence.slice(1) : sequence.slice();
+  const seen = new Set();
+  const out = [];
+  for (const id of slice) {
+    if (!id || seen.has(id) || requiresBound.has(id)) continue;
+    const item = eligibleById?.get(id);
+    const roles = item?.review?.roles ?? [];
+    if (!roles.length) continue;
+    const hasBodyRole = roles.some(r => BODY_CONTENT_ROLES.has(r));
+    const isPriceOrPurchase = roles.includes('price') || roles.includes('purchase') || (prices instanceof Map && prices.has(id));
+    if (isPriceOrPurchase && !hasBodyRole) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/**
+ * Compute unordered set & source-timeline duration overlap between two plans' substantive bodies.
+ */
+export function computeUnorderedBodyOverlap(seqA, seqB, { eligibleById, candidatesById, prices = null, stripHook = true } = {}) {
+  const bodyA = extractUnorderedBodyIds(seqA, { eligibleById, prices, stripHook });
+  const bodyB = extractUnorderedBodyIds(seqB, { eligibleById, prices, stripHook });
+  const intA = mergedSourceIntervals(bodyA, candidatesById);
+  const intB = mergedSourceIntervals(bodyB, candidatesById);
+  let overlapMs = 0;
+  for (const [src, listA] of intA.bySource.entries()) {
+    const listB = intB.bySource.get(src);
+    if (!listB?.length) continue;
+    let i = 0, j = 0;
+    while (i < listA.length && j < listB.length) {
+      const s = Math.max(listA[i][0], listB[j][0]);
+      const e = Math.min(listA[i][1], listB[j][1]);
+      if (e > s) overlapMs += e - s;
+      if (listA[i][1] <= listB[j][1]) i += 1;
+      else j += 1;
+    }
+  }
+  const minDurMs = Math.min(intA.totalDurationMs, intB.totalDurationMs);
+  const durRatio = minDurMs > 0 ? overlapMs / minDurMs : 0;
+  const setA = new Set(bodyA);
+  const setB = new Set(bodyB);
+  let sharedCount = 0;
+  for (const id of setA) if (setB.has(id)) sharedCount += 1;
+  const minCount = Math.min(setA.size, setB.size);
+  const countRatio = minCount > 0 ? sharedCount / minCount : 0;
+  const isUnorderedEqual = setA.size > 0 && setA.size === setB.size && sharedCount === setA.size;
+  const isUnorderedSubset = setA.size > 0 && setB.size > 0 && (sharedCount === setA.size || sharedCount === setB.size);
+  return {
+    bodyA,
+    bodyB,
+    overlapMs,
+    durA: intA.totalDurationMs,
+    durB: intB.totalDurationMs,
+    durRatio,
+    countRatio,
+    ratio: minDurMs > 0 ? durRatio : countRatio,
+    sharedCount,
+    isUnorderedEqual,
+    isUnorderedSubset,
+  };
+}
+
+/**
+ * Compute product-wide material usage counts, least-used-first rotation lists,
+ * and dynamic soft overheat cooling (no permanent blacklisting; overheated clips return once cooled).
+ */
+export function buildGlobalMaterialRotation({
+  previousSequences = [],
+  eligibleItems = [],
+  candidatesById,
+  prices = null,
+} = {}) {
+  const eligibleById = new Map((eligibleItems ?? []).map(item => [item.candidateId, item]));
+  const twinMap = new Map();
+  for (const item of eligibleItems ?? []) {
+    const id = item.candidateId;
+    const c = candidatesById?.get(id) ?? item;
+    if (!c || !Number.isFinite(c.startMs) || !Number.isFinite(c.endMs) || c.endMs <= c.startMs) {
+      twinMap.set(id, [id]);
+      continue;
+    }
+    const src = c.sourceId ?? '__default__';
+    const dur = c.endMs - c.startMs;
+    const twins = [id];
+    for (const other of eligibleItems ?? []) {
+      if (!other || other.candidateId === id) continue;
+      const oSrc = other.sourceId ?? candidatesById?.get(other.candidateId)?.sourceId ?? '__default__';
+      if (oSrc !== src) continue;
+      const ov = Math.min(c.endMs, other.endMs) - Math.max(c.startMs, other.startMs);
+      if (ov > 0 && ov / Math.min(dur, other.endMs - other.startMs) >= 0.8) twins.push(other.candidateId);
+    }
+    twinMap.set(id, twins);
+  }
+
+  const counts = new Map((eligibleItems ?? []).map(item => [item.candidateId, 0]));
+  const seqs = Array.isArray(previousSequences) ? previousSequences.filter(s => Array.isArray(s) && s.length > 0) : [];
+  for (const seq of seqs) {
+    const seenInSeq = new Set();
+    for (const id of seq) {
+      for (const tid of twinMap.get(id) ?? [id]) {
+        if (!counts.has(tid) || seenInSeq.has(tid)) continue;
+        seenInSeq.add(tid);
+        counts.set(tid, (counts.get(tid) ?? 0) + 1);
+      }
+    }
+  }
+
+  const bodyUnits = (eligibleItems ?? []).filter((item) => {
+    const roles = item?.review?.roles ?? [];
+    return roles.some(r => BODY_CONTENT_ROLES.has(r));
+  });
+  const totalBodyUses = bodyUnits.reduce((sum, item) => sum + (counts.get(item.candidateId) ?? 0), 0);
+  const avgBodyUse = bodyUnits.length ? totalBodyUses / bodyUnits.length : 0;
+  const totalExistingPlans = seqs.length;
+
+  const overheatedBodyIds = [];
+  if (totalExistingPlans >= 4) {
+    for (const item of bodyUnits) {
+      const c = counts.get(item.candidateId) ?? 0;
+      const exceedsAvg = c > Math.max(2, avgBodyUse * 2);
+      const exceedsShare = bodyUnits.length >= 16 && (c / totalExistingPlans) > 0.28;
+      if (c >= 2 && (exceedsAvg || exceedsShare)) {
+        overheatedBodyIds.push(item.candidateId);
+      }
+    }
+  }
+  const overheatedSet = new Set(overheatedBodyIds);
+  const sortByLeastUsed = (a, b) => (counts.get(a.candidateId) ?? 0) - (counts.get(b.candidateId) ?? 0)
+    || (Number(overheatedSet.has(a.candidateId)) - Number(overheatedSet.has(b.candidateId)))
+    || ((a.startMs ?? 0) - (b.startMs ?? 0));
+
+  const freshBodyIds = bodyUnits
+    .filter(item => (counts.get(item.candidateId) ?? 0) === 0)
+    .sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0))
+    .map(item => item.candidateId);
+  const leastUsedBodyIds = bodyUnits.slice().sort(sortByLeastUsed).map(item => item.candidateId);
+  const leastUsedPriceIds = (eligibleItems ?? [])
+    .filter((item) => {
+      const roles = item?.review?.roles ?? [];
+      if (!roles.includes('price')) return false;
+      if (prices instanceof Map) return prices.get(item.candidateId)?.kind === 'current';
+      return item?.review?.price?.kind === 'current';
+    })
+    .sort((a, b) => (counts.get(a.candidateId) ?? 0) - (counts.get(b.candidateId) ?? 0) || (a.endMs - a.startMs) - (b.endMs - b.startMs))
+    .map(item => item.candidateId);
+  const leastUsedPurchaseIds = (eligibleItems ?? [])
+    .filter(item => item?.review?.roles?.includes('purchase'))
+    .sort((a, b) => (counts.get(a.candidateId) ?? 0) - (counts.get(b.candidateId) ?? 0) || (a.endMs - a.startMs) - (b.endMs - b.startMs))
+    .map(item => item.candidateId);
+
+  const crossOpeningMaxBodyOverlap = (eligibleItems?.length ?? 0) >= SIBLING_SUFFICIENT_CANDIDATES
+    ? CROSS_OPENING_MAX_BODY_OVERLAP_LONG
+    : CROSS_OPENING_MAX_BODY_OVERLAP_SHORT;
+
+  return {
+    totalExistingPlans,
+    avgBodyUse,
+    usageCounts: Object.fromEntries(counts),
+    freshBodyIds,
+    overheatedBodyIds,
+    leastUsedBodyIds,
+    leastUsedPriceIds,
+    leastUsedPurchaseIds,
+    crossOpeningMaxBodyOverlap,
+  };
+}
+
+/**
+ * Code-level hard validation of post-hook overlap (<=75%), subset/exact/order-duplicate prevention,
+ * closing diversity, and cross-opening unordered substantive-body overlap control.
  */
 export function validateSiblingVariantExclusion({
   sequence,
   priorSiblings = [],
+  allPriorSequences = null,
   eligibleItems = [],
   candidatesById,
   prices = null,
@@ -638,62 +828,93 @@ export function validateSiblingVariantExclusion({
   const siblings = (Array.isArray(priorSiblings) ? priorSiblings : []).filter(
     seq => Array.isArray(seq) && seq.length > 0 && seq[0] === openingId,
   );
-  if (!openingId || !siblings.length) return { ok: true, maxOverlap: 0 };
-
-  const pool = buildSiblingExclusionPool({
-    openingId,
-    previousSequences: siblings,
-    eligibleItems,
-    candidatesById,
-    prices,
-    coreTiers,
-    fissionBucket,
-  });
-
-  const scarceSet = new Set(pool.scarceExemptIds ?? []);
-  const stripScarce = seq => (scarceSet.size ? [seq[0], ...seq.slice(1).filter(id => !scarceSet.has(id))] : seq);
+  if (!openingId) return { ok: true, maxOverlap: 0 };
 
   let maxOverlap = 0;
-  const curPostKey = JSON.stringify(sequence.slice(1));
-  for (const prev of siblings) {
-    const ov = computePostHookOverlap(sequence, prev, candidatesById);
-    const ovRatio = scarceSet.size ? computePostHookOverlap(stripScarce(sequence), stripScarce(prev), candidatesById).ratio : ov.ratio;
-    if (ovRatio > maxOverlap) maxOverlap = ovRatio;
-    if (JSON.stringify(sequence) === JSON.stringify(prev) || curPostKey === JSON.stringify(prev.slice(1)) || ov.isSubset) {
-      return {
-        ok: false,
-        code: 'AI_VARIANT_SUBSET_DUPLICATE',
-        overlap: ov,
-        message: ov.isSubset
-          ? '与同开头已有变体构成钩子后子集/包含雷同，禁止删减凑数，请增删或调换次要卖点顺序。'
-          : '与同开头已有变体序列或卖点顺序完全一致，请增删次要卖点、调换顺序或更换结尾逼单。',
-      };
+  const eligibleById = new Map((eligibleItems ?? []).map(item => [item.candidateId, item]));
+  if (siblings.length) {
+    const pool = buildSiblingExclusionPool({
+      openingId,
+      previousSequences: siblings,
+      eligibleItems,
+      candidatesById,
+      prices,
+      coreTiers,
+      fissionBucket,
+    });
+
+    const scarceSet = new Set(pool.scarceExemptIds ?? []);
+    const stripScarce = seq => (scarceSet.size ? [seq[0], ...seq.slice(1).filter(id => !scarceSet.has(id))] : seq);
+
+    const curPostKey = JSON.stringify(sequence.slice(1));
+    for (const prev of siblings) {
+      const ov = computePostHookOverlap(sequence, prev, candidatesById);
+      const ovRatio = scarceSet.size ? computePostHookOverlap(stripScarce(sequence), stripScarce(prev), candidatesById).ratio : ov.ratio;
+      if (ovRatio > maxOverlap) maxOverlap = ovRatio;
+      if (JSON.stringify(sequence) === JSON.stringify(prev) || curPostKey === JSON.stringify(prev.slice(1)) || ov.isSubset) {
+        return {
+          ok: false,
+          code: 'AI_VARIANT_SUBSET_DUPLICATE',
+          overlap: ov,
+          message: ov.isSubset
+            ? '与同开头已有变体构成钩子后子集/包含雷同，禁止删减凑数，请增删或调换次要卖点顺序。'
+            : '与同开头已有变体序列或卖点顺序完全一致，请增删次要卖点、调换顺序或更换结尾逼单。',
+        };
+      }
+      if (ovRatio > pool.maxPostHookOverlap + 1e-9) {
+        const limitPct = Math.round(pool.maxPostHookOverlap * 100);
+        const actualPct = Math.round(ovRatio * 100);
+        return {
+          ok: false,
+          code: 'AI_VARIANT_OVERLAP_EXCEEDED',
+          overlap: ov,
+          maxPostHookOverlap: pool.maxPostHookOverlap,
+          message: `剥离第 1 刀钩子后与同钩已有变体的原片时长重合率达 ${actualPct}%（上限 <= ${limitPct}%），请多增删不同的次要卖点形成差异。`,
+        };
+      }
     }
-    if (ovRatio > pool.maxPostHookOverlap + 1e-9) {
-      const limitPct = Math.round(pool.maxPostHookOverlap * 100);
-      const actualPct = Math.round(ovRatio * 100);
+
+    const lastId = sequence.length > 1 ? sequence.at(-1) : null;
+    if (lastId && lastId !== pool.exemptClosingPurchaseId
+      && eligibleById.get(lastId)?.review?.roles?.includes('purchase')
+      && pool.usedClosingPurchaseIds.includes(lastId)
+      && pool.unusedPurchaseIds.length > 0) {
       return {
         ok: false,
-        code: 'AI_VARIANT_OVERLAP_EXCEEDED',
-        overlap: ov,
-        maxPostHookOverlap: pool.maxPostHookOverlap,
-        message: `剥离第 1 刀钩子后与同钩已有变体的原片时长重合率达 ${actualPct}%（上限 <= ${limitPct}%），请多增删不同的次要卖点形成差异。`,
+        code: 'AI_VARIANT_CLOSING_DUPLICATE',
+        conflictingIds: [lastId],
+        message: `结尾逼单 ${lastId} 已在同钩变体中使用，当前仍有未用逼单候选（${pool.unusedPurchaseIds.slice(0, 3).join('、')}），请更换结尾逼单句。`,
       };
     }
   }
 
-  const eligibleById = new Map((eligibleItems ?? []).map(item => [item.candidateId, item]));
-  const lastId = sequence.length > 1 ? sequence.at(-1) : null;
-  if (lastId && lastId !== pool.exemptClosingPurchaseId
-    && eligibleById.get(lastId)?.review?.roles?.includes('purchase')
-    && pool.usedClosingPurchaseIds.includes(lastId)
-    && pool.unusedPurchaseIds.length > 0) {
-    return {
-      ok: false,
-      code: 'AI_VARIANT_CLOSING_DUPLICATE',
-      conflictingIds: [lastId],
-      message: `结尾逼单 ${lastId} 已在同钩变体中使用，当前仍有未用逼单候选（${pool.unusedPurchaseIds.slice(0, 3).join('、')}），请更换结尾逼单句。`,
-    };
+  const otherOpeningSeqs = (Array.isArray(allPriorSequences) ? allPriorSequences : []).filter(
+    seq => Array.isArray(seq) && seq.length > 0 && seq[0] !== openingId,
+  );
+  const bodyPoolCount = (eligibleItems ?? []).filter(item => (item?.review?.roles ?? []).some(r => BODY_CONTENT_ROLES.has(r))).length;
+  if (otherOpeningSeqs.length && bodyPoolCount >= 4) {
+    const crossLimit = (eligibleItems?.length ?? 0) >= SIBLING_SUFFICIENT_CANDIDATES
+      ? CROSS_OPENING_MAX_BODY_OVERLAP_LONG
+      : CROSS_OPENING_MAX_BODY_OVERLAP_SHORT;
+    for (const prev of otherOpeningSeqs) {
+      const bodyOv = computeUnorderedBodyOverlap(sequence, prev, { eligibleById, candidatesById, prices, stripHook: true });
+      if (bodyOv.bodyA.length < 2 || bodyOv.bodyB.length < 2) continue;
+      if (bodyOv.ratio > crossLimit + 1e-9 || bodyOv.isUnorderedEqual) {
+        const rot = buildGlobalMaterialRotation({ previousSequences: allPriorSequences, eligibleItems, candidatesById, prices });
+        const freshHint = rot.freshBodyIds.filter(id => !sequence.includes(id)).slice(0, 5);
+        const actualPct = Math.round(bodyOv.ratio * 100);
+        const limitPct = Math.round(crossLimit * 100);
+        return {
+          ok: false,
+          code: 'AI_VARIANT_CROSS_OPENING_OVERLAP',
+          overlap: bodyOv,
+          maxCrossOpeningOverlap: crossLimit,
+          message: bodyOv.isUnorderedEqual
+            ? `剥离报价/逼单与前置绑定句后，与已有跨开头方案的主体素材集合完全一致（仅调序或换开头），请改用未使用的新鲜素材（如：${freshHint.join('、') || '其他未用卖点'}）。`
+            : `剥离报价/逼单与前置绑定句后，与已有跨开头方案的主体无序重合率达 ${actualPct}%（上限 <= ${limitPct}%），请优先轮换未用新鲜素材（${freshHint.join('、') || '其他未用卖点'}）。`,
+        };
+      }
+    }
   }
 
   return { ok: true, maxOverlap };

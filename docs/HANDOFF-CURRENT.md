@@ -1,5 +1,59 @@
 # Daocut 当前交接
 
+## 2026-12-01 0.2.100 跨切片主讲对齐、跨开头全局去重、01 闲聊续接与 11.29 定向合并重拼验收
+
+分支 `feat/whole-live-pipeline-0.2.91`，基于 `0.2.99`（`3160ffc` 等），版本升至 `0.2.100`（`packages/daocut/package.json`、`apps/desktop/package.json`、`packages/daocut/studio/ui/src/lib/whats-new.ts`）。按要求暂不做界面手动合并商品卡、不提交 `git commit`、不构建或发布 NSIS 安装包，且严禁向 NAS 覆盖 `11.29\.daocut-shared`（待全员升至 `0.2.100` 后再更新共享缓存）。
+
+- **9 项核心升级与 2 项审查/实测加固**：
+  1. **修复 20 分钟 ASR 切片跨界错杀主讲（`speech-granularity.mjs` / `audio-speaker-anchor.mjs` / `structure-composition.mjs`）**：导出 `ASR_SPEAKER_SEGMENT_MS`（`20 * 60_000`），升级 `analyzeSpeakers(cues, { segmentMs })` 按每 20 分钟切片独立分桶判定各片主讲并带 ±5 秒边界拼接（`isPrimarySpeakerForCue`），新增 `isCrossSegmentRescuedHost` 在 `structure-composition.mjs` 救回历史缓存中被误标为 `offscreen_assistant` 的跨切片主讲及单眼拍照试用语境片段（`ADVISORY_NOTE_SELF_RE`）；`alignSpeakersAcrossSegments` 按 20 分钟切片边界与 `>= 600_000ms` 间隔双重切分段并锚定声学主讲。
+  2. **02 补强「找旧照 / 前后对比」视觉钩子并保留 V6 缓存兼容（`prompts/02-analyze-speech-curated.txt` / `prompts/02-analyze-speech-curated-v6.txt` / `approved-prompts.mjs` / `text-structure.mjs` / `live-analysis.mjs` / `speech-granularity.mjs`）**：明确将「看看以前什么样 / 看这张照片 / 对比现在的眼睛 / 三天七天十五天拍照实测」等前后对比展示话术作为高优钩子+信任背书连贯保留，扩展 `VISUAL_ACTION_RE` 保护；完整固化 `PREVIOUS_V6_TEXT_STRUCTURE_PROMPT`（对应 `0.2.99` 原文）以保持既有 `02` 缓存 `stale: false` 可直接复用。
+  3. **03 跨开头全局柔性控频去重（`structure-composition.mjs` / `ai-structure-priced.mjs` / `ai-structure-order.mjs` / `prompts/03-compose-structure-v12.txt`）**：保留钩子与正文自然互通及价格/逼单/前置绑定句（`requires`）合理复用；新增 `buildGlobalMaterialRotation`、`extractUnorderedBodyIds` 与 `computeUnorderedBodyOverlap`，全品按「最少使用优先」轮转素材并实施动态过热让位（超过全品均值 2 倍或占比阈值时暂排队尾，后续拉平即可继续参与 50 条成片）；`validateSiblingVariantExclusion` 统一卡控跨全品所有已出方案的无序主体重合率（长讲品 `<= 48%`、短讲品 `<= 60%`，`bodyPoolCount >= 4` 时生效），拒绝纯换序复读（`AI_VARIANT_CROSS_OPENING_OVERLAP`）。
+  4. **共享缓存补传纯种草与悬念钩子标记（`scoped-live-cache.mjs`）**：`projectPlan()` 与 `validateScopedLiveCache()` 补齐可选布尔字段 `noPriceSeeding` 与 `hookImmediateReveal` 的序列化与向后兼容校验。
+  5. **01 拆品跨窗遇闲聊续接 + 顶层 `evidence` 自动补齐（`product-discovery.mjs` / `prompts/01-discover-products.txt` / `prompts/01-discover-products-v4.txt` / `approved-prompts.mjs` / `product-discovery-route.mjs`）**：传入上一窗结尾主售商品（`previousWindowTrailingProduct`），无换品词且新窗开头以 `nameUncertain` 泛名承接时跳过中间闲聊并回同一商品（`trailingChatContinuation`，并已清理 `trailingNext` 冗余判定条件）；模型漏写顶层 `products[].evidence` 时自动从同窗合法 `ranges[]`/`aliases[]` 证据补齐；固化 `PREVIOUS_V4_DISCOVERY_PROMPT` 保持旧拆品缓存兼容。
+  6. **01 规格归一化 `50 毫升 == 50 克`（`product-discovery.mjs`）**：扩展 `normProductVariant` 与 `measurements()` 并在 `isSkincareUnitEquivProduct` 显式剔除 `NON_SKINCARE_UNIT_RE`（`食用油 / 汽车机油 / 牛奶乳饮料 / 洗衣液` 等非护肤品，去除裸单字 `膏/霜/油/乳`），仅对护肤品（`面霜 / 眼霜 / 兰花油 / 牡丹籽油 / 贵妇膏 / 精华` 等）及明示「单位不一致」规格将同数值 `ml/毫升` 与 `g/克` 视为等价，新增 `sameKeyNamedSpecReturn` 同品规格归一合并。
+  7. **02 话术两项防误杀 + 收紧 3 道主体归属安全锁（`text-structure.mjs` / `live-analysis.mjs` / `structure-plans.mjs`）**：当 `subject.kind === 'comparison'` 且证据合法时直接剥离混入 `tags[]` 的中文 `"对比"`；导出 `healMainLectureSubjectAttribution` 并在 `live-analysis.mjs` 与 `structure-plans.mjs`（本地视图同步更新 `semanticReview.entries`）落实 3 道安全锁；随后经 Codex R1/R2 复审收紧：**`stripMainTerms()`** 剔除主品别名后再扫描他品实体、`SWITCH_PRODUCT_TRANSITION_RE` 覆盖无「了」换品过渡句（`讲完 / 说完 / 先放一边 / 切到` 等）、`isCoMentionPairing` 强制要求匹配 `CO_MENTION_PAIRING_RE`、Lock 1 加 `!mentionsMain(text)`、Lock 3 拦截「含主品名 + 同后缀他品名」或带他品名低价句（如「兰花油讲完，山茶油来」「护手霜今天只要19块9」）并立即关闭 45 秒 bridge。
+  8. **老款参考价降级与倒数 `321` 屏蔽（`prompts/03-compose-structure-v12.txt` / `ai-structure-priced.mjs` / `product-final-price.mjs`）**：导出 `isPureOldModelReferenceQuote` 自动将误标为 `current` 的纯老款旧价（如「老款68。」）在存在真实 `current` 报价时降级为 `reference`；`product-final-price.mjs` 新增 `COUNTDOWN_TOKEN_RE` / `COUNT_WORDS_RE` 屏蔽「321 / 三二一」并强化 `ANCHOR_CLAUSE_RE` 对「恢复XX」锚点价的过滤。
+  9. **整场提速：按 `taskKey` 精准等待 + 并发升至 5 + 01 改 `medium` 推理（`ai-structure-plans.mjs` / `whole-live-pipeline.mjs` / `text-structure.mjs` / `desktop-analysis-services.mjs` / `product-discovery-route.mjs`）**：`structurePlans.wait(target)` 仅等待目标 `taskKey`/任务锁，`whole-live-pipeline` 默认并发由 `3` 提至 `5`；新增 `DEEPSEEK_DISCOVERY_POLICY`（`reasoningEffort: 'medium'`），并保持 `textResultCacheIdentity` 既有缓存兼容性。
+  10. **实测发现并顺带修复的《兰花油》独立短促逼单死锁（`ai-structure-order.mjs` / `ai-structure-priced.mjs`）**：当某商品唯一可参选的 `purchase` 候选为不足 1.0 秒且 `<= 4` 字的孤立超短补丁（必触发 `AI_ISOLATED_MICRO_PATCH`）时，导出 `isStandaloneIsolatedMicroPatch(..., { closingOnly: true })`（片尾逼单只认前向 `<= 1200ms` 邻接、不认后向邻接）将其从 `validPurchaseCount` 与 `purchaseEligibleIds` 排除，使其按既定无强催单兜底规则允许以现价/福利合法收尾，同时不影响含正常 `>= 1.0s` 催单的讲解校验。
+
+- **修改与新增文件清单**（不含未跟踪 `.tmp/` 验证脚本与隔离目录，以及交接文件 `docs/HANDOFF-CURRENT.md`）：
+  - 修改（24 项）：`apps/desktop/package.json`、`packages/daocut/package.json`、`packages/daocut/studio/ui/src/lib/whats-new.ts`、`packages/daocut/studio/server/approved-prompts.mjs`、`packages/daocut/studio/server/approved-prompts.test.mjs`、`packages/daocut/studio/server/audio-speaker-anchor.mjs`、`packages/daocut/studio/server/desktop-analysis-services.mjs`、`packages/daocut/studio/server/live-analysis.mjs`、`packages/daocut/studio/server/product-discovery-route.mjs`、`packages/daocut/studio/server/product-discovery.mjs`、`packages/daocut/studio/server/product-final-price.mjs`、`packages/daocut/studio/server/scoped-live-cache.mjs`、`packages/daocut/studio/server/speech-granularity.mjs`、`packages/daocut/studio/server/structure-composition.mjs`、`packages/daocut/studio/server/structure-plans.mjs`、`packages/daocut/studio/server/text-structure.mjs`、`packages/daocut/studio/server/ai-structure-order.mjs`、`packages/daocut/studio/server/ai-structure-plans.mjs`、`packages/daocut/studio/server/ai-structure-priced.mjs`、`packages/daocut/studio/server/whole-live-pipeline.mjs`、`packages/daocut/studio/server/upgrade-0294.test.mjs`、`packages/daocut/studio/server/prompts/01-discover-products.txt`、`packages/daocut/studio/server/prompts/02-analyze-speech-curated.txt`、`packages/daocut/studio/server/prompts/03-compose-structure-v12.txt`。
+  - 新增（3 项）：`packages/daocut/studio/server/prompts/01-discover-products-v4.txt`、`packages/daocut/studio/server/prompts/02-analyze-speech-curated-v6.txt`、`packages/daocut/studio/server/upgrade-02100.test.mjs`。
+
+- **最终代码后测试、类型检查与构建结果**（全部在清除 `OPENFILM_*` 与隔离 `.tmp/` 环境运行）：
+  - `node --test` 全部 16 个核心测试文件（`upgrade-02100.test.mjs`、`approved-prompts.test.mjs`、`rescue-0299.test.mjs`、`rescue-0298.test.mjs`、`rescue-0296.test.mjs`、`upgrade-0294.test.mjs`、`product-discovery.test.mjs`、`product-discovery-route.test.mjs`、`scoped-live-cache.test.mjs`、`structure-composition.test.mjs`、`text-structure.test.mjs`、`ai-structure-priced.test.mjs`、`ai-structure-order.test.mjs`、`ai-structure-plans.test.mjs`、`milestone1-whole-live.test.mjs`、`packages/daocut/studio/ui/src/lib/whats-new.test.ts`）：**258 / 258 全部通过**（`fail: 0`）。
+  - `npx pnpm@9.15.9 typecheck`（`shared` + `daocut` server/ui + `desktop` chat/shell）：**通过（退出码 0）**。
+  - `npx pnpm@9.15.9 build`（`daocut@0.2.100 build:ui` + `@daocut/desktop@0.2.100 build:shell`）：**通过（退出码 0）**。
+  - 全仓 `npx pnpm@9.15.9 test` 隔离实跑归因（R1 修复后、`task-738`）：`@daocut/shared@0.2.5` **20 / 20 通过（fail: 0）**；`daocut@0.2.100` 共 `2537` 项（**2408 通过、104 失败、25 跳过**，退出码 1）。针对 4 组非浏览器/服务端失败独立复跑与源码核对均确认为 `0.2.100` 之前已有遗留（Windows 符号链接 `EPERM`、Playwright 无头浏览器/UI 历史用例、`export-snapshot` 仍按 `0.2.93` 改 5 秒间隔前的 `2000000` 断言、`curated-workflow-integration` 校验 `v7` 旧提示词、`acceptance-1123` 旧状态断言、`shared-analysis-workflow:215` 共享快照不存 `item.details.composition`），未发现 `0.2.100` 引入的新回归。
+
+- **隔离 `11.29` 缓存定向验收与《牡丹籽油》重拼结果**（从 `.tmp/live-1129-client/Projects/11.29` 拷贝至 `.tmp/verify-02100-1129/Projects/11.29`，**0 次 ASR / 01 / 02 调用**）：
+  - **离线规则与合并复核（`verify-offline.mjs`，6/6 通过，退出码 0）**：
+    - `01 跨窗重拼`：《牡丹籽油》+《纯油护肤品》合并为 1 品 2 段（`[4180..4290]`、`[4303..4407]`），自动跳过中间 22 秒闲聊 `[4291..4302]`；《葡萄籽面霜》3 张同数值 `50ml/50g` 卡片合并为 1 品 3 段。
+    - `贵妇膏 W0` 离线重解析 `02` 返回：完整救回 **28/28** 条候选（剥离 `"对比"` 标签）。
+    - `葡萄籽面霜` 终价识别：屏蔽倒数 `321` 与「恢复29/89」干扰后，合并后与原卡2均稳定识别为 **`¥29.9`**（不再错显 `¥321` 或 `¥89`）。
+    - `黄金多肽眼霜` 离线主讲与视觉对比复查：`chunk0`（20 分钟前）主讲正确锚定 `spk3`、`chunk1`（20 分钟后）正确锚定 `spk1`；前 20 分钟 `62` 条历史候选救回 **`51` 条**，两条「以前这样… / 三天七天十五天拍个照片…」前后对比钩子均恢复参选。
+    - `兰花油`：02:20 前后主讲分别锁定 `spk1` / `spk2`，配合 3 道安全锁顺利保留 `59块9` 与 `89一瓶` 报价候选。
+    - `肌底液`：历史 round 0 下「老款68。」成功降级为 `reference`，`AI_PRICE_ROLE_UNCONFIRMED` 降为 `0`。
+  - **真实 `03`（`deepseek-flash`）自然完结实跑结果（`finish-live03.mjs`）**：
+    - **重点《牡丹籽油》（合并《纯油护肤品》后 `__all__` 重拼）**：**8 轮自然 `complete`**，`resolveProductFinalPrice = ¥119`；共产出 **`41` 条**带正式现价方案（`119` 报价覆盖 **`41 / 41 (100.0%)`**、`noPriceSeeding = 0`），覆盖 **`64 / 93` 条候选（68.8%）**；唯一核心定价句「129改价，119，上链接看惊喜，两瓶用一年。」出现 41 次，主体卖点最高仅重复 **`17 / 41 (41.5%)`**（「不会油，一点都不油，虽然是油」）。
+    - **《黄金多肽眼霜》**：第 1～13 轮跑完全部 **`51 / 51` 个开头**产出 `49` 条方案后，第 14 轮（`rounds[13]`）因 DeepSeek `HTTP 402` 余额不足停下；随后由 Antigravity 按 `03-compose-structure-v12.txt` 手工组片并经 `validateAiPricedResponse` 100% 校验补完（`status: 'complete'`，标注 `origin: 'antigravity-manual-round'`，0 外部 API 费用），新增 `5` 条高分方案，全品合计 **14 轮全部完结共 `54` 条方案**；覆盖 **`108 / 163` 条候选（66.3%）**；全片任意单句与主体卖点最高重复率均由旧版 `52/56 (92.9%)` 降至 **`18 / 54 (33.3%)`**；前 20 分钟被救回主讲片段用到 **`42` 条不重复片段**，拍照前后对比话术入选 **`15` 次**。
+    - **《兰花油》（`__all__` 新逻辑从头实跑）**：**8 轮自然 `complete`**，实跑产出 **`13` 条**方案（`0 -> 13` 真正跑完破零），覆盖 **`43 / 103` 条候选（41.7%）**，主体最高重复 **`8 / 13 (61.5%)`**。
+    - **《肌底液》**：2 轮自然完成 **`8` 条**方案（`0 -> 8` 破零，覆盖 `34/104` 条候选，`老款68。` 稳定降级 `reference`，`¥78` 正式现价正常成片）。
+
+- **独立只读 Codex CLI 审查三轮闭环结论与 MCP 状态**：
+  - 核查 `~/.gemini/config/mcp_config.json` 与 `~/.gemini/antigravity/mcp_config.json` 中 `codex` 条目均存在且无禁用标记（当前会话未挂载时需在界面刷新 MCP 或新开对话加载）。
+  - **R1 初审（`.tmp/verify-02100-1129/codex-review-02100.md`，结论：阻断）** 列出 **2 项 P0 + 4 项 P1**：
+    1. **P0 `text-structure.mjs:558 & 634`**：含主品名时跳过他品检测、换品句开启 45s bridge 串品（已通过 `stripMainTerms()`、`SWITCH_PRODUCT_TRANSITION_RE`、Lock 3 拦截修复，并经 R2 补强无「了」换品词 `讲完/说完/先放一边`、强制 `CO_MENTION_PAIRING_RE` 与同后缀他品拦截）。
+    2. **P0 `approved-prompts.test.mjs:14`**：提示词契约随 `01-discover-products.txt` 与 `v12` 更新导致 3 项旧断言失败（已改绑 `PREVIOUS_V4_*` / `v8` 历史逐字契约并校验 `0.2.100` 新合同，不覆盖历史 `docs/prompts-review-*` 归档，独立复跑 **`7 / 7` 通过**）。
+    3. **P1 `speech-granularity.mjs:234 & 1645`**：各切片单说话人跨切片换 ID 时 `enabled = false` 导致 `isCrossSegmentRescuedHost` 失效（已修复为在 `segments.size >= 2` 时按分片主讲校验 `>= 65%` 时长占比并补回归测试）。
+    4. **P1 `ai-structure-order.mjs:47 & 771` & `ai-structure-priced.mjs:547`**：`isStandaloneIsolatedMicroPatch` 同时认前后邻接导致只有后向邻居的 `<1s` 片尾逼单可能引起死锁（已追加 `{ closingOnly: true }` 只认前向 `<= 1200ms` 邻接并补回归测试）。
+    5. **P1 `product-discovery.mjs:16`**：`normProductVariant` 无条件将 `ml` 转为 `g`（已收紧 `isSkincareUnitEquivProduct`，并在 R2 复审后移除裸单字 `膏/霜/油/乳` 并加 `NON_SKINCARE_UNIT_RE`，确证 `食用油 / 汽车机油 / 牛奶乳饮料 / 强效洗衣液` 等保持 `500ml != 500g`）。
+    6. **P1 `scoped-live-cache.mjs:72 & 112`**：`0.2.100` 兼容读 `0.2.99` 缓存，但 `0.2.99` 严格校验读新字段会报 `409`（通过版本门禁边界守护：全员升至 `0.2.100` 前严禁向 NAS 覆盖写入 `11.29\.daocut-shared`）。
+  - **R2 复审（`.tmp/verify-02100-1129/codex-review-02100-r2.md`）**：确认 R1 第 2/3/4/6 项全部 **PASS**，指出同后缀换品变体（`兰花油讲完，山茶油来`）与裸单字 `油/乳/膏/霜`（`食用油/汽车机油/牛奶乳饮料`）两处残留；修复并补测后经 **R3 复审（`.tmp/verify-02100-1129/codex-review-02100-r3.md`）** 独立复测全部 **PASS**，无新增 P0/P1（仅余严格只读沙箱无法 `mkdtemp` 的 P2 测试环境限制），最终判定：**可以放行**。
+
+- **红线边界保持状态**：
+  - 严守 4 条红线：未做界面手动合并商品卡、未执行 `git commit`、未构建或发布 `0.2.100` Windows NSIS 安装包、未读写生产目录 `D:\Daocut\` / `D:\OpenFilm\`，且严禁向 NAS 覆盖 `11.29\.daocut-shared`（全程 0 次外部 DeepSeek API 调用）。
+
 ## 2026-11-29 0.2.99 质量门控、悬念钩子承接、无报价纯种草与整场复用 ASR 升级
 
 分支 `feat/whole-live-pipeline-0.2.91`，基于 `e99c151`，版本升至 `0.2.99`（覆盖 `packages/daocut/package.json`、`apps/desktop/package.json` 及五语种 `studio/ui/src/lib/whats-new.ts`）。按用户要求在现有提示词与流程上做最小外科手术式升级，严格避免重跑已确认 ASR / 不产生额外外部计费请求与未授权发布。

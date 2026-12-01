@@ -350,7 +350,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
           return;
         }
         current = await structurePlans.retry(root, { ...composeReq, taskKey: current.taskKey, confirmed: true, confirmationId: current.confirmation.id });
-        await structurePlans.wait();
+        await structurePlans.wait({ root, ...composeReq, taskKey: current.taskKey });
         current = await structurePlans.status(root, composeReq);
       }
       if (current.confirmation?.enabled && !(current.status === 'complete' && (current.plans?.length ?? 0) > 0 && current.complete)) {
@@ -368,7 +368,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
         }
         const gen = await structurePlans.generate(root, { ...composeReq, rulesVersion: current.version, taskKey: current.taskKey, confirmed: true, confirmationId: current.confirmation.id });
         if (gen.status === 'running') {
-          await structurePlans.wait();
+          await structurePlans.wait({ root, ...composeReq, taskKey: gen.taskKey ?? current.taskKey });
           current = await structurePlans.status(root, composeReq);
         } else {
           current = gen;
@@ -390,7 +390,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
     }
   }
 
-  function start(root, { confirmed = false, mode, confirmReset = false, retryAcknowledged = false, maxConcurrency = 3, sourceIds } = {}) {
+  function start(root, { confirmed = false, mode, confirmReset = false, retryAcknowledged = false, maxConcurrency = 5, sourceIds } = {}) {
     if (confirmed !== true) return Promise.reject(new HttpError(400, '请先确认整场分析请求'));
     if (mode !== undefined && !['fresh', 'resume', 'reset'].includes(mode)) return Promise.reject(new HttpError(400, '无效的整场分析模式'));
     if (activeRuns.has(root)) return status(root);
@@ -461,7 +461,7 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
             await updateProgress(root, s => {
               s.totalProducts = productsBySource.length;
             });
-            const concurrency = Math.max(1, Math.min(8, Number(maxConcurrency) || 3));
+            const concurrency = Math.max(1, Math.min(8, Number(maxConcurrency) || 5));
             let cursor = 0;
             const worker = async () => {
               while (cursor < productsBySource.length) {

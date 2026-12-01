@@ -1,17 +1,36 @@
 import { createHash } from 'node:crypto';
-import { DISCOVER_PRODUCTS_PROMPT, PREVIOUS_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT } from './approved-prompts.mjs';
+import { DISCOVER_PRODUCTS_PROMPT, PREVIOUS_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT } from './approved-prompts.mjs';
 
 export const DISCOVERY_VERSION = 'product-discovery-v1';
 export const PREVIOUS_DISCOVERY_PROMPT = `你只检查直播转写，没有检查原音或画面。识别完整商品讲解，不将简短提及、闲聊、过渡、混讲当作完整讲解。相同商品返场保留独立范围，不包住中间其他商品。不同规格或套装、证据不足的别名不能强行合并。时间由程序按原片 cue 恢复，只输出输入中的全局 cue 索引。跨窗口可以引用上下文，不能臆造窗口外索引。已知商品只供核对：复用 key 必须同名同规格；不同叫法合并必须给 matchKey、matchEvidence 和 matchReason，规格不明则 identityUncertain:true。所有 evidence 是输入中的 cue 索引。输出 JSON {products:[{key,name,variant:"",aliases:[{name,evidence:[0]}],evidence:[0],identityUncertain:false,matchKey?,matchEvidence?:[0],matchReason?:""}],ranges:[{key:"商品key或null",firstCue:0,lastCue:1,kind:"lecture|mixed|mention|uncertain|transition",reason:"依据",evidence:[0]}],issues:["问题"]}。lecture 才可关联商品，其他内容 key 必须 null。每个范围至少有一句证据。名称不明确或身份存疑可保留待确认商品，但必须说明。不得声称看到了画面或确认了画面内容。`;
 export const PREVIOUS_CONTEXT_DISCOVERY_PROMPT = PREVIOUS_DISCOVER_PRODUCTS_PROMPT;
 export const PREVIOUS_CHAT_DISCOVERY_PROMPT = PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT;
 export const PREVIOUS_BOUNDARY_DISCOVERY_PROMPT = PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT;
+export const PREVIOUS_V4_DISCOVERY_PROMPT = PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT;
 export const DISCOVERY_PROMPT = DISCOVER_PRODUCTS_PROMPT;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const id = (kind, value) => `${kind}-${hash(value).slice(0, 24)}`;
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const norm = value => value.trim().toLocaleLowerCase().replace(/\s+/g, ' ');
 const normProductName = value => norm(value).replace(/[（(]?\s*(?:第[一二三四五六七八九十百\d]+[轮波场次]|返场|补讲|加场)\s*[）)]?$/gu, '').replace(/\s+/g, ' ').trim();
+const NON_SKINCARE_UNIT_RE = /(?:食用油|花生油|菜籽油|玉米油|大豆油|调和油|橄榄油|香油|麻油|酱油|蚝油|机油|润滑油|柴油|汽油|饮料|饮品|牛奶|酸奶|羊奶|豆奶|洗衣|洗洁|洁厕|牙膏)/u;
+const SKINCARE_UNIT_EQUIV_RE = /(?:面霜|眼霜|颈霜|防晒霜|防晒乳|素颜霜|隔离霜|护手霜|护足霜|身体霜|润肤霜|晚霜|日霜|凝胶霜|精华油|美容油|护肤油|山茶花油|山茶油|玫瑰果油|角鲨烷油|卸妆油|兰花油|牡丹籽油|纯油护肤|纯油|精华液|精华乳|精华露|精华|肌底液|原液|贵妇膏|润肤膏|万用膏|唇膏|润唇膏|护肤|乳液|水乳|拍拍乳|身体乳|润肤乳|洁面乳|洗面奶|洁颜蜜|卸妆膏|保湿水|爽肤水|化妆水|柔肤水|面膜|眼膜|发膜|手膜|足膜|冻膜|泥膜|涂抹膜)/u;
+export const isSkincareUnitEquivProduct = (productName = '', variant = '') => {
+  const name = String(productName ?? '');
+  if (/单位不一致/u.test(String(variant ?? ''))) return true;
+  if (NON_SKINCARE_UNIT_RE.test(name)) return false;
+  return SKINCARE_UNIT_EQUIV_RE.test(name);
+};
+export const normProductVariant = (value, productName = '') => {
+  const base = norm(String(value ?? ''))
+    .replace(/[（(][^）)]*单位不一致[^）)]*[）)]/gu, '')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:克|g)/giu, '$1g')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:毫升|ml)/giu, isSkincareUnitEquivProduct(productName, value) ? '$1g' : '$1ml');
+  return base
+    .replace(/(\d+(?:\.\d+)?(?:g|ml))\s*[/／、]\s*\1/giu, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+};
 const invalid = message => { throw Object.assign(new Error(message), { code: 'DISCOVERY_INVALID_RESULT' }); };
 
 export function validateDiscoveryCues(cues, durationMs) {
@@ -54,6 +73,7 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
   const products = [], ranges = [], unassigned = [], chitchat = [], issues = [];
   const known = new Map();
   const knownByName = new Map();
+  const skippedChatBridges = new Set();
   // A short acknowledgement omitted at a transport boundary is not a product
   // change. Never bridge substantive text, a long silence or an assigned range.
   const continuous = (last, first) => {
@@ -100,16 +120,32 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
     const window = windows[w], result = results[w];
     if (!result || !Array.isArray(result.products) || !Array.isArray(result.ranges) || !Array.isArray(result.issues) || result.issues.some(x => typeof x !== 'string')) invalid('拆品结果格式无效');
     const local = new Map();
+    const prevWindowConfirmed = w > 0 ? ranges.filter(old => old.windowIndices.at(-1) === w - 1 && old.scopeStatus === 'confirmed').sort((a, b) => a.lastCue - b.lastCue) : [];
+    const prevTrailingRange = prevWindowConfirmed.at(-1);
+    const prevTrailingProduct = prevTrailingRange && !ranges.some(r => r.windowIndices.at(-1) === w - 1 && r.firstCue > prevTrailingRange.lastCue)
+      && !unassigned.some(u => u.windowIndices?.at(-1) === w - 1 && u.firstCue > prevTrailingRange.lastCue)
+      ? products.find(p => p.id === prevTrailingRange.productId)
+      : undefined;
+    const firstWindowLecture = (result.ranges ?? []).filter(r => r && r.kind === 'lecture').sort((a, b) => a.firstCue - b.firstCue)[0];
     for (const item of result.products) {
       if (!text(item?.key) || !text(item.name) || typeof item.variant !== 'string' || local.has(item.key) || !Array.isArray(item.aliases) || (item.identityUncertain !== undefined && typeof item.identityUncertain !== 'boolean')) invalid('商品身份或别名格式无效');
       if (item.nameUncertain !== undefined && typeof item.nameUncertain !== 'boolean') invalid('名称状态无效');
-      const evidence = evidenceFor(item.evidence, window);
+      let rawEvidence = item.evidence;
+      if (!Array.isArray(rawEvidence) || !rawEvidence.length) {
+        const rangeEvidence = (result.ranges ?? [])
+          .filter(r => r && r.kind === 'lecture' && r.key === item.key && Array.isArray(r.evidence))
+          .flatMap(r => r.evidence);
+        const aliasEvidence = item.aliases.flatMap(a => Array.isArray(a?.evidence) ? a.evidence : []);
+        const fallback = [...new Set([...rangeEvidence, ...aliasEvidence])].filter(n => Number.isInteger(n) && n >= window.firstCue && n <= window.lastCue);
+        if (fallback.length) rawEvidence = fallback;
+      }
+      const evidence = evidenceFor(rawEvidence, window);
       const aliases = item.aliases.map(alias => {
         if (!text(alias?.name)) invalid('商品别名无效');
         return { name: alias.name, evidence: evidenceFor(alias.evidence, window) };
       });
       const baseKey = item.key.replace(/@\d+$/u, '');
-      const nameKey = !item.nameUncertain && normProductName(item.name) ? `${normProductName(item.name)}\0${norm(item.variant)}` : null;
+      const nameKey = !item.nameUncertain && normProductName(item.name) ? `${normProductName(item.name)}\0${normProductVariant(item.variant, item.name)}` : null;
       let previous = known.get(item.matchKey ?? item.key) ?? (baseKey !== item.key ? known.get(baseKey) : undefined) ?? (nameKey ? knownByName.get(nameKey) : undefined);
       // Window boundaries are transport details, not evidence of a new sale.
       // A continuous confirmed lecture keeps its identity even if the model
@@ -127,8 +163,9 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
       const boundaryPrevious = boundary && products.find(product => product.id === boundary.productId);
       if (boundaryPrevious) previous = boundaryPrevious;
       const productNames = product => [product.name, ...(product.aliases ?? []).map(alias => alias.name)].map(norm);
-      const sameName = previous && normProductName(previous.name) === normProductName(item.name) && norm(previous.variant) === norm(item.variant);
+      const sameName = previous && normProductName(previous.name) === normProductName(item.name) && normProductVariant(previous.variant, previous.name) === normProductVariant(item.variant, item.name);
       const sameLiveProduct = sameName && !item.nameUncertain && !previous.nameUncertain;
+      const sameKeyNamedSpecReturn = Boolean(previous && item.key === previous.key && sameName && normProductVariant(item.variant, item.name).length > 0);
       const explicit = previous && item.matchKey && text(item.matchReason) && Array.isArray(item.matchEvidence) && item.matchEvidence.length;
       if (explicit) evidenceFor(item.matchEvidence, window);
       // The model can keep the same sale across a transport window even when its
@@ -143,21 +180,29 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
       // Compare the same measurement, not an unlabelled bag of numbers: an
       // outfit's length does not contradict its fill weight. Approximate spoken
       // quantities retain their stated precision (150多克 includes 153克).
-      const measurements = value => {
+      const measurements = (value, productName = '') => {
         const found = new Map();
-        for (const [key, pattern] of [
+        const equiv = isSkincareUnitEquivProduct(productName, value);
+        const patterns = [
           ['fill', /充绒(?:量)?\s*(\d+(?:\.\d+)?)(多)?\s*(?:克|g)/giu],
           ['loft', /蓬松度\s*(\d+(?:\.\d+)?)(多)?/gu],
           ['length', /衣长\s*(\d+(?:\.\d+)?)(多)?\s*(?:公分|厘米|cm)/giu],
           ['down', /绒子含量\s*(\d+(?:\.\d+)?)(多)?\s*%/gu],
           ['down', /(\d+(?:\.\d+)?)(多)?\s*%\s*绒子/gu],
-        ]) for (const match of value.matchAll(pattern)) {
+          ...(equiv
+            ? [['netContent', /(?<!充绒(?:量)?\s*)(\d+(?:\.\d+)?)(多)?\s*(?:毫升|ml|克|g)/giu]]
+            : [
+                ['volume', /(?<!充绒(?:量)?\s*)(\d+(?:\.\d+)?)(多)?\s*(?:毫升|ml)/giu],
+                ['weight', /(?<!充绒(?:量)?\s*)(\d+(?:\.\d+)?)(多)?\s*(?:克|g)/giu],
+              ]),
+        ];
+        for (const [key, pattern] of patterns) for (const match of value.matchAll(pattern)) {
           const amount = Number(match[1]);
           found.set(key, [amount, amount + (match[2] ? (amount % 100 === 0 ? 99 : 9) : 0)]);
         }
         return found;
       };
-      const oldMeasures = measurements(previous?.variant ?? ''), newMeasures = measurements(item.variant);
+      const oldMeasures = measurements(previous?.variant ?? '', previous?.name ?? item.name), newMeasures = measurements(item.variant, item.name);
       const compatibleVariant = previous && !/另一(?:款|个|套)|不同规格|另一个规格/u.test(`${previous.variant} ${item.variant}`)
         && ![...oldMeasures].some(([key, [min, max]]) => newMeasures.has(key)
           && (newMeasures.get(key)[0] > max || newMeasures.get(key)[1] < min));
@@ -184,14 +229,56 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
             && !result.ranges.some(other => other !== next && other.kind === 'lecture' && other.key !== item.key && other.firstCue <= old.lastCue && other.lastCue >= next.firstCue)
             && !result.ranges.some(other => other.kind === 'mixed' && other.firstCue <= old.lastCue && other.lastCue >= next.firstCue)
             && !unassigned.some(other => other.kind === 'mixed' && other.firstCue <= old.lastCue && other.lastCue >= next.firstCue)));
-      const merge = boundaryPrevious || continuation || chatContinuation || overlapContinuation || sameLiveProduct || (previous && !item.nameUncertain && !previous.nameUncertain && !item.identityUncertain && !previous.identityUncertain && norm(previous.variant) === norm(item.variant) && (sameName || explicit));
+      const trailingNext = !previous && prevTrailingProduct && prevTrailingRange
+        && item.nameUncertain === true && item.key !== prevTrailingProduct.key
+        && firstWindowLecture?.key === item.key
+        && firstWindowLecture.scopeStatus === 'confirmed'
+        && firstWindowLecture.firstCue > prevTrailingRange.lastCue + 1
+        && (firstWindowLecture.firstCue - prevTrailingRange.lastCue - 1) <= 40
+        && firstWindowLecture.lastCue >= window.coreFirst
+        && (cues[firstWindowLecture.firstCue].startMs - cues[prevTrailingRange.lastCue].endMs) <= 90_000
+        && !cues.slice(prevTrailingRange.lastCue, firstWindowLecture.firstCue + 1).some(cue => switchProduct.test(cue.text))
+        && !ranges.some(other => other.firstCue > prevTrailingRange.lastCue && other.firstCue < firstWindowLecture.firstCue)
+        && ![...unassigned, ...result.ranges].some(other => other !== firstWindowLecture && other.kind !== 'lecture' && !chatTransition(other)
+          && other.firstCue < firstWindowLecture.firstCue && other.lastCue > prevTrailingRange.lastCue)
+        ? firstWindowLecture
+        : null;
+      const trailingMeasures = trailingNext ? measurements(prevTrailingProduct.variant ?? '', prevTrailingProduct.name) : null;
+      const trailingCompatible = trailingNext
+        && !/另一(?:款|个|套)|不同规格|另一个规格/u.test(`${prevTrailingProduct.variant} ${item.variant}`)
+        && ![...trailingMeasures].some(([key, [min, max]]) => newMeasures.has(key)
+          && (newMeasures.get(key)[0] > max || newMeasures.get(key)[1] < min));
+      const trailingChatContinuation = Boolean(trailingNext && trailingCompatible);
+      if (trailingChatContinuation) {
+        previous = prevTrailingProduct;
+        skippedChatBridges.add(`${prevTrailingProduct.id}:${prevTrailingRange.lastCue}:${trailingNext.firstCue}`);
+        const gapFirst = prevTrailingRange.lastCue + 1;
+        const gapLast = trailingNext.firstCue - 1;
+        if (gapFirst <= gapLast && !chitchat.some(c => c.firstCue === gapFirst && c.lastCue === gapLast)) {
+          chitchat.push({
+            sourceId,
+            startMs: cues[gapFirst].startMs,
+            endMs: Math.max(...cues.slice(gapFirst, gapLast + 1).map(c => c.endMs)),
+            firstCue: gapFirst,
+            lastCue: gapLast,
+            windowIndices: [w - 1, w],
+            evidence: [{ cue: gapFirst, text: cues[gapFirst].text, startMs: cues[gapFirst].startMs, endMs: cues[gapFirst].endMs }],
+            reason: '跨窗口延续同品讲解，自动跳过中间闲聊',
+            review: ['仅依据转写，画面待核实'],
+            origin: 'ai-discovery',
+            discoveryRunId: runId,
+            kind: 'transition',
+          });
+        }
+      }
+      const merge = boundaryPrevious || continuation || chatContinuation || trailingChatContinuation || overlapContinuation || sameLiveProduct || sameKeyNamedSpecReturn || (previous && !item.nameUncertain && !previous.nameUncertain && !item.identityUncertain && !previous.identityUncertain && normProductVariant(previous.variant, previous.name) === normProductVariant(item.variant, item.name) && (sameName || explicit));
       if (merge) {
-        if (boundaryPrevious && (norm(previous.name) !== norm(item.name) || norm(previous.variant) !== norm(item.variant))) {
+        if (boundaryPrevious && (norm(previous.name) !== norm(item.name) || normProductVariant(previous.variant, previous.name) !== normProductVariant(item.variant, item.name))) {
           previous.identityUncertain = true;
           const warning = '跨批次连续讲解未发现实际换品信号，保留同一讲解；名称或规格差异待核对';
           if (!previous.review.includes(warning)) previous.review.push(warning);
         }
-        if ((boundaryPrevious || chatContinuation || continuation || overlapContinuation) && norm(previous.variant) !== norm(item.variant)) {
+        if ((boundaryPrevious || chatContinuation || trailingChatContinuation || continuation || overlapContinuation) && normProductVariant(previous.variant, previous.name) !== normProductVariant(item.variant, item.name)) {
           previous.variantObservations ??= [];
           previous.variantObservations.push({ variant: item.variant, evidence });
           const warning = '同一讲解中的规格描述有差异，原话已保留，请核对具体规格';
@@ -202,13 +289,13 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
         previous.evidence.push(...evidence);
         if (explicit) previous.mergeEvidence.push({ reason: item.matchReason, evidence: evidenceFor(item.matchEvidence, window) });
         known.set(item.key, previous);
-        if (!previous.nameUncertain && normProductName(previous.name)) knownByName.set(`${normProductName(previous.name)}\0${norm(previous.variant)}`, previous);
+        if (!previous.nameUncertain && normProductName(previous.name)) knownByName.set(`${normProductName(previous.name)}\0${normProductVariant(previous.variant, previous.name)}`, previous);
       } else {
         const collision = Boolean(previous);
         previous = { id: id('product', [sourceId, item.key, collision ? w : '', item.name, item.variant]), key: collision ? `${item.key}@${w}` : item.key, name: item.name, variant: item.variant, sourceIds: [sourceId], aliases, evidence, mergeEvidence: [], identityUncertain: Boolean(item.identityUncertain || collision), ...(item.nameUncertain !== undefined ? { nameUncertain: item.nameUncertain } : {}), review: ['仅依据转写，画面待核实', ...(item.identityUncertain || collision ? ['商品身份或规格待确认，未自动归并'] : []), ...(ambiguousBoundary ? ['相邻窗口可能是同一次商品讲解，但规格描述不同；请核对后连接，已有分析将按原范围保留'] : [])], origin: 'ai-discovery', discoveryRunId: runId };
         products.push(previous);
         known.set(previous.key, previous);
-        if (!previous.nameUncertain && normProductName(previous.name)) knownByName.set(`${normProductName(previous.name)}\0${norm(previous.variant)}`, previous);
+        if (!previous.nameUncertain && normProductName(previous.name)) knownByName.set(`${normProductName(previous.name)}\0${normProductVariant(previous.variant, previous.name)}`, previous);
       }
       local.set(item.key, previous);
     }
@@ -295,6 +382,7 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
   for (const range of accepted) {
     const prev = merged.findLast(old => {
       if (old.productId !== range.productId) return false;
+      if (skippedChatBridges.has(`${old.productId}:${old.lastCue}:${range.firstCue}`)) return false;
       if (cues.slice(Math.min(old.lastCue, range.firstCue), Math.max(old.lastCue, range.firstCue) + 1).some(cue => switchProduct.test(cue.text))) return false;
       const adjacent = old.windowIndices.at(-1) + 1 === range.windowIndices[0] && (old.scopeStatus === 'confirmed' && range.scopeStatus === 'confirmed' || continuesColourDemo(old, range))
         && !switchProduct.test(`${cues[old.lastCue].text} ${cues[range.firstCue].text}`);
@@ -338,14 +426,28 @@ export async function discoverProducts({ sourceId, runId, durationMs, cues: inpu
   for (let n = results.length; n < windows.length; n++) {
     const window = windows[n];
     const knownProducts = [];
-    const validatedProducts = results.length ? combineDiscoveryWindows({ sourceId, runId, durationMs, cues, windows: windows.slice(0, n), results }).products : [];
+    const partial = results.length ? combineDiscoveryWindows({ sourceId, runId, durationMs, cues, windows: windows.slice(0, n), results }) : null;
+    const validatedProducts = partial?.products ?? [];
     for (const { key, name, variant, nameUncertain, identityUncertain } of validatedProducts) {
       const entry = { key, name, variant, ...(nameUncertain !== undefined ? { nameUncertain } : {}), identityUncertain };
       // Keep prior identity context bounded separately from the cue payload budget.
       if (Buffer.byteLength(JSON.stringify([...knownProducts, entry]), 'utf8') > 8000) break;
       knownProducts.push(entry);
     }
-    const result = await client({ system: DISCOVERY_PROMPT, input: JSON.stringify({ sourceId, durationMs, coreFirst: window.coreFirst, coreLast: window.coreLast, cues: window.cues, knownProducts }) });
+    let previousWindowTrailingProduct;
+    if (n > 0 && partial) {
+      const prevWin = windows[n - 1];
+      const prevRanges = partial.intervals.filter(r => r.windowIndices?.at(-1) === n - 1 && r.scopeStatus === 'confirmed').sort((a, b) => a.lastCue - b.lastCue);
+      const lastRange = prevRanges.at(-1);
+      if (lastRange
+        && lastRange.lastCue >= prevWin.coreFirst
+        && !partial.intervals.some(r => r.firstCue > lastRange.lastCue)
+        && !partial.unassigned.some(u => u.firstCue > lastRange.lastCue && u.firstCue <= prevWin.coreLast)) {
+        const p = validatedProducts.find(prod => prod.id === lastRange.productId);
+        if (p) previousWindowTrailingProduct = { key: p.key, name: p.name, variant: p.variant, lastCue: lastRange.lastCue };
+      }
+    }
+    const result = await client({ system: DISCOVERY_PROMPT, input: JSON.stringify({ sourceId, durationMs, coreFirst: window.coreFirst, coreLast: window.coreLast, cues: window.cues, knownProducts, ...(previousWindowTrailingProduct ? { previousWindowTrailingProduct } : {}) }) });
     // Validate each reply before persisting it as a completed paid window.
     combineDiscoveryWindows({ sourceId, runId, durationMs, cues, windows: [window], results: [result] });
     results.push(result);
