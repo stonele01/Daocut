@@ -1,5 +1,32 @@
 # Daocut 当前交接
 
+## 2026-12-01 0.2.101 整场共享缓存干净修订发布与 11.29 双端零费用复测
+
+分支 `feat/whole-live-pipeline-0.2.91`，基于 `0.2.100`（`fe6ec9f` / `8877dd3`），版本升至 `0.2.101`（提交 `413e30a`）。通过 `scoped-live-cache-revision-v1` 在不动 `0.2.99 / 0.2.100` 原缓存链的前提下发布整场干净修订，使同事端升到 `0.2.101` 后打开或刷新共享分析即可零模型调用直接拉取最新合并卡与重跑方案。
+
+- **核心改动（提交 `413e30a`，共 8 个文件）**：
+  - `scoped-live-cache.mjs`：`buildScopedLiveCache(..., { allowMergedProducts })` 仅认在 `product-analysis.json` 已移除原商品且目标商品带 `evidence: ['人工确认合并']` 的真实人工合并；`adoptScopedLiveCache(..., { allowRevision })` 支持未手工改动的旧缓存/老工程整场升级。
+  - `existing-analysis-publication.mjs` & `shared-analysis.mjs`：新增 `scoped-live-cache-revision-v1` 发布与链式校验（`resolveRevisionChain`、`restoreScopedLiveCache`），并在 `taskKey` 与 `originalCacheIdentity` 中使用前驱 `taskKey`，同时修复 `tip.row === anchorRow` 判定，完整支持幂等重复发布及 `A -> B -> A`、`A -> B -> C -> B -> D` 任意版本回退。
+  - `scripts/publish-live-cache.mjs`：新增 `--revision` 发布模式（跳过 `latest-run-targets.json` 全量按现存商品校验，强制校验客户端版本 `>= 0.2.101`）。
+  - `apps/desktop/package.json`、`packages/daocut/package.json`、`packages/daocut/studio/ui/src/lib/whats-new.ts`（五语版本说明准确标注仅 `0.2.101` 读取修订版、不影响 `0.2.99 / 0.2.100`）、`packages/daocut/studio/server/rescue-0296.test.mjs`（补齐 AI 别名拒绝、`joinedInto` 拒绝、`anchor no-op`、及 `A -> B -> C -> B -> D` / `A -> ... -> A` 回归断言）。
+
+- **测试、构建与 Codex 只读审查闭环**：
+  - 全量修改前 R1 修复后跑通 18 个核心单测套（`233 / 233` 通过）；回退链 P1 修复后复跑受影响 4 个单测文件（`rescue-0296.test.mjs`、`scoped-live-cache.test.mjs`、`existing-analysis-publication.test.mjs`、`whats-new.test.ts`，`31 / 31` 通过）、`node --check scripts/publish-live-cache.mjs`、`npx pnpm@9.15.9 typecheck` 与 `npx pnpm@9.15.9 build` 全部通过（退出码 0）。
+  - 独立只读 Codex CLI 审查三轮完成：R1（`codex-review-02101.md`）提出 3 P1 + 2 P2 均修复；R2（`codex-review-02101-r2.md`）确认前 5 项通过并定位修订回退链 P1；R3（`codex-review-02101-r3.md`）复核回退链修复无新增 P0/P1，判定 **`可以放行`**。
+
+- **`0.2.101` 局域网更新通道发布与 HTTPS 校验**：
+  - NSIS 构建输出：`apps/desktop/.release/win-x64-1795843038298/out-1796118303483`（`ASAR integrity: verified`）；已备份原 `latest.yml` 至 `.tmp/latest.before-employee-2101.yml`，发布至 `D:\Daocut\CompanyData\updates\win\x64` 并通过 HTTPS（`https://192.168.10.32:4715/updates/win/x64`）验签（`.tmp/release2101-https-verified.json`）：
+    - `latest.yml`：`355` bytes，HTTP `200`，`byteExact: true`，SHA-512 `PsXAn4gk1eDEErdZ6o7csMOvAoszGZcFf9bWr+R4o9DsXqm08QfpGPDZHAq3F/OJ8uRWeHf+z/5WS7WoBVyK6Q==`
+    - `Daocut-Setup-0.2.101-x64.exe`：`283,826,709` bytes，HTTP `200`，`matchLocal: true`，SHA-512 `F+GOHpS0l9reylpGn5vu6FNZx+ThIPakPSVwxUS6OsOTD6u4rhwhbbZrXnWG8Mn/ZgclilhZZeO6BFFjKTaAyw==`
+    - `Daocut-Setup-0.2.101-x64.exe.blockmap`：`296,543` bytes，HTTP `200`，`matchLocal: true`，SHA-512 `VQ1we9x4+G1R9g8I+a7/UnEUatuCC1oyOQ1+fuuD79ERW+rR2EWCnbK/4e6xWh9qwANgLxH6/cMWfgbahDzulQ==`
+
+- **`11.29` 干净修订发布与 `0.2.101` 双端 0 请求复测**：
+  - 通过隔离打包客户端（`.tmp/publish-client-02101`，0 次模型请求）将 `.tmp/publish-1129-02101` 以 `--revision` 发布至共享协调服务与 `\\SynologyNAS1\稻田科技1\往期录播\小米直播素材\11.29\.daocut-shared`：
+    - `taskKey`：`786986f47be6046915a73ba562a261ff1d02bd8830b9618182b735bae93c3b39`
+    - 覆盖统计：**`64` 品 / `72` 区间 / `64` 已选品 / `873` 条方案 / `2282` 候选**（黄金多肽眼霜 **`54`**、合并后牡丹籽油 **`41`** 现价 `¥119`、兰花油 **`13`**、肌底液 **`8`**，其余 60 品合计 `757` 条不变）。
+  - **全新空白 `0.2.101` 端**（`.tmp/clean-reader-1129-02101` -> `.tmp/verify-1129-02101-blank.json`）：打开 `11.29` 返回 `requestCount: 0`、`warnings: []`、**64 品 / 72 区间 / 873 条方案**（眼霜 `54`、牡丹籽油 `41` / `¥119`、兰花油 `13`、肌底液 `8`，`纯油护肤品` 已合并），全部 64 品 `/structure-plans` 均为 `requestCount: 0, status: 'complete'`。
+  - **老工程 `0.2.99 -> 0.2.101` 升级端**（从未触碰的 `.tmp/clean-reader-1129-0299` 克隆至 `.tmp/upgrade-reader-1129-02101` -> `.tmp/verify-1129-02101-upgrade.json`）：经 `/product-workflow/resume-shared` 刷新后从 `65 品 / 867 条` 无缝升级为 **64 品 / 72 区间 / 873 条方案**（眼霜 `54`、牡丹籽油 `41` / `¥119`、兰花油 `13`、肌底液 `8`，`requestCount: 0`、`warnings: []`、`skippedRecords: 0`、`failedRecords: 0`）。`.tmp/clean-reader-1129-0299` 与 `.tmp/live-1129-client` 全程未改动；`0.2.99 / 0.2.100` 旧客户端仍保持原兼容缓存读取。
+
 ## 2026-12-01 0.2.100 跨切片主讲对齐、跨开头全局去重、01 闲聊续接与 11.29 定向合并重拼验收
 
 分支 `feat/whole-live-pipeline-0.2.91`，基于 `0.2.99`（`3160ffc` 等），版本升至 `0.2.100`（`packages/daocut/package.json`、`apps/desktop/package.json`、`packages/daocut/studio/ui/src/lib/whats-new.ts`）。按要求暂不做界面手动合并商品卡、不提交 `git commit`、不构建或发布 NSIS 安装包，且严禁向 NAS 覆盖 `11.29\.daocut-shared`（待全员升至 `0.2.100` 后再更新共享缓存）。
