@@ -163,9 +163,34 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
       const boundaryPrevious = boundary && products.find(product => product.id === boundary.productId);
       if (boundaryPrevious) previous = boundaryPrevious;
       const productNames = product => [product.name, ...(product.aliases ?? []).map(alias => alias.name)].map(norm);
-      const sameName = previous && normProductName(previous.name) === normProductName(item.name) && normProductVariant(previous.variant, previous.name) === normProductVariant(item.variant, item.name);
-      const sameLiveProduct = sameName && !item.nameUncertain && !previous.nameUncertain;
-      const sameKeyNamedSpecReturn = Boolean(previous && item.key === previous.key && sameName && normProductVariant(item.variant, item.name).length > 0);
+      const sameProductNameFamily = (prevProd, nextItem, nextAliases) => {
+        const a = normProductName(prevProd.name), b = normProductName(nextItem.name);
+        if (a && a === b) return true;
+        const aCompact = a.replace(/\s+/g, ''), bCompact = b.replace(/\s+/g, '');
+        if (!aCompact || !bCompact) return false;
+        if (nextAliases.some(alias => { const al = normProductName(alias.name).replace(/\s+/g, ''); return al.length >= 3 && al === aCompact; })) return true;
+        if ((prevProd.aliases ?? []).some(alias => { const al = normProductName(alias.name).replace(/\s+/g, ''); return al.length >= 3 && al === bCompact; })) return true;
+        const sharedCategoryTail = aCompact.length >= 2 && bCompact.length >= 2 && aCompact.slice(-2) === bCompact.slice(-2);
+        if (sharedCategoryTail && aCompact.length >= 3 && bCompact.length >= 3 && (aCompact.includes(bCompact) || bCompact.includes(aCompact))) return true;
+        if (prevProd.nameUncertain || nextItem.nameUncertain) {
+          const [shortName, longName] = aCompact.length <= bCompact.length ? [aCompact, bCompact] : [bCompact, aCompact];
+          if (shortName.length >= 3 && shortName.slice(0, 2) === longName.slice(0, 2) && shortName.slice(-2) === longName.slice(-2)) {
+            let pos = 0;
+            for (const ch of shortName) {
+              pos = longName.indexOf(ch, pos);
+              if (pos < 0) return false;
+              pos += 1;
+            }
+            return true;
+          }
+        }
+        return false;
+      };
+      const sameSpec = Boolean(previous && normProductVariant(previous.variant, previous.name) === normProductVariant(item.variant, item.name));
+      const sameName = Boolean(sameSpec && normProductName(previous.name) === normProductName(item.name));
+      const sameNameFamily = Boolean(previous && sameProductNameFamily(previous, item, aliases));
+      const sameLiveProduct = Boolean(sameSpec && !item.nameUncertain && !previous.nameUncertain && (sameName || (nameKey && knownByName.get(nameKey) === previous)));
+      const sameKeyNamedSpecReturn = Boolean(sameSpec && item.key === previous.key && sameNameFamily && normProductVariant(item.variant, item.name).length > 0);
       const explicit = previous && item.matchKey && text(item.matchReason) && Array.isArray(item.matchEvidence) && item.matchEvidence.length;
       if (explicit) evidenceFor(item.matchEvidence, window);
       // The model can keep the same sale across a transport window even when its
@@ -207,7 +232,7 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
         && ![...oldMeasures].some(([key, [min, max]]) => newMeasures.has(key)
           && (newMeasures.get(key)[0] > max || newMeasures.get(key)[1] < min));
       const continuation = adjacentLecture && (norm(previous.variant) === norm(item.variant) || norm(previous.name) === norm(item.name) && compatibleVariant);
-      const chatContinuation = previous && compatibleVariant && item.key === previous.key && (norm(previous.name) === norm(item.name) || aliases.some(alias => norm(alias.name) === norm(previous.name)))
+      const chatContinuation = previous && compatibleVariant && item.key === previous.key && sameNameFamily
         && ranges.some(old => old.productId === previous.id && old.scopeStatus === 'confirmed' && old.windowIndices.at(-1) === w - 1
           && result.ranges.some(next => next.key === item.key && next.kind === 'lecture' && next.scopeStatus === 'confirmed' && next.lastCue >= window.coreFirst && chatGap(old.lastCue, next.firstCue)
             && !ranges.some(other => other.productId !== old.productId && other.firstCue < next.firstCue && other.lastCue > old.lastCue)
@@ -284,12 +309,27 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
           const warning = '同一讲解中的规格描述有差异，原话已保留，请核对具体规格';
           if (!previous.review.includes(warning)) previous.review.push(warning);
         }
-        if (norm(previous.name) !== norm(item.name)) aliases.push({ name: item.name, evidence, reason: item.matchReason });
+        if (norm(previous.name) !== norm(item.name)) {
+          if (previous.nameUncertain && !item.nameUncertain) {
+            aliases.push({ name: previous.name, evidence: previous.evidence.slice(0, 3), ...(text(item.matchReason) ? { reason: item.matchReason } : {}) });
+            previous.name = item.name;
+            previous.nameUncertain = false;
+          } else {
+            aliases.push({ name: item.name, evidence, reason: item.matchReason });
+          }
+        }
         previous.aliases.push(...aliases.filter(alias => !previous.aliases.some(old => norm(old.name) === norm(alias.name))));
         previous.evidence.push(...evidence);
         if (explicit) previous.mergeEvidence.push({ reason: item.matchReason, evidence: evidenceFor(item.matchEvidence, window) });
         known.set(item.key, previous);
-        if (!previous.nameUncertain && normProductName(previous.name)) knownByName.set(`${normProductName(previous.name)}\0${normProductVariant(previous.variant, previous.name)}`, previous);
+        if (!previous.nameUncertain) {
+          const variantKey = normProductVariant(previous.variant, previous.name);
+          if (normProductName(previous.name)) knownByName.set(`${normProductName(previous.name)}\0${variantKey}`, previous);
+          for (const alias of previous.aliases ?? []) {
+            const aliasKey = normProductName(alias.name);
+            if (aliasKey.length >= 3) knownByName.set(`${aliasKey}\0${variantKey}`, previous);
+          }
+        }
       } else {
         const collision = Boolean(previous);
         previous = { id: id('product', [sourceId, item.key, collision ? w : '', item.name, item.variant]), key: collision ? `${item.key}@${w}` : item.key, name: item.name, variant: item.variant, sourceIds: [sourceId], aliases, evidence, mergeEvidence: [], identityUncertain: Boolean(item.identityUncertain || collision), ...(item.nameUncertain !== undefined ? { nameUncertain: item.nameUncertain } : {}), review: ['仅依据转写，画面待核实', ...(item.identityUncertain || collision ? ['商品身份或规格待确认，未自动归并'] : []), ...(ambiguousBoundary ? ['相邻窗口可能是同一次商品讲解，但规格描述不同；请核对后连接，已有分析将按原范围保留'] : [])], origin: 'ai-discovery', discoveryRunId: runId };

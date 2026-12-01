@@ -26,6 +26,7 @@ export interface ProductPanelProps {
   onAddCandidate: (id: string) => void; sharedAdd?: React.ReactNode;
   onDragCandidate: (id: string, event: React.DragEvent) => void; onDragCandidateEnd: () => void;
   projectId: string; onAnalysisComplete: () => Promise<void>; currentSourcePath?: string;
+  renderWholeLiveControl?: (hasNormalAnalysis: boolean) => React.ReactNode;
   candidateUnavailable: (candidate: ProductAnalysis['candidates'][number]) => boolean;
   candidateHistorical: (candidate: ProductAnalysis['candidates'][number]) => boolean;
 }
@@ -282,16 +283,24 @@ export function ProductPanel(props: ProductPanelProps) {
     });
     return () => { active = false; };
   }, [props.projectId, sourceId, refresh]);
+  const hasNormalAnalysis = Boolean(
+    props.analysis.intervals.some(i => !i.sharedLayoutHidden && !i.joinedScopeIds?.length)
+    || props.analysis.candidates.length > 0
+    || (props.analysis.discoveryApplied?.length ?? 0) > 0
+    || sharedOpen?.scopedCache
+  );
+  const wholeLiveNode = props.renderWholeLiveControl?.(hasNormalAnalysis) ?? null;
   return <>
-    {(sharedOpen || sharedError) && <div aria-label="已有分析读取状态" role="status" className="shrink-0 border-b border-[var(--border)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text-muted)] transition duration-150">
+    {(sharedOpen || sharedError || wholeLiveNode) && <div aria-label="已有分析读取状态" role="status" className="shrink-0 border-b border-[var(--border)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text-muted)] transition duration-150">
       {sharedOpen && <p>{sharedOpen.scopedCache ? `识别 ${sharedOpen.scopedCache.products} 个商品 · ${sharedOpen.scopedCache.intervals} 段讲解。已交付其中 ${sharedOpen.scopedCache.selectedProducts} 个商品的共享分析 · ${sharedOpen.scopedCache.candidates} 条话术 · ${sharedOpen.scopedCache.plans} 条方案` : sharedOpen.status === 'ready' ? '已读取已有分析，可直接预览和选材' : sharedOpen.status === 'empty' ? '当前视频尚无已保存的共享分析' : sharedOpen.status === 'review-required' ? '已有分析需要核对，请查看素材与拆品记录' : '已有共享分析暂未读取，请检查连接或素材与拆品记录'}</p>}
-      {sourceId && <button type="button" className={btn} disabled={reading} onClick={() => void resume()}>{reading ? (() => {
+      {(sharedOpen || sharedError) && sourceId && <button type="button" className={btn} disabled={reading} onClick={() => void resume()}>{reading ? (() => {
         const phaseNames: Record<string, string> = { catalog: '读取目录', import: '导入分析', compositions: '恢复拼结构', layout: '同步关联' };
         const phaseText = resumeProgress?.phase ? phaseNames[resumeProgress.phase] || resumeProgress.phase : '';
         const countText = resumeProgress?.total ? ` ${resumeProgress.done}/${resumeProgress.total}` : '';
         const extra = [resumeElapsed ? `已用 ${resumeElapsed}s` : '', `${phaseText}${countText}`.trim()].filter(Boolean).join(' · ');
         return extra ? `正在读取已有分析和方案…（${extra}）` : '正在读取已有分析和方案…';
       })() : '刷新共享分析和方案（不重新分析）'}</button>}
+      {wholeLiveNode && <div className={(sharedOpen || sharedError) ? 'mt-2 space-y-1.5' : 'space-y-1.5'}>{wholeLiveNode}</div>}
       {sharedOpen?.warnings.map((warning, index) => <p key={index} className="mt-1 text-[var(--warn)]">{warning}</p>)}
       {sharedError && <p>读取已有分析状态失败：{sharedError} <button type="button" className={btn} onClick={() => setRefresh(value => value + 1)}>重试读取</button></p>}
     </div>}

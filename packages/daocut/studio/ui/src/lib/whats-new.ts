@@ -17,6 +17,30 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.102', date: '2026-12-01', notes: {
+      en: [
+        { kind: 'improved', text: 'Moved the whole-live analysis control into the left status card and hide it once normal product analysis is ready.' },
+        { kind: 'fixed', text: 'Stitched split discovery cards when cross-window refinement only extends or normalizes the same product name.' },
+      ],
+      'zh-CN': [
+        { kind: 'improved', text: '将整场分析按钮与进度移入左侧「已有分析读取状态」卡片，并在已有正常分析时自动隐藏。' },
+        { kind: 'fixed', text: '优化跨窗口商品识别合并，同品因截断名补全或改名不再被拆成两张卡。' },
+      ],
+      ja: [
+        { kind: 'improved', text: '全体ライブ分析の操作と進捗を左側のステータスカードへ移動し、通常分析が揃った後は非表示にします。' },
+        { kind: 'fixed', text: 'クロスウィンドウ商品認識で同一商品の省略名の補完によるカード分割を防止しました。' },
+      ],
+      ko: [
+        { kind: 'improved', text: '전체 라이브 분석 버튼과 진행 표시를 왼쪽 상태 카드로 옮기고, 일반 분석이 완료되면 자동으로 숨깁니다.' },
+        { kind: 'fixed', text: '교차 윈도우 상품 인식 시 동일 상품의 축약명 보완으로 카드가 분리되지 않도록 개선했습니다.' },
+      ],
+      es: [
+        { kind: 'improved', text: 'Movió el control de análisis en vivo a la tarjeta de estado izquierda y lo oculta cuando ya existe análisis normal.' },
+        { kind: 'fixed', text: 'Evita dividir la misma tarjeta de producto cuando el refinamiento entre ventanas completa un nombre truncado.' },
+      ],
+    },
+  },
+  {
     version: '0.2.101', date: '2026-12-01', notes: {
       en: [
         { kind: 'new', text: 'Added clean whole-live shared cache revisions so 0.2.101 clients can refresh merged cards and replaced plans cleanly without affecting 0.2.99 or 0.2.100.' },

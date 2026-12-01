@@ -134,3 +134,11 @@ export function previewPosition(plan: PreviewPlan, timeMs: number) {
   return { index: 0, sourceMs: 0, offsetMs: 0 };
 }
 export const structureRole = (role: string) => ({ hook: '钩子', story: '故事', intro: '产品介绍', display: '产品展示', core: '卖点', purchase: '购买逼单', pain: '痛点', price: '价格机制', offer: '福利机制', trust: '信任背书', context: '必要上下文' }[role] ?? role);
+
+export function wholeLiveControlMode({ loaded = true, status, hasExisting, hasNormalAnalysis }: { loaded?: boolean; status?: string | null; hasExisting?: boolean; hasNormalAnalysis: boolean }): 'running' | 'resume' | 'start' | 'hidden' {
+  if (!loaded) return 'hidden';
+  if (status === 'running') return 'running';
+  if (status === 'paused' || status === 'interrupted') return 'resume';
+  if (!hasNormalAnalysis && !hasExisting && !['complete', 'partial'].includes(status ?? '')) return 'start';
+  return 'hidden';
+}

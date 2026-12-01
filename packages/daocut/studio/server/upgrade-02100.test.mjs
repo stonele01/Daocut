@@ -1051,3 +1051,154 @@ test('Isolated <1s micro-patch purchase does not deadlock closing validation whe
   assert.equal(resTrailingOnly.issues.some(i => i.code === 'AI_MISSING_CLOSING_PURCHASE'), false);
   assert.equal(resTrailingOnly.plans.length, 1);
 });
+
+test('01 combineDiscoveryWindows stitches truncated same-key name refinements (e.g. 双参次抛 -> 双参紧致亮肤次抛) and keeps differing specs split', () => {
+  const cues = [
+    { startMs: 0, endMs: 2000, text: '双参次抛很好用。' },
+    { startMs: 2000, endMs: 4000, text: '先免费体验。' },
+    { startMs: 4000, endMs: 5000, text: '行了，别叨叨了。' },
+    { startMs: 5000, endMs: 6000, text: '每一个人。' },
+    { startMs: 6000, endMs: 8000, text: '双参紧致亮肤次抛两盒158。' },
+    { startMs: 10000, endMs: 12000, text: '换个品，这是折叠收纳筐。' },
+    { startMs: 20000, endMs: 22000, text: '悬油类双参次抛返场啦。' },
+    { startMs: 30000, endMs: 32000, text: '江南印象小油珠精华油100毫升。' },
+    { startMs: 40000, endMs: 42000, text: '小油珠精华油100毫升返场。' },
+    { startMs: 50000, endMs: 52000, text: '洁颜蜜200毫升大瓶装。' },
+    { startMs: 60000, endMs: 62000, text: '洁颜蜜50克体验装。' },
+    { startMs: 70000, endMs: 72000, text: '双参面霜悬油类。' },
+  ];
+  const windows = [
+    { index: 0, coreFirst: 0, coreLast: 2, firstCue: 0, lastCue: 2 },
+    { index: 1, coreFirst: 3, coreLast: 11, firstCue: 2, lastCue: 11 },
+  ];
+  const results = [
+    {
+      products: [
+        { key: 'p9', name: '双参次抛', variant: '悬油类', aliases: [], evidence: [0], nameUncertain: true, identityUncertain: false },
+      ],
+      ranges: [
+        { key: 'p9', firstCue: 0, lastCue: 1, kind: 'lecture', scopeStatus: 'confirmed', reason: '讲双参次抛', evidence: [0, 1] },
+      ],
+      issues: [],
+    },
+    {
+      products: [
+        { key: 'p9', name: '双参紧致亮肤次抛', variant: '悬油类', aliases: [], evidence: [4], nameUncertain: false, identityUncertain: false },
+        { key: 'p10', name: '折叠收纳筐', variant: '', aliases: [], evidence: [5], nameUncertain: false, identityUncertain: false },
+        { key: 'p7', name: '江南印象小油珠精华油', variant: '100毫升', aliases: [{ name: '小油珠', evidence: [7] }], evidence: [7], nameUncertain: true, identityUncertain: false },
+        { key: 'p24', name: '洁颜蜜', variant: '200毫升/50克体验装', aliases: [], evidence: [9], nameUncertain: false, identityUncertain: false },
+      ],
+      ranges: [
+        { key: 'p9', firstCue: 4, lastCue: 4, kind: 'lecture', scopeStatus: 'confirmed', reason: '双参改价158', evidence: [4] },
+        { key: 'p10', firstCue: 5, lastCue: 5, kind: 'lecture', scopeStatus: 'confirmed', reason: '收纳筐', evidence: [5] },
+        { key: 'p7', firstCue: 7, lastCue: 7, kind: 'lecture', scopeStatus: 'confirmed', reason: '小油珠1', evidence: [7] },
+        { key: 'p24', firstCue: 9, lastCue: 9, kind: 'lecture', scopeStatus: 'confirmed', reason: '洁颜蜜200ml', evidence: [9] },
+      ],
+      issues: [],
+    },
+  ];
+  const merged = combineDiscoveryWindows({ sourceId: 's1', runId: 'r1', durationMs: 80000, cues, windows, results });
+  const shuang = merged.products.filter(p => /双参/.test(p.name));
+  assert.equal(shuang.length, 1);
+  assert.equal(shuang[0].name, '双参紧致亮肤次抛');
+  assert.equal(shuang[0].nameUncertain, false);
+  assert.ok(shuang[0].aliases.some(a => a.name === '双参次抛'));
+  const shuangIvs = merged.intervals.filter(i => i.productId === shuang[0].id);
+  assert.equal(shuangIvs.length, 1);
+  assert.equal(shuangIvs[0].firstCue, 0);
+  assert.equal(shuangIvs[0].lastCue, 4);
+
+  // Return window + upgraded alias key change + differing category/alias + differing variant
+  const cues3 = cues.slice();
+  const w3 = [
+    { index: 0, coreFirst: 0, coreLast: 2, firstCue: 0, lastCue: 2 },
+    { index: 1, coreFirst: 3, coreLast: 5, firstCue: 2, lastCue: 5 },
+    { index: 2, coreFirst: 6, coreLast: 7, firstCue: 6, lastCue: 7 },
+    { index: 3, coreFirst: 8, coreLast: 9, firstCue: 8, lastCue: 9 },
+    { index: 4, coreFirst: 10, coreLast: 11, firstCue: 10, lastCue: 11 },
+  ];
+  const r3 = [
+    results[0],
+    {
+      products: [
+        { key: 'p9', name: '双参紧致亮肤次抛', variant: '悬油类', aliases: [], evidence: [4], nameUncertain: false, identityUncertain: false },
+        { key: 'p10', name: '折叠收纳筐', variant: '', aliases: [], evidence: [5], nameUncertain: false, identityUncertain: false },
+      ],
+      ranges: [
+        { key: 'p9', firstCue: 4, lastCue: 4, kind: 'lecture', scopeStatus: 'confirmed', reason: '双参158', evidence: [4] },
+        { key: 'p10', firstCue: 5, lastCue: 5, kind: 'lecture', scopeStatus: 'confirmed', reason: '收纳筐', evidence: [5] },
+      ],
+      issues: [],
+    },
+    {
+      products: [
+        { key: 'p9_new', name: '双参次抛', variant: '悬油类', aliases: [], evidence: [6], nameUncertain: false, identityUncertain: false },
+        { key: 'p7', name: '江南印象小油珠精华油', variant: '100毫升', aliases: [{ name: '小油珠', evidence: [7] }], evidence: [7], nameUncertain: true, identityUncertain: false },
+      ],
+      ranges: [
+        { key: 'p9_new', firstCue: 6, lastCue: 6, kind: 'lecture', scopeStatus: 'confirmed', reason: '换key用旧名返场', evidence: [6] },
+        { key: 'p7', firstCue: 7, lastCue: 7, kind: 'lecture', scopeStatus: 'confirmed', reason: '小油珠1', evidence: [7] },
+      ],
+      issues: [],
+    },
+    {
+      products: [
+        { key: 'p7', name: '小油珠精华油', variant: '100毫升', aliases: [{ name: '小油珠', evidence: [8] }], evidence: [8], nameUncertain: true, identityUncertain: false },
+        { key: 'p24', name: '洁颜蜜', variant: '200毫升/50克体验装', aliases: [], evidence: [9], nameUncertain: false, identityUncertain: false },
+      ],
+      ranges: [
+        { key: 'p7', firstCue: 8, lastCue: 8, kind: 'lecture', scopeStatus: 'confirmed', reason: '小油珠2', evidence: [8] },
+        { key: 'p24', firstCue: 9, lastCue: 9, kind: 'lecture', scopeStatus: 'confirmed', reason: '洁颜蜜1', evidence: [9] },
+      ],
+      issues: [],
+    },
+    {
+      products: [
+        { key: 'p24', name: '洁颜蜜', variant: '50克体验装', aliases: [], evidence: [10], nameUncertain: false, identityUncertain: false },
+        { key: 'p9', name: '双参面霜', variant: '悬油类', aliases: [], evidence: [11], nameUncertain: true, identityUncertain: false },
+      ],
+      ranges: [
+        { key: 'p24', firstCue: 10, lastCue: 10, kind: 'lecture', scopeStatus: 'confirmed', reason: '洁颜蜜50g', evidence: [10] },
+        { key: 'p9', firstCue: 11, lastCue: 11, kind: 'lecture', scopeStatus: 'confirmed', reason: '面霜非次抛', evidence: [11] },
+      ],
+      issues: [],
+    },
+  ];
+  const combined = combineDiscoveryWindows({ sourceId: 's1', runId: 'r1', durationMs: 80000, cues: cues3, windows: w3, results: r3 });
+  const shuangSerum = combined.products.filter(p => /次抛/.test(p.name));
+  assert.equal(shuangSerum.length, 1);
+  assert.equal(shuangSerum[0].name, '双参紧致亮肤次抛');
+  assert.equal(combined.intervals.filter(i => i.productId === shuangSerum[0].id).length, 2);
+  assert.equal(combined.products.filter(p => p.name.includes('小油珠')).length, 1);
+  assert.equal(combined.products.filter(p => p.name === '洁颜蜜').length, 2, 'differing variants must stay split');
+  assert.equal(combined.products.filter(p => p.name === '双参面霜').length, 1, 'differing category must not merge');
+
+  // Shared 2-char series alias ('双参') across differing categories ('双参精华' vs '双参面霜') must stay split
+  const categoryConflict = combineDiscoveryWindows({
+    sourceId: 's1',
+    runId: 'r-cat',
+    durationMs: 20000,
+    cues: [
+      { startMs: 0, endMs: 2000, text: '双参精华50毫升' },
+      { startMs: 2000, endMs: 4000, text: '换品看面霜' },
+      { startMs: 4000, endMs: 6000, text: '双参面霜50毫升' },
+    ],
+    windows: [
+      { index: 0, coreFirst: 0, coreLast: 0, firstCue: 0, lastCue: 1 },
+      { index: 1, coreFirst: 1, coreLast: 2, firstCue: 1, lastCue: 2 },
+    ],
+    results: [
+      {
+        products: [{ key: 'p9', name: '双参精华', variant: '50毫升', aliases: [{ name: '双参', evidence: [0] }], evidence: [0], nameUncertain: true }],
+        ranges: [{ key: 'p9', firstCue: 0, lastCue: 0, kind: 'lecture', scopeStatus: 'confirmed', reason: '精华', evidence: [0] }],
+        issues: [],
+      },
+      {
+        products: [{ key: 'p9', name: '双参面霜', variant: '50毫升', aliases: [{ name: '双参', evidence: [2] }], evidence: [2], nameUncertain: true }],
+        ranges: [{ key: 'p9', firstCue: 2, lastCue: 2, kind: 'lecture', scopeStatus: 'confirmed', reason: '面霜', evidence: [2] }],
+        issues: [],
+      },
+    ],
+  });
+  assert.equal(categoryConflict.products.length, 2, 'differing categories sharing 2-char alias must not merge');
+});

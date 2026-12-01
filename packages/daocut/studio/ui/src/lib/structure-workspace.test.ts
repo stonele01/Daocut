@@ -148,3 +148,17 @@ test('canUpgradeStructureRules and canFillMissingOpenings detect explicit recove
   assert.equal(canFillMissingOpenings({ ...upgradedState, confirmation: { enabled: false } } as StructurePlansState), false);
   assert.equal(canFillMissingOpenings({ ...upgradedState, complete: false, coverage: { total: 5, covered: 2, openingCovered: 2, remainingIds: ['o3'], perOpening: [] } } as StructurePlansState), false);
 });
+
+test('wholeLiveControlMode shows start only before normal analysis exists and preserves running/resume controls', async () => {
+  const { wholeLiveControlMode } = await import('./structure-workspace.ts');
+  assert.equal(wholeLiveControlMode({ loaded: false, status: null, hasExisting: false, hasNormalAnalysis: false }), 'hidden');
+  assert.equal(wholeLiveControlMode({ status: null, hasExisting: false, hasNormalAnalysis: false }), 'start');
+  assert.equal(wholeLiveControlMode({ status: 'idle', hasExisting: false, hasNormalAnalysis: false }), 'start');
+  assert.equal(wholeLiveControlMode({ status: 'idle', hasExisting: false, hasNormalAnalysis: true }), 'hidden');
+  assert.equal(wholeLiveControlMode({ status: 'complete', hasExisting: false, hasNormalAnalysis: false }), 'hidden');
+  assert.equal(wholeLiveControlMode({ status: 'partial', hasExisting: false, hasNormalAnalysis: false }), 'hidden');
+  assert.equal(wholeLiveControlMode({ status: 'idle', hasExisting: true, hasNormalAnalysis: false }), 'hidden');
+  assert.equal(wholeLiveControlMode({ status: 'running', hasExisting: true, hasNormalAnalysis: true }), 'running');
+  assert.equal(wholeLiveControlMode({ status: 'paused', hasExisting: true, hasNormalAnalysis: true }), 'resume');
+  assert.equal(wholeLiveControlMode({ status: 'interrupted', hasExisting: false, hasNormalAnalysis: true }), 'resume');
+});

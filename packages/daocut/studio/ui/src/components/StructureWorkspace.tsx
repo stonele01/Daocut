@@ -4,7 +4,7 @@ import { ArrowUpRight, ChevronDown, FolderOpen, ListVideo, Play, X } from 'lucid
 import { api, ApiError, projectEvents } from '@/api';
 import { requestFeedback } from '@/lib/feedback-request';
 import { studioHost, useHostPanel, type HostCompanyUser } from '@/lib/host';
-import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, type StructurePlan, type StructurePlanExportSummary, type StructurePlansState, type StructureScope, type StructureWorkspaceState, type WholeLiveProgress } from '@/lib/structure-workspace';
+import { canFillMissingOpenings, canUpgradeStructureRules, groupStructurePlansByOpening, isSavedStructurePlanUsable, needsStructureGeneration, structureRole, wholeLiveControlMode, type StructurePlan, type StructurePlanExportSummary, type StructurePlansState, type StructureScope, type StructureWorkspaceState, type WholeLiveProgress } from '@/lib/structure-workspace';
 import { readProductAnalysis, sourceTime } from '@/lib/product-analysis';
 import { structureDraftLabel, structurePlanCard } from '@/lib/structure-plan-card';
 import { ProjectView } from './ProjectView';
@@ -22,6 +22,7 @@ export interface StructureEditorBridge {
   onAnalysisUpdated?: () => void;
   draftLabel?: string;
   batchExport?: StructureBatchExportSelection;
+  renderWholeLiveControl?: (hasNormalAnalysis: boolean) => React.ReactNode;
 }
 const button = 'rounded border border-[var(--border)] px-2 py-1 text-[12px] transition duration-150 hover:bg-[var(--bg-hover)] active:scale-95 disabled:opacity-40';
 const scopeKey = (scope: StructureScope | null) => scope ? `${scope.sourceId}:${scope.productId}:${scope.intervalId}:${scope.startMs ?? ''}:${scope.endMs ?? ''}` : '';
@@ -486,9 +487,12 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     }
   }, []);
   React.useEffect(() => {
+    let cancelled = false;
+    setWholeLive(null);
     prevWholeLiveStatusRef.current = null;
     setWholeLiveNotice('');
-    void api.wholeLiveStatus(projectId).then(next => acceptWholeLive(next, false)).catch(() => {});
+    void api.wholeLiveStatus(projectId, { includeExisting: true }).then(next => { if (!cancelled) acceptWholeLive(next, false); }).catch(() => {});
+    return () => { cancelled = true; };
   }, [projectId, acceptWholeLive]);
   React.useEffect(() => {
     if (wholeLive?.status !== 'running') return undefined;
@@ -598,13 +602,78 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   onLeaveRef.current = onLeave;
   const onProjectStable = React.useCallback((id: string) => onProjectRef.current(id), []);
   const onLeaveStable = React.useCallback(() => onLeaveRef.current(), []);
+  const renderWholeLiveControl = React.useCallback((hasNormalAnalysis: boolean): React.ReactNode => {
+    const mode = wholeLiveControlMode({ loaded: Boolean(wholeLive), status: wholeLive?.status, hasExisting: wholeLive?.existing?.hasExisting, hasNormalAnalysis });
+    const showProgress = Boolean(wholeLive && (mode === 'running' || mode === 'resume'));
+    if (mode === 'hidden' && !showProgress && !wholeLiveNotice) return null;
+    const srcList = Object.values(wholeLive?.sources ?? {});
+    const prodList = Object.values(wholeLive?.products ?? {});
+    const transcribeDone = srcList.length > 0 && srcList.every(s => s.transcribe === 'complete');
+    const discoverDone = srcList.length > 0 && srcList.every(s => s.discover === 'complete');
+    const totalProds = Math.max(Number(wholeLive?.totalProducts) || 0, prodList.length);
+    const analyzedProds = prodList.filter(p => p.analyze?.status === 'complete').length;
+    const composedProds = prodList.filter(p => ['complete', 'failed', 'skipped'].includes(p.compose?.status)).length;
+    const totalPlans = prodList.reduce((sum, p) => sum + (Number(p.compose?.planCount) || 0), 0);
+    const pct = wholeLive?.status === 'complete'
+      ? 100
+      : totalProds > 0
+        ? Math.min(100, Math.round(((transcribeDone ? 10 : 3) + (discoverDone ? 10 : 0) + ((analyzedProds + composedProds) / (totalProds * 2)) * 80)))
+        : (discoverDone ? 20 : transcribeDone ? 10 : 3);
+    return <>
+      {mode === 'running' && (
+        <button
+          type="button"
+          disabled={wholeLivePausing || Boolean(wholeLive?.pauseRequested)}
+          onClick={() => void pauseWholeLive()}
+          className={`${button} w-full`}
+        >
+          {(wholeLivePausing || wholeLive?.pauseRequested) ? '正在暂停…' : '暂停分析'}
+        </button>
+      )}
+      {mode === 'resume' && (
+        <button
+          type="button"
+          disabled={wholeLiveStarting}
+          onClick={() => void startWholeLiveMode('resume')}
+          className={`${button} w-full border-[var(--accent)]/40 bg-[var(--accent)]/12 text-[var(--accent)]`}
+        >
+          {wholeLiveStarting ? '正在继续…' : '继续分析'}
+        </button>
+      )}
+      {mode === 'start' && (
+        <button
+          type="button"
+          disabled={wholeLiveChecking || wholeLiveStarting}
+          onClick={() => void handleWholeLiveClick()}
+          className={`${button} w-full`}
+        >
+          {wholeLiveChecking ? '检测中…' : '整场分析'}
+        </button>
+      )}
+      {showProgress && (
+        <div role="status" aria-label="整场分析进度" className="space-y-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[11px]">
+          <div className="flex items-center justify-between gap-2 text-[var(--text)]">
+            <span>{transcribeDone ? '转写 ✔' : '转写…'} · {discoverDone ? `拆品 ✔ (${totalProds}品)` : '拆品…'}</span>
+            <span className="tabular-nums text-[var(--text-muted)]">{pct}%</span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
+            <div className="h-full rounded-full bg-[var(--accent)] transition-all duration-300" style={{ width: `${pct}%` }} />
+          </div>
+          <p className="tabular-nums text-[10.5px] text-[var(--text-muted)]">
+            话术与画面 {analyzedProds}/{totalProds} · 拼结构 {composedProds}/{totalProds} · 已出 {totalPlans} 条
+          </p>
+        </div>
+      )}
+      {wholeLiveNotice && <p role="status" className="text-[var(--text-muted)]">{wholeLiveNotice}</p>}
+    </>;
+  }, [wholeLive, wholeLiveChecking, wholeLiveStarting, wholeLivePausing, wholeLiveNotice, handleWholeLiveClick, pauseWholeLive, startWholeLiveMode]);
   const rightWidth = plansVisible ? 350 : 0;
   const bridge = React.useMemo<StructureEditorBridge>(() => ({
     ownerId: projectId, scope, rightWidth, preview, previewRequest, previewFolder: folder,
     onScope, onCompose: onComposeStable, onClosePreview: closePreview, onShowPlans: showPlans,
     registerSave, registerProductRefresh, onReturnToProject: onReturnStable, onAnalysisUpdated: onAnalysisUpdatedStable,
-    draftLabel, batchExport,
-  }), [projectId, scope, rightWidth, preview, previewRequest, folder, onScope, onComposeStable, closePreview, showPlans, registerSave, registerProductRefresh, onReturnStable, onAnalysisUpdatedStable, draftLabel, batchExport]);
+    draftLabel, batchExport, renderWholeLiveControl,
+  }), [projectId, scope, rightWidth, preview, previewRequest, folder, onScope, onComposeStable, closePreview, showPlans, registerSave, registerProductRefresh, onReturnStable, onAnalysisUpdatedStable, draftLabel, batchExport, renderWholeLiveControl]);
   return <div data-active-structure-draft={active} inert={Boolean(confirmation || wholeLiveDialog)}>
     {workspace && <div inert={switching} aria-busy={switching}><ProjectView key={active} projectId={active} onProject={onProjectStable} onLeave={onLeaveStable} structure={bridge} /></div>}
     {!workspace && <div className="p-6 text-[13px]">正在读取工程与个人草稿…</div>}
@@ -629,62 +698,6 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           {plans?.status === 'publish-pending' && <p className="text-[var(--warn)]">本机结果已保留，公共保存尚未完成；补存只保存已有结果</p>}
           {plans?.status === 'publish-pending' && <button className={button} disabled={working} onClick={async () => { const selected = scope, token = ++generation.current; setWorking(true); try { await api.publishStructurePlans(projectId, selected.sourceId, plans.taskKey!); if (token === generation.current) await refreshPlans(selected); } catch (e) { if (token === generation.current) setError(String(e)); } finally { if (token === generation.current) setWorking(false); } }}>补存已有公共结果</button>}
         </>}
-        {wholeLive?.status === 'running' ? (
-          <button
-            type="button"
-            disabled={wholeLivePausing || Boolean(wholeLive.pauseRequested)}
-            onClick={() => void pauseWholeLive()}
-            className={`${button} w-full`}
-          >
-            {(wholeLivePausing || wholeLive.pauseRequested) ? '正在暂停…' : '暂停分析'}
-          </button>
-        ) : (wholeLive?.status === 'paused' || wholeLive?.status === 'interrupted') ? (
-          <button
-            type="button"
-            disabled={wholeLiveStarting}
-            onClick={() => void startWholeLiveMode('resume')}
-            className={`${button} w-full border-[var(--accent)]/40 bg-[var(--accent)]/12 text-[var(--accent)]`}
-          >
-            {wholeLiveStarting ? '正在继续…' : '继续分析'}
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled={wholeLiveChecking || wholeLiveStarting}
-            onClick={() => void handleWholeLiveClick()}
-            className={`${button} w-full`}
-          >
-            {wholeLiveChecking ? '检测中…' : (wholeLive?.status === 'complete' || wholeLive?.existing?.hasExisting ? '重新分析（复用转写）' : '整场分析')}
-          </button>
-        )}
-        {wholeLive && ['running', 'paused', 'interrupted', 'partial', 'complete'].includes(wholeLive.status) && (() => {
-          const srcList = Object.values(wholeLive.sources ?? {});
-          const prodList = Object.values(wholeLive.products ?? {});
-          const transcribeDone = srcList.length > 0 && srcList.every(s => s.transcribe === 'complete');
-          const discoverDone = srcList.length > 0 && srcList.every(s => s.discover === 'complete');
-          const totalProds = Math.max(Number(wholeLive.totalProducts) || 0, prodList.length);
-          const analyzedProds = prodList.filter(p => p.analyze?.status === 'complete').length;
-          const composedProds = prodList.filter(p => ['complete', 'failed', 'skipped'].includes(p.compose?.status)).length;
-          const totalPlans = prodList.reduce((sum, p) => sum + (Number(p.compose?.planCount) || 0), 0);
-          const pct = wholeLive.status === 'complete'
-            ? 100
-            : totalProds > 0
-              ? Math.min(100, Math.round(((transcribeDone ? 10 : 3) + (discoverDone ? 10 : 0) + ((analyzedProds + composedProds) / (totalProds * 2)) * 80)))
-              : (discoverDone ? 20 : transcribeDone ? 10 : 3);
-          return <div role="status" aria-label="整场分析进度" className="space-y-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[11px]">
-            <div className="flex items-center justify-between gap-2 text-[var(--text)]">
-              <span>{transcribeDone ? '转写 ✔' : '转写…'} · {discoverDone ? `拆品 ✔ (${totalProds}品)` : '拆品…'}</span>
-              <span className="tabular-nums text-[var(--text-muted)]">{pct}%</span>
-            </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
-              <div className="h-full rounded-full bg-[var(--accent)] transition-all duration-300" style={{ width: `${pct}%` }} />
-            </div>
-            <p className="tabular-nums text-[10.5px] text-[var(--text-muted)]">
-              话术与画面 {analyzedProds}/{totalProds} · 拼结构 {composedProds}/{totalProds} · 已出 {totalPlans} 条
-            </p>
-          </div>;
-        })()}
-        {wholeLiveNotice && <p role="status" className="text-[var(--text-muted)]">{wholeLiveNotice}</p>}
         {error && <p role="alert" className="text-[var(--warn)]">{error}</p>}
         {(error || ['failed', 'unavailable', 'publish-pending'].includes(plans?.status ?? '')) && <button className={button} onClick={() => requestFeedback([error || '结构方案未完成', ...(plans?.issues ?? []).map(issue => issue.message)].join('\n'), 'structure')}>反馈问题</button>}
         {scope && (() => {
