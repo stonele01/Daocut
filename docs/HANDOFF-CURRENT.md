@@ -51,8 +51,15 @@
     6. **P1 `scoped-live-cache.mjs:72 & 112`**：`0.2.100` 兼容读 `0.2.99` 缓存，但 `0.2.99` 严格校验读新字段会报 `409`（通过版本门禁边界守护：全员升至 `0.2.100` 前严禁向 NAS 覆盖写入 `11.29\.daocut-shared`）。
   - **R2 复审（`.tmp/verify-02100-1129/codex-review-02100-r2.md`）**：确认 R1 第 2/3/4/6 项全部 **PASS**，指出同后缀换品变体（`兰花油讲完，山茶油来`）与裸单字 `油/乳/膏/霜`（`食用油/汽车机油/牛奶乳饮料`）两处残留；修复并补测后经 **R3 复审（`.tmp/verify-02100-1129/codex-review-02100-r3.md`）** 独立复测全部 **PASS**，无新增 P0/P1（仅余严格只读沙箱无法 `mkdtemp` 的 P2 测试环境限制），最终判定：**可以放行**。
 
+- **2026-12-01 `0.2.100` 公司内网更新通道正式发布（基于提交 `fe6ec9f`）**：
+  - 使用 `build-daocut.mjs --nsis --resume=apps/desktop/.release/win-x64-1795843038298` 构建安装包（输出目录 `apps/desktop/.release/win-x64-1795843038298/out-1796114784818`，`ASAR integrity: verified`，包内抽检确认 `0.2.100`、`01-v4`/`02-v6` 提示词及 Codex R1-R3 修复生效）。
+  - 已将原线上 `0.2.99` 清单备份至 `.tmp/latest.before-employee-2100.yml`，调用 `publish-lan-update.mjs` 发布至 `D:\Daocut\CompanyData\updates\win\x64` 并经 HTTPS（`https://192.168.10.32:4715/updates/win/x64`，CA 取自工作树构建目录 `company-profile.json`）逐字节与 SHA-512 校验（回执 `.tmp/release2100-https-verified.json`）：
+    - `latest.yml`：`355` bytes，HTTP `200`，`byteExact: true`，SHA-512 `cHRO/4C9UhQFIloh0FCQl6S+UHfuvEMylg46jkotByRdE+2bE2UGqpaZ7Qw7fo0ddV6bW81V2o+plWx0PbluYg==`；
+    - `Daocut-Setup-0.2.100-x64.exe`：`282,461,694` bytes，HTTP `200`，`matchLocal: true`，SHA-512 `XV4HkyQ3aPgvJMd5Rr0JpG+tOxUV/ezDt00WzsN4dL7jmzWwG3EOSEu9FUkgK+Mh/uhHj8xRbuBtjhDYShXGAg==`；
+    - `Daocut-Setup-0.2.100-x64.exe.blockmap`：`295,433` bytes，HTTP `200`，`matchLocal: true`，SHA-512 `uAqzNGoM3HR1M97l1eDLe3SuolBfor7801hKQ7Oel1PFH6/LUQG5a6ZqYBJi+PVU/SSm2XQ0z4xy1VX36yrxEQ==`。
+
 - **红线边界保持状态**：
-  - 严守 4 条红线：未做界面手动合并商品卡、未执行 `git commit`、未构建或发布 `0.2.100` Windows NSIS 安装包、未读写生产目录 `D:\Daocut\` / `D:\OpenFilm\`，且严禁向 NAS 覆盖 `11.29\.daocut-shared`（全程 0 次外部 DeepSeek API 调用）。
+  - 经用户确认提交并发布 `0.2.100` Windows NSIS 安装包至内网更新通道；仍未做界面手动合并商品卡、未推送远端（`git push`）、未读写 `D:\Daocut\CompanyData\company.sqlite`、`D:\Daocut\App\resources\company-profile.json`、`D:\OpenFilm\` 或 `.tmp/live-1129-client/`，且未向 NAS 覆盖写入 `11.29\.daocut-shared`（如需向共享盘发布含新字段的结果，需先提醒对应拉取端升级至 `0.2.100`）。
 
 ## 2026-11-29 0.2.99 质量门控、悬念钩子承接、无报价纯种草与整场复用 ASR 升级
 
