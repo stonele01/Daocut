@@ -188,7 +188,16 @@ export function createSharedAnalysis({ coordinate, settings = () => readPrefs().
     if (!identity || identity.localOnly) throw new HttpError(409, '请先把此素材关联共享素材库并配置结果目录；没有重新分析');
     const sourceIdentityHash = sharedHash(identity), payloadHash = sharedHash(artifact.payload);
     const catalog = { sourceIdentity: sourceIdentityHash, action: artifact.action, scope: artifact.scope ?? null, count: artifact.count, provenance: artifact.provenance };
-    const taskKey = sharedHash({ namespace: 'existing-ai-v1', sourceIdentity: sourceIdentityHash, action: artifact.action, scope: artifact.scope ?? null, payloadHash });
+    const taskKey = sharedHash({
+      namespace: 'existing-ai-v1',
+      sourceIdentity: sourceIdentityHash,
+      action: artifact.action,
+      scope: artifact.scope ?? null,
+      payloadHash,
+      ...(artifact.provenance?.kind === 'scoped-live-cache-revision-v1'
+        ? { originalCacheIdentity: artifact.provenance.originalCacheIdentity }
+        : {}),
+    });
     const descriptor = { root, sourceId: source.id, libraryId: identity.libraryId, resultRoot: await mapping(identity.libraryId), sourceIdentity: sourceIdentityHash, source: identity, action: artifact.action, scope: artifact.scope ?? null, dataHash: payloadHash, inputHash: sharedHash({ payloadHash, catalog }), taskKey, familyKey: taskKey, contract: { kind: 'existing-ai-v1' }, catalog };
     const saved = await readJson(fileFor(root, taskKey));
     const response = await coordinate('status', { taskKey, ...guardCoordinator(await coordinatorFor(identity.libraryId, saved?.coordinationId)) });

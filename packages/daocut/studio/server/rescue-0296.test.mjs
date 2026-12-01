@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { readProductAnalysis } from './product-analysis.mjs';
 import { AI_STRUCTURE_VERSION, validateAiStructureResponse } from './ai-structure.mjs';
 import { flexibleInput } from './ai-structure-priced.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
@@ -584,7 +585,13 @@ test('publishScopedLiveCache and resolveExpansionChain use company-service allow
     prepareExisting: async (_root, _source, artifact) => {
       checkAllowed(artifact.provenance);
       const payloadHash = sharedHash(artifact.payload);
-      const taskKey = sharedHash({ action: artifact.action, payloadHash });
+      const taskKey = sharedHash({
+        action: artifact.action,
+        payloadHash,
+        ...(artifact.provenance?.kind === 'scoped-live-cache-revision-v1'
+          ? { originalCacheIdentity: artifact.provenance.originalCacheIdentity }
+          : {}),
+      });
       return {
         root, sourceId, libraryId: 'lib-1', resultRoot: root,
         source: { sha256: videoSha, size: 15, durationMs: 90000, identityKind: 'sha256' },
@@ -640,6 +647,220 @@ test('publishScopedLiveCache and resolveExpansionChain use company-service allow
   assert.equal(restored?.warning, undefined);
   assert.equal(restored?.coverage?.plans, 3);
   assert.equal(restored?.plans?.length, 3);
+
+  // 0.2.101: clean revision replaces plans AND merges products (2 -> 1),
+  // upgrades existing unedited readers, adopts cleanly on blank readers,
+  // protects manual edits, and stays invisible to legacy 0.2.99 readers.
+  const revStage = join(scratch, 'rev-stage');
+  await mkdir(join(revStage, '.film', 'product-discovery'), { recursive: true });
+  await mkdir(join(revStage, '.film', 'live-analysis'), { recursive: true });
+  await mkdir(join(revStage, '.film', 'ai-structure-plans'), { recursive: true });
+  await mkdir(join(revStage, 'assets'), { recursive: true });
+  await writeFile(join(revStage, 'assets', 'live.mp4'), videoBytes);
+  const mergedProducts = [{ id: 'p-1', name: '品1', sourceIds: [sourceId], aliases: [{ name: '品2', evidence: ['人工确认合并'] }] }];
+  const mergedIntervals = intervals.map(iv => ({ ...iv, productId: 'p-1' }));
+  const mergedCandidates = candidates.map(c => ({ ...c, productId: 'p-1' }));
+  await writeFile(join(revStage, '.film', 'product-analysis.json'), JSON.stringify({
+    version: 1, sources: [source], products: mergedProducts, intervals: mergedIntervals, candidates: mergedCandidates,
+    discoveryApplied: [{ sourceId, runId: 'split-1' }],
+  }));
+  await writeFile(join(revStage, 'assets', '.daocut-source-media.json'), JSON.stringify({
+    version: 1, items: { [source.assetPath]: { libraryId: 'lib-1', relativePath: 'live.mp4', sha256: videoSha, size: 15, mtimeMs: Date.now() } },
+  }));
+  await writeFile(join(revStage, '.film', 'product-discovery', `${sharedHash(JSON.stringify(sourceId))}.json`), JSON.stringify({
+    sourceId, runs: [{ id: 'split-1', status: 'complete', proposal: { sourceId, products, intervals } }],
+  }));
+  await writeFile(join(revStage, '.film', 'live-analysis', `${sharedHash(sourceId)}.json`), JSON.stringify({
+    analyses: Object.fromEntries(candidates.map(c => [c.intervalId, { status: 'complete', currentRunId: c.runId }])),
+    attempts: Object.fromEntries(candidates.map(({ runId, ...c }) => [runId, { id: runId, status: 'complete', windows: [{ status: 'complete', output: { candidates: [c], issues: [] } }] }])),
+  }));
+  const mergedAllPlan = {
+    id: 'ai-plan-merged-1', version: AI_STRUCTURE_VERSION,
+    scope: { sourceId, productId: 'p-1', intervalId: '__all__', startMs: 0, endMs: 85000 },
+    durationMs: 9230, sourceDurationMs: 12000, speed: 1.3, durationVariant: 'short',
+    clips: candidates.map(c => ({ ...c, assetPath: source.assetPath, candidateId: c.id, roles: ['core'], coreIds: ['core-1'] })),
+    priceReview: [], coreIds: ['core-1'], coreLabels: { 'core-1': '卖点' },
+  };
+  const mergedOrigPlan = {
+    ...mergedAllPlan,
+    scope: { ...mergedAllPlan.scope, sourceId: 'public-source', productId: 'public-product', intervalId: '__all__' },
+    clips: mergedAllPlan.clips.map(c => ({ ...c, candidateId: `cue-${sharedHash([c.cueRange, c.startMs, c.endMs, c.text]).slice(0, 24)}` })),
+  };
+  await writeFile(join(revStage, '.film', 'ai-structure-plans', `${journalKey}.json`), JSON.stringify({
+    key: journalKey, sourceId, version: AI_STRUCTURE_VERSION,
+    rounds: [{ status: 'complete', receipt: { httpStatus: 200 }, result: { plans: [mergedOrigPlan] } }],
+  }));
+  // Publishing a merged product without manual merge evidence ('人工确认合并') or without revision must fail;
+  // real manual merge + revision succeeds cleanly & is idempotent.
+  await writeFile(join(revStage, '.film', 'product-analysis.json'), JSON.stringify({
+    version: 1, sources: [source],
+    products: [{ id: 'p-1', name: '品1', sourceIds: [sourceId], aliases: [{ name: '品2', evidence: ['AI识别别名'] }] }],
+    intervals: mergedIntervals, candidates: mergedCandidates,
+    discoveryApplied: [{ sourceId, runId: 'split-1' }],
+  }));
+  await assert.rejects(
+    pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedAllPlan] }], revision: true, confirmed: true }),
+    /不一致/u,
+  );
+  await writeFile(join(revStage, '.film', 'product-analysis.json'), JSON.stringify({
+    version: 1, sources: [source],
+    products: [
+      { id: 'p-1', name: '品1', sourceIds: [sourceId], aliases: [{ name: '品2', evidence: ['人工确认合并'] }] },
+      { id: 'p-2', name: '品2', sourceIds: [sourceId], joinedInto: 'p-1' },
+    ],
+    intervals: mergedIntervals, candidates: mergedCandidates,
+    discoveryApplied: [{ sourceId, runId: 'split-1' }],
+  }));
+  await assert.rejects(
+    pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedAllPlan] }], revision: true, confirmed: true }),
+    /不一致/u,
+  );
+  await writeFile(join(revStage, '.film', 'product-analysis.json'), JSON.stringify({
+    version: 1, sources: [source], products: mergedProducts, intervals: mergedIntervals, candidates: mergedCandidates,
+    discoveryApplied: [{ sourceId, runId: 'split-1' }],
+  }));
+  await assert.rejects(
+    pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedAllPlan] }], expansion: true, confirmed: true }),
+    /不一致/u,
+  );
+  const revRes = await pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedAllPlan] }], revision: true, confirmed: true });
+  assert.equal(revRes.published, true);
+  assert.deepEqual(revRes.coverage, { products: 1, intervals: 2, selectedProducts: 1, plans: 1, candidates: 2 });
+  const revDup = await pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedAllPlan] }], revision: true, confirmed: true });
+  assert.equal(revDup.taskKey, revRes.taskKey);
+  assert.equal([...stored.values()].length, 4);
+  assert.equal([...stored.values()][3].catalog.provenance.kind, 'scoped-live-cache-revision-v1');
+  assert.equal([...stored.values()][3].catalog.provenance.originalCacheIdentity, values[2].taskKey);
+
+  // Fresh blank reader adopts revision directly with 0 model requests
+  const blankRevRoot = join(scratch, 'blank-rev-reader');
+  await mkdir(join(blankRevRoot, '.film'), { recursive: true });
+  await mkdir(join(blankRevRoot, 'assets'), { recursive: true });
+  await writeFile(join(blankRevRoot, 'assets', 'live.mp4'), videoBytes);
+  await writeFile(join(blankRevRoot, '.film', 'product-analysis.json'), JSON.stringify(readerAnalysis));
+  await writeFile(join(blankRevRoot, 'assets', '.daocut-source-media.json'), JSON.stringify({
+    version: 1, items: { [readerSource.assetPath]: { libraryId: 'lib-1', relativePath: 'live.mp4', sha256: videoSha, size: 15, mtimeMs: Date.now() } },
+  }));
+  const blankRev = await pub.restoreScopedLiveCache(blankRevRoot, sourceId, readerAnalysis, async () => {});
+  assert.equal(blankRev?.warning, undefined);
+  assert.deepEqual(blankRev?.coverage, { products: 1, intervals: 2, selectedProducts: 1, plans: 1, candidates: 2 });
+  assert.equal(blankRev?.plans?.[0]?.id, 'ai-plan-merged-1');
+
+  // Existing unedited project on previous expansion upgrades seamlessly to revision
+  const readerBeforeUpgrade = (await readProductAnalysis(readerRoot)).analysis;
+  const upgraded = await pub.restoreScopedLiveCache(readerRoot, sourceId, readerBeforeUpgrade, async () => {});
+  assert.equal(upgraded?.warning, undefined);
+  assert.deepEqual(upgraded?.coverage, { products: 1, intervals: 2, selectedProducts: 1, plans: 1, candidates: 2 });
+  assert.equal((await readProductAnalysis(readerRoot)).analysis.products.length, 1);
+
+  // Personally edited project is protected and never overwritten
+  const editedReaderRoot = join(scratch, 'edited-reader');
+  await mkdir(join(editedReaderRoot, '.film'), { recursive: true });
+  await mkdir(join(editedReaderRoot, 'assets'), { recursive: true });
+  await writeFile(join(editedReaderRoot, 'assets', 'live.mp4'), videoBytes);
+  const manualAnalysis = {
+    version: 1, sources: [readerSource],
+    products: [{ id: 'manual-p', name: '手工保留品', sourceIds: [sourceId] }],
+    intervals: [{ ...intervals[0], id: 'manual-i', productId: 'manual-p' }],
+    candidates: [{ ...candidates[0], id: 'manual-c', productId: 'manual-p', intervalId: 'manual-i', text: '手工原话不得被覆盖' }],
+  };
+  await writeFile(join(editedReaderRoot, '.film', 'product-analysis.json'), JSON.stringify(manualAnalysis));
+  await writeFile(join(editedReaderRoot, 'assets', '.daocut-source-media.json'), JSON.stringify({
+    version: 1, items: { [readerSource.assetPath]: { libraryId: 'lib-1', relativePath: 'live.mp4', sha256: videoSha, size: 15, mtimeMs: Date.now() } },
+  }));
+  const untouched = await pub.restoreScopedLiveCache(editedReaderRoot, sourceId, manualAnalysis, async () => {});
+  assert.equal(untouched, null);
+  assert.match(await readFile(join(editedReaderRoot, '.film', 'product-analysis.json'), 'utf8'), /手工原话不得被覆盖/u);
+
+  // Simulated legacy 0.2.99 reader ignores revision rows and keeps reading expansion (3 plans) cleanly
+  const legacyPub = createExistingAnalysisPublication({
+    sharedAnalysis: {
+      ...shared,
+      history: async () => ({
+        results: [...stored.values()]
+          .filter(x => x.catalog.provenance.kind !== 'scoped-live-cache-revision-v1')
+          .map(x => ({ taskKey: x.taskKey, catalog: x.catalog, result: { sha256: x.resultSha } })),
+      }),
+    },
+    probeSource: async () => ({ duration: 90 }),
+  });
+  const legacyBlankRoot = join(scratch, 'legacy-blank-reader');
+  await mkdir(join(legacyBlankRoot, '.film'), { recursive: true });
+  await mkdir(join(legacyBlankRoot, 'assets'), { recursive: true });
+  await writeFile(join(legacyBlankRoot, 'assets', 'live.mp4'), videoBytes);
+  await writeFile(join(legacyBlankRoot, '.film', 'product-analysis.json'), JSON.stringify(readerAnalysis));
+  await writeFile(join(legacyBlankRoot, 'assets', '.daocut-source-media.json'), JSON.stringify({
+    version: 1, items: { [readerSource.assetPath]: { libraryId: 'lib-1', relativePath: 'live.mp4', sha256: videoSha, size: 15, mtimeMs: Date.now() } },
+  }));
+  const legacyView = await legacyPub.restoreScopedLiveCache(legacyBlankRoot, sourceId, readerAnalysis, async () => {});
+  assert.equal(legacyView?.warning, undefined);
+  assert.equal(legacyView?.coverage?.plans, 3);
+
+  // Anchor no-op check when no revision exists yet
+  const anchorOnlyStored = new Map([...stored.entries()].slice(0, 3));
+  const anchorOnlyPub = createExistingAnalysisPublication({
+    sharedAnalysis: {
+      ...shared,
+      history: async () => ({ results: [...anchorOnlyStored.values()].map(x => ({ taskKey: x.taskKey, catalog: x.catalog, result: { sha256: x.resultSha } })) }),
+      prepareExisting: async (r, s, a) => ({ ...(await shared.prepareExisting(r, s, a)), mode: anchorOnlyStored.has(sharedHash({ action: a.action, payloadHash: sharedHash(a.payload), ...(a.provenance?.kind === 'scoped-live-cache-revision-v1' ? { originalCacheIdentity: a.provenance.originalCacheIdentity } : {}) })) ? 'reuse' : 'publish' }),
+      historicalArtifact: async (_r, _s, taskKey) => anchorOnlyStored.get(taskKey),
+    },
+    probeSource: async () => ({ duration: 90 }),
+  });
+  await assert.rejects(
+    anchorOnlyPub.publishScopedLiveCache(root, { sourceId, productIds: ['p-1', 'p-2'], results: [{ productId: 'p-1', plans: [planA] }, { productId: 'p-2', plans: [planB, planC] }], revision: true, confirmed: true }),
+    /无需重复发布/u,
+  );
+
+  // Rollback chains: A -> B -> C -> B -> D and rollback back to anchor A
+  const mergedPlanC = { ...mergedAllPlan, id: 'ai-plan-merged-c', durationMs: 9300 };
+  const mergedPlanD = { ...mergedAllPlan, id: 'ai-plan-merged-d', durationMs: 9400 };
+  await writeFile(join(revStage, '.film', 'ai-structure-plans', `${journalKey}.json`), JSON.stringify({
+    key: journalKey, sourceId, version: AI_STRUCTURE_VERSION,
+    rounds: [{
+      status: 'complete',
+      receipt: { httpStatus: 200 },
+      result: {
+        plans: [
+          mergedOrigPlan,
+          { ...mergedOrigPlan, id: 'ai-plan-merged-c', durationMs: 9300 },
+          { ...mergedOrigPlan, id: 'ai-plan-merged-d', durationMs: 9400 },
+        ],
+      },
+    }],
+  }));
+  const revC = await pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedPlanC] }], revision: true, confirmed: true });
+  assert.equal([...stored.values()].length, 5);
+  assert.equal([...stored.values()][4].catalog.provenance.originalCacheIdentity, revRes.taskKey);
+
+  const revBackB = await pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedAllPlan] }], revision: true, confirmed: true });
+  assert.equal([...stored.values()].length, 6);
+  assert.notEqual(revBackB.taskKey, revRes.taskKey);
+  assert.equal([...stored.values()][5].catalog.provenance.originalCacheIdentity, revC.taskKey);
+  const revBackBDup = await pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedAllPlan] }], revision: true, confirmed: true });
+  assert.equal(revBackBDup.taskKey, revBackB.taskKey);
+  assert.equal([...stored.values()].length, 6);
+
+  const upgradedBackB = await pub.restoreScopedLiveCache(blankRevRoot, sourceId, (await readProductAnalysis(blankRevRoot)).analysis, async () => {});
+  assert.equal(upgradedBackB?.warning, undefined);
+  assert.equal(upgradedBackB?.plans?.[0]?.id, 'ai-plan-merged-1');
+
+  const revD = await pub.publishScopedLiveCache(revStage, { sourceId, productIds: ['p-1'], results: [{ productId: 'p-1', plans: [mergedPlanD] }], revision: true, confirmed: true });
+  assert.equal([...stored.values()].length, 7);
+  assert.equal([...stored.values()][6].catalog.provenance.originalCacheIdentity, revBackB.taskKey);
+  const upgradedD = await pub.restoreScopedLiveCache(blankRevRoot, sourceId, (await readProductAnalysis(blankRevRoot)).analysis, async () => {});
+  assert.equal(upgradedD?.warning, undefined);
+  assert.equal(upgradedD?.plans?.[0]?.id, 'ai-plan-merged-d');
+
+  // Rollback back to anchor A when tip !== anchorRow succeeds cleanly
+  const revBackA = await pub.publishScopedLiveCache(root, { sourceId, productIds: ['p-1', 'p-2'], results: [{ productId: 'p-1', plans: [planA] }, { productId: 'p-2', plans: [planB, planC] }], revision: true, confirmed: true });
+  assert.equal(revBackA.published, true);
+  assert.equal([...stored.values()].length, 8);
+  assert.equal([...stored.values()][7].catalog.provenance.originalCacheIdentity, revD.taskKey);
+  const upgradedBackA = await pub.restoreScopedLiveCache(blankRevRoot, sourceId, (await readProductAnalysis(blankRevRoot)).analysis, async () => {});
+  assert.equal(upgradedBackA?.warning, undefined);
+  assert.equal(upgradedBackA?.coverage?.plans, 3);
+  assert.equal((await readProductAnalysis(blankRevRoot)).analysis.products.length, 2);
 });
 
 test('0.2.97 permanent fixes: window merge, advisory notes, host shout unblocking, reference promotion and zero-plan audit', () => {

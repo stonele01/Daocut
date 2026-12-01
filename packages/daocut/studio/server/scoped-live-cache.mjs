@@ -173,7 +173,7 @@ async function readOfflineDiscoveryProof(root) {
 }
 
 /** Build from a completed source run and caller-selected plan IDs. Caller data must match the formal journals exactly. */
-export async function buildScopedLiveCache(root, { sourceId, productIds, results, offlineDiscovery }) {
+export async function buildScopedLiveCache(root, { sourceId, productIds, results, offlineDiscovery, allowMergedProducts = false }) {
   const { analysis } = await readProductAnalysis(root);
   const source = analysis.sources.find(item => item.id === sourceId);
   need(source, '原片未登记');
@@ -187,9 +187,35 @@ export async function buildScopedLiveCache(root, { sourceId, productIds, results
     : reviewedOfflineDiscovery(source, offlineDiscovery ?? await readOfflineDiscoveryProof(root));
   const originalIntervals = new Map((proposal?.intervals ?? []).map(row => [row.id, row]));
   const originalProducts = new Map((proposal?.products ?? []).map(row => [row.id, row.name]));
+  const productById = new Map(analysis.products.map(row => [row.id, row]));
+  const activeProductIds = new Set(products.map(row => row.id));
+  const mergedTo = new Map();
+  if (allowMergedProducts) {
+    const byOrigProd = new Map();
+    for (const orig of proposal?.intervals ?? []) {
+      if (productById.has(orig.productId)) continue;
+      const listForOrig = byOrigProd.get(orig.productId) ?? [];
+      listForOrig.push(orig);
+      byOrigProd.set(orig.productId, listForOrig);
+    }
+    const activeIntervalsById = new Map(intervals.map(row => [row.id, row]));
+    for (const [origProdId, origList] of byOrigProd) {
+      const currentTargets = new Set(origList.map(o => activeIntervalsById.get(o.id)?.productId).filter(Boolean));
+      if (currentTargets.size !== 1 || origList.some(o => !activeIntervalsById.has(o.id))) continue;
+      const targetId = [...currentTargets][0];
+      const targetProd = productById.get(targetId);
+      const origName = originalProducts.get(origProdId);
+      if (!productById.has(origProdId) && activeProductIds.has(targetId) && originalProducts.has(origProdId) && originalProducts.has(targetId)
+        && targetProd?.aliases?.some(a => a.name === origName && Array.isArray(a.evidence) && a.evidence.includes('人工确认合并'))) {
+        mergedTo.set(origProdId, targetId);
+      }
+    }
+  }
+  const sameOwner = (originalProductId, currentProductId) => originalProductId === currentProductId
+    || (allowMergedProducts && mergedTo.get(originalProductId) === currentProductId);
   need((!discovery || discovery.sourceId === sourceId) && proposal?.sourceId === sourceId && intervals.length === originalIntervals.size
     && products.every(row => originalProducts.get(row.id) === row.name)
-    && intervals.every(row => { const original = originalIntervals.get(row.id); return original?.productId === row.productId && original.startMs === row.startMs && original.endMs === row.endMs; }),
+    && intervals.every(row => { const original = originalIntervals.get(row.id); return original && sameOwner(original.productId, row.productId) && original.startMs === row.startMs && original.endMs === row.endMs; }),
   '商品或讲解范围与已采用的原始拆品记录不一致');
   const productMap = new Map(products.map((row, index) => [row.id, `p-${index + 1}`]));
   const intervalMap = new Map(intervals.map((row, index) => [row.id, `i-${index + 1}`]));
@@ -205,7 +231,7 @@ export async function buildScopedLiveCache(root, { sourceId, productIds, results
     if (record?.status !== 'complete' || attempt?.status !== 'complete' || !attempt.windows?.every(window => window.status === 'complete' && window.output)) continue;
     const merged = combineTextStructureWindows({ outputs: attempt.windows.map(window => window.output), sourceId, intervalId: range.id, cues: [] });
     for (const row of withSavedVisualPayoff(merged.candidates, attempt.visualPayoffCandidates)) {
-      if (row.sourceId === sourceId && row.productId === range.productId && row.intervalId === range.id) originals.set(`${attempt.id}\0${row.id}`, row);
+      if (row.sourceId === sourceId && sameOwner(row.productId, range.productId) && row.intervalId === range.id) originals.set(`${attempt.id}\0${row.id}`, row);
     }
   }
   const local = [];
@@ -214,7 +240,7 @@ export async function buildScopedLiveCache(root, { sourceId, productIds, results
   for (const row of analysis.candidates) {
     if (row.sourceId !== sourceId || !selected.has(row.productId) || !ranges.has(row.intervalId) || row.origin !== 'ai-text') continue;
     const original = originals.get(`${row.runId}\0${row.id}`);
-    if (!original || original.intervalId !== row.intervalId || original.productId !== row.productId) continue;
+    if (!original || original.intervalId !== row.intervalId || !sameOwner(original.productId, row.productId)) continue;
     if (sharedHash(checkedCandidate(row)) === sharedHash(checkedCandidate(original))) { local.push(row); continue; }
     // An invalid trimmed cut may have been restored to the entire original
     // line. Only that exact ASR line is portable, never a local rewrite.
@@ -378,10 +404,12 @@ function committedLocal(records, analysis, source) {
   return records.find(record => importedLayoutMatches(analysis, source.id, mapped(record.payload, source, record.ids).layout));
 }
 
-/** Adopt an empty source or extend the exact installed layout under the native edit queue. */
-export async function adoptScopedLiveCache(root, sourceId, payload, { expectedAnalysis, probeSource, basePayload, beforeCommit } = {}) {
+/** Adopt an empty source, extend an expansion, or install a clean revision under the native edit queue. */
+export async function adoptScopedLiveCache(root, sourceId, payload, { expectedAnalysis, probeSource, basePayload, allowRevision = false, beforeCommit } = {}) {
   validateScopedLiveCache(payload);
-  if (basePayload !== undefined) need(isScopedLiveCacheExpansion(basePayload, payload), '新缓存没有完整保留发布基线');
+  if (basePayload !== undefined) {
+    need(allowRevision ? same(basePayload.source, payload.source) : isScopedLiveCacheExpansion(basePayload, payload), '新缓存没有完整保留发布基线');
+  }
   const file = localFile(root, sourceId);
   let view;
   await updateProductAnalysis(root, async analysis => {
@@ -398,11 +426,15 @@ export async function adoptScopedLiveCache(root, sourceId, payload, { expectedAn
     let ids;
     if (previous) {
       if (basePayload !== undefined) need(same(previous.payload, basePayload), '本机已采用的缓存与发布基线不同，未覆盖');
-      const candidateIds = expansionMap(previous.payload, payload);
-      need(candidateIds, '新缓存不是本机未修改布局的严格扩展，未覆盖');
-      const overrides = new Map([...payload.products, ...payload.intervals].map(row => [row.id, previous.ids.get(row.id)]));
-      for (const [next, base] of candidateIds) overrides.set(next, previous.ids.get(base));
-      ids = localIdMap(payload, source, overrides);
+      if (allowRevision) {
+        ids = localIdMap(payload, source);
+      } else {
+        const candidateIds = expansionMap(previous.payload, payload);
+        need(candidateIds, '新缓存不是本机未修改布局的严格扩展，未覆盖');
+        const overrides = new Map([...payload.products, ...payload.intervals].map(row => [row.id, previous.ids.get(row.id)]));
+        for (const [next, base] of candidateIds) overrides.set(next, previous.ids.get(base));
+        ids = localIdMap(payload, source, overrides);
+      }
     } else {
       need(emptyLayout(sourceLayout(analysis, sourceId)), '本机已有拆品、分析或个人调整，未覆盖');
       ids = localIdMap(payload, source);

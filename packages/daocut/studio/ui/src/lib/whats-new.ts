@@ -17,6 +17,30 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.101', date: '2026-12-01', notes: {
+      en: [
+        { kind: 'new', text: 'Added clean whole-live shared cache revisions so 0.2.101 clients can refresh merged cards and replaced plans cleanly without affecting 0.2.99 or 0.2.100.' },
+        { kind: 'improved', text: 'Unedited projects automatically adopt published shared revisions in 0.2.101 with zero extra model requests while 0.2.99 and 0.2.100 keep reading the prior compatible cache.' },
+      ],
+      'zh-CN': [
+        { kind: 'new', text: '新增整场共享缓存干净修订机制：0.2.101 客户端刷新即可直接读取合并商品卡与重跑替换方案，不影响 0.2.99 / 0.2.100 旧端。' },
+        { kind: 'improved', text: '未手工改动的老工程升到 0.2.101 后打开或刷新即自动升级到最新修订版（零额外模型费用），0.2.99 / 0.2.100 仍继续读取旧兼容缓存。' },
+      ],
+      ja: [
+        { kind: 'new', text: '共有キャッシュ改訂機能を追加し、0.2.99 や 0.2.100 に影響を与えずに 0.2.101 で統合された商品カードや更新案をクリーンに再取得できるようにしました。' },
+        { kind: 'improved', text: '未編集の既存プロジェクトは 0.2.101 へ更新後、追加のモデル呼び出しなしで最新改訂版へ自動更新され、0.2.99 / 0.2.100 は従来の互換キャッシュを引き続き参照します。' },
+      ],
+      ko: [
+        { kind: 'new', text: '0.2.99 및 0.2.100에 영향을 주지 않으면서 0.2.101 클라이언트에서 병합된 상품 카드와 교체된 기획안을 깔끔하게 다시 불러올 수 있는 공유 캐시 개정 기능을 추가했습니다.' },
+        { kind: 'improved', text: '수정되지 않은 기존 프로젝트는 0.2.101에서 추가 모델 호출 없이 최신 개정판으로 자동 업그레이드되며, 0.2.99 / 0.2.100은 기존 호환 캐시를 그대로 유지합니다.' },
+      ],
+      es: [
+        { kind: 'new', text: 'Se añaden revisiones limpias de caché compartida para que los clientes 0.2.101 actualicen productos fusionados y planes reemplazados sin afectar a 0.2.99 ni 0.2.100.' },
+        { kind: 'improved', text: 'Los proyectos sin ediciones adoptan la revisión automáticamente en 0.2.101 sin nuevas solicitudes al modelo, mientras 0.2.99 y 0.2.100 siguen leyendo la caché compatible anterior.' },
+      ],
+    },
+  },
+  {
     version: '0.2.100', date: '2026-12-01', notes: {
       en: [
         { kind: 'fixed', text: 'Aligned speaker IDs per 20-minute ASR chunk so host segments are never dropped after chunk renumbering.' },

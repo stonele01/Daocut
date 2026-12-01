@@ -8,7 +8,7 @@ import { importSharedProductTranscript, productSourcePath, readProductTranscript
 
 const { values } = parseArgs({ options: {
   job: { type: 'string' }, media: { type: 'string' }, project: { type: 'string' },
-  'studio-home': { type: 'string' }, publish: { type: 'boolean' }, expansion: { type: 'boolean' }, 'all-products': { type: 'boolean' }, help: { type: 'boolean' },
+  'studio-home': { type: 'string' }, publish: { type: 'boolean' }, expansion: { type: 'boolean' }, revision: { type: 'boolean' }, 'all-products': { type: 'boolean' }, help: { type: 'boolean' },
 } });
 const json = async file => JSON.parse(await readFile(file, 'utf8'));
 async function optional(file) {
@@ -42,11 +42,11 @@ async function stageProject(job, root, source, cached, stage) {
 }
 async function main() {
   if (values.help) {
-    console.log('node scripts/publish-live-cache.mjs --job <跑批目录> --media <共享盘原片> [--project <底稿工程>] [--all-products | --expansion] [--publish --studio-home <已登录客户端的 StudioData>]');
+    console.log('node scripts/publish-live-cache.mjs --job <跑批目录> --media <共享盘原片> [--project <底稿工程>] [--all-products | --expansion | --revision] [--publish --studio-home <已登录客户端的 StudioData>]');
     return;
   }
   if (!values.job || !values.media) throw Error('请指定 --job 与 --media；--help 显示用法');
-  if (values['all-products'] && values.expansion) throw Error('首发全部商品和扩展已有缓存只能选一种');
+  if ([values['all-products'], values.expansion, values.revision].filter(Boolean).length > 1) throw Error('首发、扩展与修订入口只能选一种');
   const job = resolve(values.job), media = resolve(values.media);
   const reference = await optional(join(job, 'project-reference.json'));
   const root = resolve(values.project ?? reference?.root ?? join(job, 'project'));
@@ -65,7 +65,7 @@ async function main() {
   process.env.DAOCUT_SHARED_HOME = registry;
   if (!cached || cached.size !== (await stat(media)).size ||
       cached.sha256 !== await mediaContentHash(media, { identityKind: cached.identityKind })) throw Error('原片大小或内容指纹与底稿不符');
-  const selection = values.expansion || values['all-products'] ? null : await optional(join(job, 'latest-run-targets.json'));
+  const selection = values.expansion || values.revision || values['all-products'] ? null : await optional(join(job, 'latest-run-targets.json'));
   const productIds = selection ? selection.ids : [...new Set(data.intervals.filter(i => i.sourceId === source.id && !i.sharedLayoutHidden && !i.joinedScopeIds?.length).map(i => i.productId))];
   if (!Array.isArray(productIds) || !productIds.length) throw Error('交付商品清单缺失');
   const records = new Map();
@@ -89,7 +89,7 @@ async function main() {
   }
 }
 async function checkOrPublish({ job, media, source, cached, stage, input }) {
-  const payload = await buildScopedLiveCache(stage, input);
+  const payload = await buildScopedLiveCache(stage, { ...input, allowMergedProducts: values.revision === true });
   console.log(JSON.stringify({ checked: true, media, ...payload.coverage, candidates: payload.candidates.length }));
   if (!values.publish) return;
   if (!values['studio-home']) throw Error('发布需要 --studio-home 指向已登录的正式客户端');
@@ -102,11 +102,12 @@ async function checkOrPublish({ job, media, source, cached, stage, input }) {
     if (!response.ok) throw Error(`HTTP ${response.status} ${typeof result.error === 'string' ? result.error : path}`);
     return result;
   }
+  const minPatch = values.revision ? 101 : 94;
   const health = await api('/api/health');
   const [maj, min, pat] = String(health.version ?? '').split('.').map(Number);
   if (health.product !== 'daocut-studio' || !Number.isInteger(maj) || !Number.isInteger(min) || !Number.isInteger(pat)
-    || maj < 0 || (maj === 0 && (min < 2 || (min === 2 && pat < 94)))) {
-    throw Error(`请使用 0.2.94 及以上版本的 Daocut 客户端（当前 ${health.version ?? '未知'}）`);
+    || maj < 0 || (maj === 0 && (min < 2 || (min === 2 && pat < minPatch)))) {
+    throw Error(`请使用 0.2.${minPatch} 及以上版本的 Daocut 客户端（当前 ${health.version ?? '未知'}）`);
   }
   const sourceMoved = await realpath(media) !== await productSourcePath(stage, source.assetPath);
   const transcript = sourceMoved ? await readProductTranscript(stage, source) : null;
@@ -132,7 +133,7 @@ async function checkOrPublish({ job, media, source, cached, stage, input }) {
   }
   await writeFile(join(publicationRoot, '.film', 'scoped-live-publication-stage.json'), JSON.stringify({ version: 1 }));
   const { project } = await api('/api/projects', { path: publicationRoot, create: true });
-  const result = await api('/api/projects/' + encodeURIComponent(project.id) + '/product-workflow/publish-scoped-live-cache', { ...input, ...(values.expansion ? {expansion: true} : {}), confirmed: true });
+  const result = await api('/api/projects/' + encodeURIComponent(project.id) + '/product-workflow/publish-scoped-live-cache', { ...input, ...(values.expansion ? {expansion: true} : {}), ...(values.revision ? {revision: true} : {}), confirmed: true });
   console.log(JSON.stringify({ published: result.published, taskKey: result.taskKey, coverage: result.coverage, requestCount: result.requestCount, resultRoot: live.resultRoot }));
 }
 async function verifyMovedStage({ stage, source, library, transcript, payload, input }) {
@@ -148,7 +149,7 @@ async function verifyMovedStage({ stage, source, library, transcript, payload, i
         schema: 'verified-publication-copy-v1', sha256: createHash('sha256').update(JSON.stringify(data)).digest('hex'),
       });
     }
-    const verified = await buildScopedLiveCache(stage, input);
+    const verified = await buildScopedLiveCache(stage, { ...input, allowMergedProducts: values.revision === true });
     if (JSON.stringify(verified) !== JSON.stringify(payload)) throw Error('新目录副本复核所得的方案或话术与原缓存不一致，未发布');
   } finally {
     keys.forEach((key, index) => previous[index] === undefined ? delete process.env[key] : process.env[key] = previous[index]);
