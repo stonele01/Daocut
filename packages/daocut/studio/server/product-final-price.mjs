@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { healMainLectureSubjectAttribution } from './text-structure.mjs';
 
 const sharedHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -152,6 +153,46 @@ export function formatFinalPrice(amount) {
 const STRONG_CHANGE_RE = /(?:改价|改成|改了?(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|清货|清仓|破价|补贴|合共|立减)/u;
 const EXPLICIT_DEAL_IN_SCOPED_RE = /(?:今天.*?(?:只要|清货|清仓|到手)|改价|改成|改了?(?=\s*(?:\d|[零〇一二两三四五六七八九十百]))|合共.*?(?:\d|[一二三四五六七八九十]))/u;
 
+function cloneCandForHeal(c) {
+  return c?.details?.composition
+    ? {
+      ...c,
+      details: {
+        ...c.details,
+        composition: { ...c.details.composition },
+        ...(Array.isArray(c.details.review) ? { review: [...c.details.review] } : {}),
+      },
+    }
+    : c;
+}
+
+/**
+ * Project read-time subject healing per interval so confirmed intervals benefit while
+ * uncertain intervals strictly preserve their raw attribution.
+ */
+function healConfirmedProductCandidates(candidates, { productName = '', scopeStatus = 'confirmed', scopeStatusByIntervalId = null } = {}) {
+  if (!productName || !Array.isArray(candidates) || candidates.length < 4) return candidates;
+  const byInterval = new Map();
+  for (const cand of candidates) {
+    const key = cand?.intervalId ?? '__default__';
+    const list = byInterval.get(key) ?? [];
+    list.push(cand);
+    byInterval.set(key, list);
+  }
+  const healedByRef = new Map();
+  for (const [ivId, group] of byInterval) {
+    const ivStatus = scopeStatusByIntervalId instanceof Map
+      ? scopeStatusByIntervalId.get(ivId)
+      : (scopeStatusByIntervalId && typeof scopeStatusByIntervalId === 'object' ? scopeStatusByIntervalId[ivId] : undefined);
+    const effectiveStatus = ivStatus ?? scopeStatus;
+    if (effectiveStatus === 'uncertain' || group.length < 4) continue;
+    const cloned = group.map(cloneCandForHeal);
+    healMainLectureSubjectAttribution(cloned, { productName, scopeStatus: 'confirmed' });
+    group.forEach((orig, idx) => healedByRef.set(orig, cloned[idx]));
+  }
+  return candidates.map(c => healedByRef.get(c) ?? c);
+}
+
 /**
  * Resolve ONLY the single final deal price for one product.
  * Never mixes reference/comparison/future/superseded prices into the result.
@@ -161,12 +202,16 @@ export function resolveProductFinalPrice({
   candidates = [],
   auditPricesByCandidateId = null,
   scopedPlans = [],
+  productName = '',
+  scopeStatus = 'confirmed',
+  scopeStatusByIntervalId = null,
 } = {}) {
   const pending = reason => ({ status: 'pending', amount: null, display: '待核价', reason });
   try {
     if (!productId || !Array.isArray(candidates) || !candidates.length) return pending('no-candidates');
-    const own = candidates.filter(c => c && c.productId === productId && !c.archived);
+    let own = candidates.filter(c => c && c.productId === productId && !c.archived);
     if (!own.length) return pending('no-candidates');
+    own = healConfirmedProductCandidates(own, { productName, scopeStatus, scopeStatusByIntervalId });
 
     const auditDecisions = new Map();
     if (auditPricesByCandidateId instanceof Map) {
@@ -340,11 +385,18 @@ export async function computeProjectFinalPrices(root, analysis) {
     }
 
     for (const p of analysis.products) {
+      const allProductIntervals = [...(analysis.intervals ?? []), ...(analysis.scopes ?? [])].filter(i => i?.productId === p.id);
+      const pIntervals = (analysis.intervals ?? []).filter(i => i.productId === p.id && !i.sharedLayoutHidden && !i.joinedScopeIds?.length);
+      const scopeStatusByIntervalId = new Map(allProductIntervals.map(i => [i.id, i.scopeStatus ?? 'confirmed']));
+      const scopeStatus = (!pIntervals.length || pIntervals.some(i => i.scopeStatus !== 'uncertain')) ? 'confirmed' : 'uncertain';
       result[p.id] = resolveProductFinalPrice({
         productId: p.id,
         candidates: candidatesByProduct.get(p.id) ?? [],
         auditPricesByCandidateId: auditByProduct.get(p.id) ?? null,
         scopedPlans: scopedPlansByProduct.get(p.id) ?? [],
+        productName: p.name ?? '',
+        scopeStatus,
+        scopeStatusByIntervalId,
       });
     }
   } catch {
@@ -372,9 +424,21 @@ export function findPricedZeroPlanProducts(analysis, finalPrices, plansByProduct
       : (plansByProductId?.[p.id]?.length ?? 0);
     if (planCount > 0) continue;
     const fp = finalPrices?.[p.id];
-    const currentCands = (analysis.candidates ?? []).filter(c => c.productId === p.id
-      && !c.archived
-      && c.details?.composition?.price?.kind === 'current');
+    const allProductIntervals = [...(analysis.intervals ?? []), ...(analysis.scopes ?? [])].filter(i => i?.productId === p.id);
+    const pIntervals = (analysis.intervals ?? []).filter(i => i.productId === p.id && !i.sharedLayoutHidden && !i.joinedScopeIds?.length);
+    const scopeStatusByIntervalId = new Map(allProductIntervals.map(i => [i.id, i.scopeStatus ?? 'confirmed']));
+    const scopeStatus = (!pIntervals.length || pIntervals.some(i => i.scopeStatus !== 'uncertain')) ? 'confirmed' : 'uncertain';
+    const rawOwnCands = (analysis.candidates ?? []).filter(c => c.productId === p.id && !c.archived);
+    const ownCands = healConfirmedProductCandidates(rawOwnCands, {
+      productName: p.name ?? '',
+      scopeStatus,
+      scopeStatusByIntervalId,
+    });
+    const currentCands = ownCands.filter(c =>
+      c.details?.composition?.price?.kind === 'current'
+      && c.details?.composition?.subject?.kind !== 'other'
+      && c.details?.composition?.subject?.kind !== 'unknown',
+    );
     if (fp?.status === 'priced' || currentCands.length > 0) {
       flagged.push({
         productId: p.id,

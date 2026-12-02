@@ -44,15 +44,32 @@ export function inspectAiCuratedInput(engineInput) {
     if (scopeDur > 0 && ((item.startMs - scope.startMs) / scopeDur >= 0.78) && !isPriceComp && !(item.review.emotionHook || detectEmotionHook(item.text).isEmotionHook)) s -= 90;
     return s;
   };
+  const hasTerminalPunct = text => /[。！？!?]$/u.test(String(text ?? '').trim());
+  const isFragmentaryLead = (text, dur) => dur < 2000 && /^(?:你以前|它|这|那|但是|而且|所以)/u.test(String(text ?? '').trim());
+  const compareOpeningTieBreak = (candidateItem, existingItem) => {
+    const aDur = Math.max(0, candidateItem.endMs - candidateItem.startMs);
+    const bDur = Math.max(0, existingItem.endMs - existingItem.startMs);
+    const aPunct = hasTerminalPunct(candidateItem.text) ? 1 : 0;
+    const bPunct = hasTerminalPunct(existingItem.text) ? 1 : 0;
+    if (aPunct !== bPunct) return aPunct - bPunct;
+    const aFrag = isFragmentaryLead(candidateItem.text, aDur) ? 1 : 0;
+    const bFrag = isFragmentaryLead(existingItem.text, bDur) ? 1 : 0;
+    if (aFrag !== bFrag) return bFrag - aFrag;
+    const aSweet = (aDur >= 2000 && aDur <= 6500) ? 1 : 0;
+    const bSweet = (bDur >= 2000 && bDur <= 6500) ? 1 : 0;
+    if (aSweet !== bSweet) return aSweet - bSweet;
+    if (aSweet && bSweet) return Math.abs(bDur - 4000) - Math.abs(aDur - 4000);
+    return bDur - aDur;
+  };
   // Analysis compares similar expressions. Equal group keys across windows keep
-  // the highest-scoring hook (or shorter expression when scores tie); all other units remain available as body.
+  // the highest-scoring hook (or fuller sweet-spot expression when scores tie); all other units remain available as body.
   const groups = new Map();
   for (const item of selected) {
     const group = item.review.opening.group.trim(), old = groups.get(group);
     if (!old) { groups.set(group, item); continue; }
     if (engineInput.editorGradeRules) {
       const diff = score(item) - score(old);
-      if (diff > 0 || (diff === 0 && (item.endMs - item.startMs) < (old.endMs - old.startMs))) groups.set(group, item);
+      if (diff > 0 || (diff === 0 && compareOpeningTieBreak(item, old) > 0)) groups.set(group, item);
     } else if ((item.endMs - item.startMs) < (old.endMs - old.startMs)) {
       groups.set(group, item);
     }

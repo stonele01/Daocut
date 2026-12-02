@@ -17,6 +17,35 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.104', date: '2026-12-03', notes: {
+      en: [
+        { kind: 'fixed', text: 'Fixed Space playback resetting to 00:00 after scrubbing the source preview timeline out of a preview clip range or while metadata loads.' },
+        { kind: 'new', text: 'Added independent collapse/expand controls for both bottom timelines plus a one-click floating pill to minimize and restore them cleanly.' },
+        { kind: 'improved', text: 'Improved live discovery product continuity merging, short spoken price recognition, emotion hook selection, and deterministic shared-cache replay.' },
+      ],
+      'zh-CN': [
+        { kind: 'fixed', text: '修复点击片断预览后再拖动原片时间条、按空格播放时跳回 00:00 的问题。' },
+        { kind: 'new', text: '底部「直播原片 · 完整来源」与「成片时间轴」支持各自独立收起/展开，并支持一键收起为显眼悬浮球快速还原。' },
+        { kind: 'improved', text: '优化整场拆品同品连续合并、短口播报价识别、情绪钩子入选及全品共享缓存确定性读取。' },
+      ],
+      ja: [
+        { kind: 'fixed', text: '区間プレビュー後にソースタイムラインをドラッグしてからスペース再生した際、00:00 へ戻る不具合を修正しました。' },
+        { kind: 'new', text: '下部「ライブ元映像」と「編集タイムライン」の個別折りたたみ・展開、およびワンクリックのフローティングピル最小化に対応しました。' },
+        { kind: 'improved', text: '商品区間の連続結合、短い口頭価格の認識、感情フック採用、共有キャッシュの決定的再生を強化しました。' },
+      ],
+      ko: [
+        { kind: 'fixed', text: '구간 미리보기 후 소스 타임라인을 드래그하고 스페이스바를 누를 때 00:00으로 초기화되던 문제를 수정했습니다.' },
+        { kind: 'new', text: '하단 원본 타임라인과 완성 타임라인의 개별 접기/펼치기 및 원클릭 플로팅 알약 최소화 기능을 추가했습니다.' },
+        { kind: 'improved', text: '연속 동일 상품 구간 병합, 짧은 구두 가격 인식, 감정 훅 선별 및 공유 캐시 결정적 복원을 개선했습니다.' },
+      ],
+      es: [
+        { kind: 'fixed', text: 'Se corrigió el salto a 00:00 al pulsar Espacio tras arrastrar la barra de tiempo desde una vista previa de rango.' },
+        { kind: 'new', text: 'Se añade plegado y despliegue independiente para ambas líneas de tiempo inferiores y minimización en una píldora flotante.' },
+        { kind: 'improved', text: 'Mejoras en la fusión de continuidad de productos, detección de precios hablados cortos, ganchos emocionales y lectura determinista de caché compartida.' },
+      ],
+    },
+  },
+  {
     version: '0.2.103', date: '2026-12-03', notes: {
       en: [
         { kind: 'new', text: 'Added 235-minute single-segment Doubao ASR 2.0 transcription via Volcengine TOS temporary presigned direct upload, with admin TOS configuration and safe query-only resume.' },

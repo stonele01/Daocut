@@ -192,14 +192,17 @@ export function createAiPricedRequest(input, options = {}) {
       };
     }
     if (Object.keys(siblingExclusion).length) body.siblingExclusion = siblingExclusion;
-    if (Array.isArray(body.previous) && body.previous.length > 0) {
+    const allPrevious = Array.isArray(options.previous) && options.previous.length
+      ? options.previous
+      : (Array.isArray(body.previous) ? body.previous : []);
+    if (allPrevious.length > 0) {
       const priorPrices = options.previousPrices instanceof Map
         ? options.previousPrices
         : Array.isArray(options.previousPrices) && options.previousPrices.length
           ? new Map(options.previousPrices.filter(p => p && typeof p.id === 'string').map(p => [p.id, p]))
           : null;
       const rot = buildGlobalMaterialRotation({
-        previousSequences: body.previous,
+        previousSequences: allPrevious,
         eligibleItems,
         candidatesById: candidates,
         prices: priorPrices,
@@ -307,6 +310,20 @@ export function isEligibleNoPriceSeedingLecture(engineInput, decisions, eligible
     return kind === 'current' || kind === 'future';
   });
   if (hasRawCurrentOrFuture) return false;
+  const hasUnmarkedLiveDealPrice = (engineInput.candidates ?? []).some(c => {
+    if (!c) return false;
+    const comp = c?.details?.composition;
+    if (comp?.subject?.kind === 'other' || comp?.speakerRole === 'offscreen_assistant') return false;
+    const text = String(c.text ?? '').trim();
+    return Boolean(
+      text
+      && hasNumericPriceDigit(text)
+      && PROMOTE_LAUNCH_RE.test(text)
+      && !PROMOTE_ANCHOR_RE.test(text)
+      && !PROMOTE_FUTURE_RE.test(text),
+    );
+  });
+  if (hasUnmarkedLiveDealPrice) return false;
   const scopeDur = Number.isFinite(engineInput.scope?.startMs) && Number.isFinite(engineInput.scope?.endMs)
     ? Math.max(0, engineInput.scope.endMs - engineInput.scope.startMs)
     : 0;

@@ -12,7 +12,7 @@ import { validateProductVisualReview, visualReviewCandidatesHash } from './produ
 import { analyzeAudioSpeakers } from './audio-speaker-anchor.mjs';
 import { applyVisualPayoffExtensions, extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
 import { analyzeSpeakers, isVerifiedPhysicalCut } from './speech-granularity.mjs';
-import { analyzeTextStructure, combineTextStructureWindows, DEFAULT_TEXT_WINDOW_CONCURRENCY, healMainLectureSubjectAttribution, recoverDeepSeekTextResponse, runTextStructureWindowsConcurrently, runWithRateLimitBackoff, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V6_TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
+import { analyzeTextStructure, combineTextStructureWindows, DEFAULT_TEXT_WINDOW_CONCURRENCY, recoverDeepSeekTextResponse, runTextStructureWindowsConcurrently, runWithRateLimitBackoff, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V6_TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
 const idle = () => ({ transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } });
 const file = (root, id) => join(root, '.film', 'live-analysis', `${createHash('sha256').update(id).digest('hex')}.json`);
@@ -590,12 +590,6 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             },
           });
           const output = combineTextStructureWindows({ outputs, sourceId: id, intervalId, cues: acousticCues, version: structureVersion });
-          const targetProduct = current.products.find(item => item.id === productId);
-          healMainLectureSubjectAttribution(output.candidates, {
-            productName: targetProduct?.name ?? '',
-            cues: acousticCues,
-            scopeStatus: selected.scopeStatus ?? 'confirmed',
-          });
           const visionFn = typeof visualReview?.visionClient === 'function' ? visualReview.visionClient : undefined;
           const lightVisual = await extractLightweightVisualTags(root, source, output.candidates, {
             ...(visionFn ? { visionClient: visionFn } : {}),
@@ -635,7 +629,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             return data;
           }, probeSource);
           attempt.status = 'complete'; attempt.completedAt = new Date().toISOString();
-          state.analysis = { ...(output.schema ? { schema: output.schema } : {}), ...(output.partialRecovery ? { partialRecovery: true } : {}), ...(lightVisual?.status === 'complete' ? { lightVisualTags: lightVisual } : {}), ...(checkedMedia ? { mediaReview: checkedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(checkedVisual ? { visualReview: checkedVisual } : {}), status: 'complete', confirmationId, sourceFingerprint: fingerprint, transcriptHash: transcriptDigest, cacheIdentity, currentRunId: runId, attemptId: attempt.id, progress: progress(), intervalId, productId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, coverage: output.coverage, issues: output.issues, candidateCount: output.candidates.length, omittedBoundaryWords };
+          state.analysis = { writeTimeHealApplied: false, ...(output.schema ? { schema: output.schema } : {}), ...(output.partialRecovery ? { partialRecovery: true } : {}), ...(lightVisual?.status === 'complete' ? { lightVisualTags: lightVisual } : {}), ...(checkedMedia ? { mediaReview: checkedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(checkedVisual ? { visualReview: checkedVisual } : {}), status: 'complete', confirmationId, sourceFingerprint: fingerprint, transcriptHash: transcriptDigest, cacheIdentity, currentRunId: runId, attemptId: attempt.id, progress: progress(), intervalId, productId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, coverage: output.coverage, issues: output.issues, candidateCount: output.candidates.length, omittedBoundaryWords };
           if (!draftKey) state.results[cacheIdentity] = state.analysis;
         }
       } catch (error) {
@@ -891,7 +885,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const candidates = withSavedVisualPayoff(merged.candidates, attempt.visualPayoffCandidates).map(candidate => ({ cueRange: candidate.cueRange, tags: candidate.tags, details: candidate.details }));
       const media = saved.mediaReview && validateProductMediaReview(saved.mediaReview, { startMs: saved.rangeStartMs, endMs: saved.rangeEndMs });
       const visual = saved.visualReview && validateProductVisualReview(saved.visualReview, { startMs: saved.rangeStartMs, endMs: saved.rangeEndMs });
-      return { ...(draftKey ? { originalRunId: attempt.id } : {}), ...(merged.schema ? { schema: merged.schema } : {}), ...(media ? { mediaReview: media } : {}), ...(visual ? { visualReview: visual } : {}), candidates, issues: saved.issues ?? [], version: structureVersion };
+      return { ...(draftKey ? { originalRunId: attempt.id } : {}), ...(saved.writeTimeHealApplied === false ? { writeTimeHealApplied: false } : {}), ...(merged.schema ? { schema: merged.schema } : {}), ...(media ? { mediaReview: media } : {}), ...(visual ? { visualReview: visual } : {}), candidates, issues: saved.issues ?? [], version: structureVersion };
     },
     activateSharedDraft: async (root, sourceId, scope, draftKey, sharedRef, previousSnapshot) => {
       const { source, analysis } = await sourceFor(root, sourceId), state = await load(root, sourceId);
@@ -963,7 +957,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
         return data;
       }, probeSource);
       const fingerprint = await sourceFingerprint(root, source), digest = transcriptHash(transcript), cacheIdentity = await inputIdentity(root, source, { ...scope, id: scope.intervalId }, transcript, await modelIdentityHash());
-      const saved = { ...(output.schema ? { schema: output.schema } : {}), ...(importedMedia ? { mediaReview: importedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(importedVisual ? { visualReview: importedVisual } : {}), status: 'complete', currentRunId: runId, intervalId: scope.intervalId, productId: scope.productId, sourceFingerprint: fingerprint, transcriptHash: digest, cacheIdentity, rangeStartMs: scope.startMs, rangeEndMs: scope.endMs, candidateCount: output.candidates.length, coverage: output.coverage, issues: output.issues, sharedRef, sharedSignature: hash({ fingerprint, transcript: digest, intervalId: scope.intervalId, productId: scope.productId, startMs: scope.startMs, endMs: scope.endMs }) };
+      const saved = { ...(payload?.writeTimeHealApplied === false ? { writeTimeHealApplied: false } : {}), ...(output.schema ? { schema: output.schema } : {}), ...(importedMedia ? { mediaReview: importedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(importedVisual ? { visualReview: importedVisual } : {}), status: 'complete', currentRunId: runId, intervalId: scope.intervalId, productId: scope.productId, sourceFingerprint: fingerprint, transcriptHash: digest, cacheIdentity, rangeStartMs: scope.startMs, rangeEndMs: scope.endMs, candidateCount: output.candidates.length, coverage: output.coverage, issues: output.issues, sharedRef, sharedSignature: hash({ fingerprint, transcript: digest, intervalId: scope.intervalId, productId: scope.productId, startMs: scope.startMs, endMs: scope.endMs }) };
       state.analyses[scope.intervalId] = saved; state.analysis = saved; if (cacheIdentity) state.results[cacheIdentity] = saved;
       await save(root, sourceId, state); return importedView(committed.analysis);
     },

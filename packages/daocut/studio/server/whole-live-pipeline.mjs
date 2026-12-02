@@ -375,12 +375,16 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
         }
       }
       await updateProgress(root, s => {
+        const skippedIssue = current.issues?.find(i => i.code === 'ALL_INTERVALS_PARTIAL_SKIPPED');
+        const planCount = current.plans?.length ?? 0;
+        const primaryErr = current.status !== 'complete' && current.issues?.length
+          ? ([...current.issues].reverse().find(i => i.code === 'AI_STRUCTURE_FAILED') ?? current.issues[0]).message
+          : (planCount === 0 && skippedIssue ? skippedIssue.message : undefined);
         s.products[product.id].compose = {
-          status: current.status === 'complete' || (current.plans?.length ?? 0) > 0 ? 'complete' : 'failed',
-          planCount: current.plans?.length ?? 0,
-          ...(current.status !== 'complete' && current.issues?.length
-            ? { error: ([...current.issues].reverse().find(i => i.code === 'AI_STRUCTURE_FAILED') ?? current.issues[0]).message }
-            : {}),
+          status: current.status === 'complete' || planCount > 0 ? 'complete' : 'failed',
+          planCount,
+          ...(skippedIssue ? { skippedWarning: skippedIssue.message } : {}),
+          ...(primaryErr ? { error: primaryErr } : {}),
         };
       });
     } catch (error) {

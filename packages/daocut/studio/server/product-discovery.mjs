@@ -74,13 +74,76 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
   const known = new Map();
   const knownByName = new Map();
   const skippedChatBridges = new Set();
-  // A short acknowledgement omitted at a transport boundary is not a product
+  // A short acknowledgement or brief pause omitted at a transport boundary is not a product
   // change. Never bridge substantive text, a long silence or an assigned range.
   const continuous = (last, first) => {
     if (first <= last) return true;
+    if (first === last + 1) return cues[first].startMs - cues[last].endMs <= 5000;
     const gap = cues.slice(last + 1, first);
     return first - last <= 4 && cues[first].startMs - cues[last].endMs <= 2000
       && gap.every(cue => /^(?:嗯+|啊+|哦+|呃+|对|对的|是|是的|好的|好|没错)[。！!，,？?\s]*$/u.test(cue.text.trim()));
+  };
+  const parseDiscNum = raw => {
+    const s = String(raw ?? '').trim();
+    if (!s) return null;
+    if (/^\d+(?:\.\d{1,2})?$/.test(s)) return Number(s);
+    const map = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+    const clean = s.replace(/(?:块钱?|元)$/u, '').trim();
+    if (!clean) return null;
+    if (/^\d+(?:\.\d{1,2})?$/.test(clean)) return Number(clean);
+    if (/^[一二两三四五六七八九]?十[一二三四五六七八九]?$/u.test(clean)) {
+      const [t, u] = clean.split('十');
+      return (t ? map[t] : 1) * 10 + (u ? map[u] : 0);
+    }
+    if (/^[一二两三四五六七八九]百/u.test(clean)) {
+      const idx = clean.indexOf('百');
+      const h = map[clean.slice(0, idx)] ?? 0;
+      const rawRest = clean.slice(idx + 1);
+      const hasLeadingZero = /^[零〇]/u.test(rawRest);
+      const rest = rawRest.replace(/^[零〇]+/u, '');
+      if (!rest) return h * 100;
+      if (rest.length === 1 && map[rest] !== undefined) {
+        return h * 100 + (hasLeadingZero ? map[rest] : map[rest] * 10);
+      }
+      const sub = parseDiscNum(rest);
+      return sub !== null ? h * 100 + sub : null;
+    }
+    if ([...clean].every(ch => map[ch] !== undefined)) return Number([...clean].map(ch => map[ch]).join(''));
+    return null;
+  };
+  const extractRangeDealPrices = (firstCue, lastCue) => {
+    const out = [];
+    const anchorRe = /(?:以前买|平时|原价|专柜|商场|市场价|别人|人家|外面|外边|同行|单独(?:一个|一条|卖)|如果我不实在|卖\d+行吗)/u;
+    const nonMainItemRe = /(?:报错|减\s*(?:\d|[一二两三四五六七八九十])|补\s*(?:\d|[一二两三四五六七八九十])|腰带|赠品|送的|现金券|优惠券|小礼品|行吗)/u;
+    const launchRe = /(?:改价?|改成|改到|直接改|抖音|只要|到手|补贴|破价|清货|清仓|我卖|定价|卖你|收你|上链接|(?:\d+(?:\.\d{1,2})?|[一二两三四五六七八九]?十[一二三四五六七八九]?)(?:块钱?|元|块[零一二三四五六七八九\d]?)?\s*上|(?!一二三|三二一)[一二三四五六七八九][零〇一二三四五六七八九]{2}(?![十百\d])(?:块钱?|元)?)/u;
+    for (let i = Math.max(0, firstCue); i <= Math.min(cues.length - 1, lastCue); i++) {
+      for (const rawClause of String(cues[i]?.text ?? '').split(/[，,。！？!?；;]+/u)) {
+        const clause = rawClause.trim();
+        if (!clause || nonMainItemRe.test(clause)) continue;
+        if (anchorRe.test(clause) && !/(?:改价?|改成|改到|直接改|今天只要|到手|补贴|破价)/u.test(clause)) continue;
+        const cleaned = clause
+          .replace(/(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百]+)\s*(?:单|件|条|袋|包|瓶|盒|套|双|个|人|公分|厘米|毫米|cm|mm|米|码|斤|公斤|kg|克|g|毫升|ml|%|折|号链接|号|天|年|倍)/giu, ' ')
+          .replace(/\b(?:321|123)\b|(?:三[、，,\s]*二[、，,\s]*一|一[、，,\s]*二[、，,\s]*三)/gu, ' ');
+        if (!launchRe.test(cleaned)) continue;
+        for (const m of cleaned.matchAll(/(?:\d+(?:\.\d{1,2})?|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九]百[零〇一二两三四五六七八九十]{0,4}|(?!一二三|三二一)[一二三四五六七八九][零〇一二三四五六七八九]{2}(?![十百\d]))(?:\s*(?:块钱?|元))?/gu)) {
+          const val = parseDiscNum(m[0]);
+          if (val !== null && val > 0 && val < 50000) out.push(val);
+        }
+      }
+    }
+    return out;
+  };
+  const hasConflictingBoundaryStyleOrPrice = (oldRange, nextRange, prevVariant = '', nextVariant = '') => {
+    const pv = String(prevVariant ?? ''), nv = String(nextVariant ?? '');
+    if ((/长款/u.test(pv) && /短款/u.test(nv)) || (/短款/u.test(pv) && /长款/u.test(nv))) return true;
+    if ((/单里/u.test(pv) && /加绒/u.test(nv) && !/单里/u.test(nv)) || (/加绒/u.test(pv) && !/单里/u.test(pv) && /单里/u.test(nv))) return true;
+    if ((/阔腿/u.test(pv) && /刺绣/u.test(nv)) || (/刺绣/u.test(pv) && /阔腿/u.test(nv))) return true;
+    if (!oldRange || !nextRange) return false;
+    const oldPrices = extractRangeDealPrices(oldRange.firstCue, oldRange.lastCue);
+    const nextPrices = extractRangeDealPrices(nextRange.firstCue, nextRange.lastCue);
+    if (!oldPrices.length || !nextPrices.length) return false;
+    const pOld = oldPrices.at(-1), pNext = nextPrices.at(-1);
+    return Math.max(pOld, pNext) / Math.min(pOld, pNext) > 1.3;
   };
   const switchProduct = { test(value) {
     const pattern = /过品|过款|换品|(?:切换|换)(?:到)?(?:下(?:一个|一款|一件)|另(?:一个|一款|一件)|一(?:个|款|件)|款|商品|产品)|下(?:一个|一款|一件)|接下来(?:看|讲|介绍)|开始介绍另一/gu;
@@ -98,8 +161,16 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
   // A transition may mean a product switch, not just chat. Only bridge an
   // explicitly described conversational interruption; other transitions stay separate.
   const chatTransition = range => range.kind === 'transition'
-    && /闲聊|聊天|感谢|互动|寒暄|杂谈|日常|运费|行李箱|快递/u.test(range.reason)
-    && !/换品|换款|切换|转入|返场|结束.*讲解|讲解.*结束/u.test(range.reason);
+    && (
+      /闲聊|聊天|感谢|互动|寒暄|杂谈|日常|运费|行李箱|快递/u.test(range.reason)
+      || ((range.lastCue - range.firstCue) <= 15
+        && Number.isInteger(range.firstCue) && Number.isInteger(range.lastCue)
+        && cues[range.firstCue] && cues[range.lastCue]
+        && (cues[range.lastCue].endMs - cues[range.firstCue].startMs) <= 25_000
+        && /计数|拿货|衔接|互动|停顿|稍等|未展开/u.test(range.reason)
+        && !cues.slice(range.firstCue, range.lastCue + 1).some(cue => switchProduct.test(cue.text)))
+    )
+    && !/换品|换款|切换|转入|返场|结束.*讲解|讲解.*结束|下一个|下一款/u.test(range.reason);
   const chatGap = (last, first) => {
     const gap = cues.slice(last + 1, first);
     const acknowledgement = /^(?:嗯+|啊+|哦+|呃+|对|对的|是|是的|好的|好|没错)[。！!，,？?\s]*$/u;
@@ -157,6 +228,7 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
             && text(item.variant) && norm(previous.variant) === norm(item.variant) && old.lastCue === windows[w - 1].coreLast
             && next.firstCue === window.coreFirst && continuesColourDemo(old, next)))
           && next.firstCue <= window.coreFirst && next.lastCue >= window.coreFirst && continuous(old.lastCue, next.firstCue)
+          && !hasConflictingBoundaryStyleOrPrice(old, next, products.find(p => p.id === old.productId)?.variant, item.variant)
           && !cues.slice(Math.min(old.lastCue, next.firstCue), Math.max(old.lastCue, next.firstCue) + 1).some(cue => switchProduct.test(cue.text))
           && ![...unassigned, ...result.ranges.filter(other => other !== next)].some(other => other.kind !== 'lecture' && !chatTransition(other) && other.firstCue <= Math.max(old.lastCue, next.firstCue) && other.lastCue >= Math.min(old.lastCue, next.firstCue))
           && !result.ranges.some(other => other !== next && other.kind === 'lecture' && other.key !== next.key && other.firstCue <= window.coreFirst && other.lastCue >= window.coreFirst)));
@@ -200,6 +272,7 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
           && continuous(old.lastCue, windows[w - 1].coreLast + 1)
           && result.ranges.some(next => next.key === item.key && next.kind === 'lecture' && next.scopeStatus === 'confirmed'
             && continuous(old.lastCue, next.firstCue) && next.lastCue >= window.coreFirst
+            && !hasConflictingBoundaryStyleOrPrice(old, next, previous.variant, item.variant)
             && !switchProduct.test(`${cues[old.lastCue].text} ${cues[next.firstCue].text}`)
             && ![...unassigned, ...result.ranges.filter(other => other !== next)].some(other => other.firstCue > old.lastCue && other.firstCue < next.firstCue)));
       // Compare the same measurement, not an unlabelled bag of numbers: an
@@ -235,10 +308,31 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
       const chatContinuation = previous && compatibleVariant && item.key === previous.key && sameNameFamily
         && ranges.some(old => old.productId === previous.id && old.scopeStatus === 'confirmed' && old.windowIndices.at(-1) === w - 1
           && result.ranges.some(next => next.key === item.key && next.kind === 'lecture' && next.scopeStatus === 'confirmed' && next.lastCue >= window.coreFirst && chatGap(old.lastCue, next.firstCue)
+            && !hasConflictingBoundaryStyleOrPrice(old, next, previous.variant, item.variant)
             && !ranges.some(other => other.productId !== old.productId && other.firstCue < next.firstCue && other.lastCue > old.lastCue)
             && !result.ranges.some(other => other !== next && other.kind === 'lecture' && other.key !== item.key && other.firstCue < next.firstCue && other.lastCue > old.lastCue)
             && !switchProduct.test(`${cues[old.lastCue].text} ${cues[next.firstCue].text}`)
             && ![...unassigned, ...result.ranges].some(other => other.kind !== 'lecture' && !chatTransition(other) && other.firstCue < next.firstCue && other.lastCue > old.lastCue)));
+      const continuesUncertainSeam = Boolean(
+        w > 0
+        && previous
+        && compatibleVariant
+        && item.key === previous.key
+        && normProductName(previous.name) === normProductName(item.name)
+        && ranges.some(old => old.productId === previous.id
+          && old.scopeStatus === 'confirmed'
+          && old.windowIndices.at(-1) === w - 1
+          && continuous(old.lastCue, windows[w - 1].coreLast + 1)
+          && result.ranges.some(next => next.key === item.key && next.kind === 'lecture' && next.scopeStatus === 'uncertain'
+            && next.firstCue <= window.coreFirst && next.lastCue >= window.coreFirst
+            && continuous(old.lastCue, next.firstCue)
+            && !hasConflictingBoundaryStyleOrPrice(old, next, previous.variant, item.variant)
+            && !cues.slice(Math.max(old.firstCue, old.lastCue - 2), old.lastCue + 1).some(cue => /(?:删了|下链接|改到9999|售罄|卖完了|过款)/u.test(cue.text))
+            && !cues.slice(next.firstCue, Math.min(next.lastCue, next.firstCue + 2) + 1).some(cue => /(?:再来一个|下一款|另一款|换一个|换款)/u.test(cue.text))
+            && !cues.slice(Math.min(old.lastCue, next.firstCue), Math.max(old.lastCue, next.firstCue) + 1).some(cue => switchProduct.test(cue.text))
+            && ![...unassigned, ...result.ranges.filter(other => other !== next)].some(other => other.kind !== 'lecture' && !chatTransition(other) && other.firstCue <= Math.max(old.lastCue, next.firstCue) && other.lastCue >= Math.min(old.lastCue, next.firstCue))
+            && !result.ranges.some(other => other !== next && other.kind === 'lecture' && other.key !== next.key && other.firstCue <= window.coreFirst && other.lastCue >= window.coreFirst))),
+      );
       const ambiguousBoundary = adjacentLecture && !continuation && norm(previous.name) === norm(item.name) && norm(previous.variant) !== norm(item.variant);
       if (ambiguousBoundary) {
         const warning = '相邻窗口可能是同一次商品讲解，但规格描述不同；请核对后连接，已有分析将按原范围保留';
@@ -296,8 +390,18 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
           });
         }
       }
-      const merge = boundaryPrevious || continuation || chatContinuation || trailingChatContinuation || overlapContinuation || sameLiveProduct || sameKeyNamedSpecReturn || (previous && !item.nameUncertain && !previous.nameUncertain && !item.identityUncertain && !previous.identityUncertain && normProductVariant(previous.variant, previous.name) === normProductVariant(item.variant, item.name) && (sameName || explicit));
+      const adjacentBoundaryConflict = Boolean(
+        w > 0 && previous && ranges.some(old => old.productId === previous.id && old.windowIndices.at(-1) === w - 1
+          && result.ranges.some(next => next.key === item.key && next.kind === 'lecture'
+            && next.firstCue >= old.lastCue && next.firstCue - old.lastCue <= 30
+            && hasConflictingBoundaryStyleOrPrice(old, next, previous.variant, item.variant))),
+      );
+      const merge = !adjacentBoundaryConflict && (boundaryPrevious || continuation || chatContinuation || continuesUncertainSeam || trailingChatContinuation || overlapContinuation || sameLiveProduct || sameKeyNamedSpecReturn || (previous && !item.nameUncertain && !previous.nameUncertain && !item.identityUncertain && !previous.identityUncertain && normProductVariant(previous.variant, previous.name) === normProductVariant(item.variant, item.name) && (sameName || explicit)));
       if (merge) {
+        if (continuesUncertainSeam) {
+          const warning = '跨窗口续讲存在局部不确定片段，已同卡合并并保留独立区间供校验';
+          if (!previous.review.includes(warning)) previous.review.push(warning);
+        }
         if (boundaryPrevious && (norm(previous.name) !== norm(item.name) || normProductVariant(previous.variant, previous.name) !== normProductVariant(item.variant, item.name))) {
           previous.identityUncertain = true;
           const warning = '跨批次连续讲解未发现实际换品信号，保留同一讲解；名称或规格差异待核对';

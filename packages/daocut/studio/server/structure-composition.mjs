@@ -645,14 +645,16 @@ export function extractUnorderedBodyIds(sequence, { eligibleById, prices = null,
   const slice = stripHook ? sequence.slice(1) : sequence.slice();
   const seen = new Set();
   const out = [];
-  for (const id of slice) {
+  for (let idx = 0; idx < slice.length; idx++) {
+    const id = slice[idx];
     if (!id || seen.has(id) || requiresBound.has(id)) continue;
     const item = eligibleById?.get(id);
     const roles = item?.review?.roles ?? [];
     if (!roles.length) continue;
     const hasBodyRole = roles.some(r => BODY_CONTENT_ROLES.has(r));
-    const isPriceOrPurchase = roles.includes('price') || roles.includes('purchase') || (prices instanceof Map && prices.has(id));
-    if (isPriceOrPurchase && !hasBodyRole) continue;
+    if (idx === slice.length - 1 && roles.includes('purchase')) continue;
+    const isPriceOfferOrPurchase = roles.includes('price') || roles.includes('offer') || roles.includes('purchase') || (prices instanceof Map && prices.has(id));
+    if (isPriceOfferOrPurchase && !hasBodyRole) continue;
     seen.add(id);
     out.push(id);
   }

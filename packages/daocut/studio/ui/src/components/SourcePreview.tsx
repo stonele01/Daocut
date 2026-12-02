@@ -23,6 +23,12 @@ import { PANE_BTN, PANE_ICON } from './dock-pane-bar';
 import { Tooltip } from './Tooltip';
 import { ViewerBar } from './ViewerBar';
 import { playbackDiagnostic, playbackFailureText, type SourcePlaybackDiagnostic } from '@/lib/source-playback';
+import {
+  isClipProxyUrl,
+  resolveSrcTransitionReconnect,
+  shouldAutoPlayMedia,
+  shouldRestartFromStart,
+} from '@/lib/source-preview-playback';
 
 /** A file's in and out marks (its own seconds), kept while Studio is open: back on a file, its marks are there. */
 type Marks = { in: number | null; out: number | null };
@@ -228,6 +234,10 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
   const preparedSeek = React.useRef<string | null>(null);
   const appliedSeek = React.useRef<string | null>(null);
   const cancelledSeek = React.useRef<string | null>(null);
+  const pendingSeekSeconds = React.useRef<number | null>(null);
+  const interacted = React.useRef(false);
+  const timeRef = React.useRef(time);
+  timeRef.current = time;
   const seekRangeKey = React.useRef<string | null>(null);
   const [previewRange, setPreviewRange] = React.useState<NonNullable<NonNullable<SourcePreviewProps['seekRequest']>['range']> | null>(null);
   const previewRangeRef = React.useRef(previewRange);
@@ -241,15 +251,24 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
   const src = clipRequested ? (() => { const url = new URL(sourceUrl, window.location.href); url.searchParams.set('film-clip', `${clipRequested.startMs / 1000},${clipRequested.endMs / 1000}`); return url.href; })() : sourceUrl;
   const loadedSource = React.useRef(src);
   React.useLayoutEffect(() => {
-    if (loadedSource.current === src) return;
+    const prevSrc = loadedSource.current;
+    if (prevSrc === src) return;
     loadedSource.current = src;
     const key = seekRequest && JSON.stringify([file.path, sourceId, seekRequest.requestId]);
-    const sameCommand = key && preparedSeek.current === key && (appliedSeek.current === key || cancelledSeek.current === key);
+    const sameCommand = Boolean(key && preparedSeek.current === key && (appliedSeek.current === key || cancelledSeek.current === key));
+    const hasNewSeek = Boolean(key && preparedSeek.current !== key && seekRequest?.sourceId === (sourceId ?? file.path));
     if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
     reconnectTimer.current = null;
-    reconnect.current = sameCommand && clipRequested ? {
-      time: Math.max(clipRequested.startMs / 1000, Math.min(time, clipRequested.endMs / 1000)), resume: desiredPlaying.current,
-    } : null;
+    reconnect.current = resolveSrcTransitionReconnect({
+      prevSrc,
+      nextSrc: src,
+      nextClipRange: clipRequested,
+      preserveTimeSec: scrubTarget.current ?? timeRef.current,
+      desiredPlaying: hasNewSeek ? Boolean(seekRequest?.play) : desiredPlaying.current,
+      isSameSeekCommand: sameCommand,
+      pendingSeekTimeSec: hasNewSeek ? (seekRequest?.timeMs ?? 0) / 1000 : null,
+    });
+    if (reconnect.current) scrubTarget.current = null;
     if (!sameCommand) appliedSeek.current = null;
   }, [src]);
   const clockRef = React.useRef(onSourceClock);
@@ -353,6 +372,7 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
     if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
     reconnectTimer.current = null; reconnect.current = null; reconnectAttempts.current = 0;
     scrubTarget.current = null; setReconnecting(null);
+    interacted.current = false; pendingSeekSeconds.current = null; timeRef.current = 0;
     preparedSeek.current = null; appliedSeek.current = null; cancelledSeek.current = null; seekRangeKey.current = null;
     previewRangeRef.current = null; setPreviewRange(null);
     if (mediaRef.current) pauseMedia(mediaRef.current);
@@ -368,7 +388,10 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
   }, [onClearPreviewRange]);
 
   const scrub = React.useCallback((seconds: number) => {
+    interacted.current = true;
+    timeRef.current = seconds;
     cancelledSeek.current = preparedSeek.current;
+    pendingSeekSeconds.current = null;
     clearPreviewRange();
     const media = mediaRef.current;
     if (media) {
@@ -386,10 +409,31 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
   const toggle = React.useCallback(() => {
     const media = mediaRef.current;
     if (!media) return;
+    interacted.current = true;
     if (media.paused && !desiredPlaying.current) {
+      const hasUnappliedSeek = Boolean(
+        preparedSeek.current
+        && appliedSeek.current !== preparedSeek.current
+        && cancelledSeek.current !== preparedSeek.current
+        && pendingSeekSeconds.current != null,
+      );
+      if (hasUnappliedSeek && scrubTarget.current == null && !reconnect.current) {
+        if (media.readyState >= 1) seekMedia(media, pendingSeekSeconds.current!);
+        else scrubTarget.current = pendingSeekSeconds.current;
+      }
+      pendingSeekSeconds.current = null;
       const range = previewRangeRef.current;
+      const hasPendingSeekOrScrub = scrubTarget.current != null || reconnect.current != null;
       if (range && (sourceAt(media) < range.startMs / 1000 || sourceAt(media) >= range.endMs / 1000 - 0.001)) seekMedia(media, range.startMs / 1000);
-      else if (!range && (media.ended || sourceAt(media) >= sourceDuration(media) - 0.05)) seekMedia(media, 0);
+      else if (shouldRestartFromStart({
+        range,
+        ended: media.ended,
+        currentTime: sourceAt(media),
+        duration: sourceDuration(media),
+        readyState: media.readyState,
+        hasPendingSeekOrScrub,
+        isClipProxy: isClipProxyUrl(media.currentSrc || media.src),
+      })) seekMedia(media, 0);
       cancelledSeek.current = preparedSeek.current;
       reconnectAttempts.current = 0;
       desiredPlaying.current = true;
@@ -397,7 +441,7 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
       else if (media.error?.code === 2) { setPlaying(true); reconnectMedia(media); }
       else playMedia(media);
     }
-    else { cancelledSeek.current = preparedSeek.current; pauseMedia(media); }
+    else { cancelledSeek.current = preparedSeek.current; pendingSeekSeconds.current = null; pauseMedia(media); }
   }, [pauseMedia, playMedia, reconnectMedia]);
 
   React.useEffect(() => {
@@ -467,14 +511,17 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
     }
     const targetMs = range && seekRequest.play && seekRequest.timeMs >= range.endMs ? range.startMs : seekRequest.timeMs;
     const seconds = Math.max(0, Math.min((range ? Math.max(range.startMs, Math.min(targetMs, range.endMs)) : targetMs) / 1000, Number.isFinite(sourceDuration(media)) ? sourceDuration(media) : Infinity));
+    pendingSeekSeconds.current = seconds;
     if (reconnect.current) {
       reconnect.current = { time: seconds, resume: !!seekRequest.play };
       appliedSeek.current = key;
+      pendingSeekSeconds.current = null;
       setTime(seconds);
       return;
     }
     if (media.readyState < 1) return;
     appliedSeek.current = key;
+    pendingSeekSeconds.current = null;
     seekMedia(media, seconds);
     if (seekRequest.play) playMedia(media);
     setTime(seconds);
@@ -506,7 +553,7 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
       finishScrub();
       applySeek();
     },
-    onTimeUpdate: (e: React.SyntheticEvent<HTMLMediaElement>) => { if (reconnect.current) return; const m = e.currentTarget; const range = previewRangeRef.current; if (range && !m.paused && sourceAt(m) >= range.endMs / 1000) { m.pause(); seekMedia(m, range.endMs / 1000); } setTime(sourceAt(m)); clockRef.current?.({ time: sourceAt(m), duration: durationRef.current }); },
+    onTimeUpdate: (e: React.SyntheticEvent<HTMLMediaElement>) => { if (reconnect.current || scrubTarget.current != null) return; const m = e.currentTarget; const range = previewRangeRef.current; if (range && !m.paused && sourceAt(m) >= range.endMs / 1000) { m.pause(); seekMedia(m, range.endMs / 1000); } setTime(sourceAt(m)); clockRef.current?.({ time: sourceAt(m), duration: durationRef.current }); },
     onError: (e: React.SyntheticEvent<HTMLMediaElement>) => {
       const media = e.currentTarget;
       const error = record(media, 'media-error');
@@ -532,7 +579,11 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
             poster={sources.poster?.(file)}
             playsInline
             /* picked to be seen: it plays from the start at once (the click that picked it lets the sound play) */
-            autoPlay={!seekRequest || seekRequest.sourceId !== (sourceId ?? file.path)}
+            autoPlay={shouldAutoPlayMedia({
+              hasMatchingSeekRequest: Boolean(seekRequest && seekRequest.sourceId === (sourceId ?? file.path)),
+              hasInteracted: interacted.current,
+              desiredPlaying: desiredPlaying.current,
+            })}
             preload="auto"
             className="h-full w-full object-contain"
             {...mediaEvents}
@@ -543,7 +594,11 @@ function MediaPreviewPane({ file, sources, onClose, onPlace, sourceId, mediaVers
           <div className="relative h-[42%] w-full max-w-[920px] overflow-hidden rounded-md">
             <MediaPreview file={file} sources={sources} />
             {duration > 0 ? <span className="pointer-events-none absolute inset-y-0 w-px bg-white/90" style={{ left: `${(time / duration) * 100}%` }} /> : null}
-            <audio key={file.path} ref={mediaRef} src={src} preload="auto" autoPlay={!seekRequest || seekRequest.sourceId !== (sourceId ?? file.path)} {...mediaEvents} />
+            <audio key={file.path} ref={mediaRef} src={src} preload="auto" autoPlay={shouldAutoPlayMedia({
+              hasMatchingSeekRequest: Boolean(seekRequest && seekRequest.sourceId === (sourceId ?? file.path)),
+              hasInteracted: interacted.current,
+              desiredPlaying: desiredPlaying.current,
+            })} {...mediaEvents} />
           </div>
         ) : (
           /* a file Studio does not play: what it is, by its icon and name */

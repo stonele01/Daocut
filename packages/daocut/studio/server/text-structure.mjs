@@ -809,9 +809,16 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
     }
 
     const hasWordTimings = Array.isArray(words) && words.length > 0;
-    const effectiveMaxCutMs = hasWordTimings ? MAX_COMPOUND_CLAUSE_CUT_MS : Number.MAX_SAFE_INTEGER;
+    const rawSpanMs = Math.max(0, Math.max(...lines.map(c => c.endMs)) - Math.min(...lines.map(c => c.startMs)));
+    const baseMaxCutMs = (normalizedItem.price && lines.length > 1 && rawSpanMs <= 8000)
+      ? Math.max(MAX_COMPOUND_CLAUSE_CUT_MS, 8000)
+      : MAX_COMPOUND_CLAUSE_CUT_MS;
+    const effectiveMaxCutMs = hasWordTimings ? baseMaxCutMs : Number.MAX_SAFE_INTEGER;
+    const protectedCueOffsets = preDetails.composition?.speakerRole !== 'offscreen_assistant' && Array.isArray(normalizedItem.price?.evidence) && normalizedItem.price.evidence.length
+      ? new Set(normalizedItem.price.evidence.filter(c => Number.isInteger(c) && c >= firstCue && c <= lastCue).map(c => c - firstCue))
+      : null;
     const isShortAction = detectVisualActionCue(joinCueText(lines)).actionProtected;
-    const refined = refineCandidateWithWords(lines, words, { maxCutMs: effectiveMaxCutMs, isActionProtected: isShortAction, speakerStats });
+    const refined = refineCandidateWithWords(lines, words, { maxCutMs: effectiveMaxCutMs, isActionProtected: isShortAction, speakerStats, ...(protectedCueOffsets?.size ? { protectedCueOffsets } : {}) });
     if (!refined.length) return [];
 
     return refined.flatMap((seg) => {
@@ -824,7 +831,10 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
       let effectiveSeg = seg;
       if (subFirstCue > firstCue || subLastCue < lastCue) {
         const subAction = detectVisualActionCue(rawSubText).actionProtected;
-        const subRefined = refineCandidateWithWords(subLines, words, { maxCutMs: effectiveMaxCutMs, isActionProtected: subAction, speakerStats });
+        const subProtected = protectedCueOffsets?.size
+          ? new Set([...protectedCueOffsets].filter(off => (firstCue + off) >= subFirstCue && (firstCue + off) <= subLastCue).map(off => (firstCue + off) - subFirstCue))
+          : null;
+        const subRefined = refineCandidateWithWords(subLines, words, { maxCutMs: effectiveMaxCutMs, isActionProtected: subAction, speakerStats, ...(subProtected?.size ? { protectedCueOffsets: subProtected } : {}) });
         const byOverlap = subRefined
           .map(s => ({
             s,
@@ -958,7 +968,7 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
           skippedFillerOrCrew = true;
           continue;
         }
-        if (isPriceQuestionOrAnchorText(cue.text)) {
+        if (isPriceQuestionOrAnchorText(cue.text) || /(?:改价|破价|改价格|直接改|今天只要|到手价|福利价)/u.test(cue.text)) {
           anchorIdx = i;
           break;
         }
@@ -1057,6 +1067,11 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
     if (hasNormalLengthCues) {
       const kept = [];
       const droppedIds = new Set();
+      const hasLongCurrentPrice = candidates.some(c =>
+        c.details?.composition?.price?.kind === 'current'
+        && c.details?.composition?.speakerRole !== 'offscreen_assistant'
+        && (c.endMs - c.startMs) >= MIN_CUT_DURATION_MS,
+      );
       for (const cand of candidates) {
         if (cand.details?.composition?.speakerRole === 'offscreen_assistant' || (cand.endMs - cand.startMs) >= MIN_CUT_DURATION_MS) {
           kept.push(cand);
@@ -1065,13 +1080,16 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
         const prev = kept.at(-1);
         const prevComp = prev?.details?.composition;
         const candComp = cand.details?.composition;
+        const isShortCurrentPrice = candComp?.price?.kind === 'current'
+          && (!prevComp?.roles?.includes('core') || prevComp?.roles?.includes('price') || !hasLongCurrentPrice);
+        const maxGapMs = isShortCurrentPrice ? 1200 : 600;
         const canMergePrev = prev
           && prevComp?.speakerRole !== 'offscreen_assistant'
           && prev.sourceId === cand.sourceId
           && prev.intervalId === cand.intervalId
           && !prev.details?.granularity?.physicalCut
           && !cand.details?.granularity?.physicalCut
-          && !candComp?.price
+          && (!candComp?.price || isShortCurrentPrice)
           && !candComp?.opening
           && !(candComp?.requires?.length)
           && !(candComp?.excludes?.length)
@@ -1079,7 +1097,7 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
           && candComp?.status === 'confirmed'
           && JSON.stringify(prevComp?.conditions ?? {}) === JSON.stringify(candComp?.conditions ?? {})
           && cand.startMs >= prev.endMs
-          && (cand.startMs - prev.endMs) <= 600
+          && (cand.startMs - prev.endMs) <= maxGapMs
           && (cand.endMs - prev.startMs) <= 15000
           && prev.cueRange[1] + 1 === cand.cueRange[0]
           && prevComp?.subject?.kind === candComp?.subject?.kind;
@@ -1092,12 +1110,20 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
             const mTags = [...new Set([...prev.tags, ...cand.tags])];
             const mRoles = [...new Set([...(prevComp.roles ?? []), ...(candComp.roles ?? [])])];
             const mText = joinCueText(mLines);
+            const priceShift = cand.cueRange[0] - prev.cueRange[0];
             prev.endMs = Math.max(...mLines.map(c => c.endMs));
             prev.text = mText;
             prev.tags = mTags;
             prev.cueRange = [prev.cueRange[0], cand.cueRange[1]];
             if (prevComp) {
               prevComp.roles = mRoles;
+              if (isShortCurrentPrice) {
+                const candEv = Array.isArray(candComp.price?.evidence) && candComp.price.evidence.length
+                  ? candComp.price.evidence.map(e => e + priceShift)
+                  : [priceShift];
+                const prevEv = prevComp.price?.evidence ?? [];
+                prevComp.price = { kind: 'current', evidence: [...new Set([...prevEv, ...candEv])] };
+              }
               if (candComp?.coreTier) {
                 prevComp.coreTier = (prevComp.coreTier === 'primary' || candComp.coreTier === 'primary') ? 'primary' : candComp.coreTier;
               }

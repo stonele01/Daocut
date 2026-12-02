@@ -11,7 +11,15 @@ import * as React from 'react';
 import type { StructureEditorBridge } from './StructureWorkspace';
 import { StructurePlanPreview } from './StructurePlanPreview';
 import { settleDraftWrites } from '@/lib/draft-save-barrier';
-import { BookmarkPlus, ClipboardCopy, ClipboardPaste, GalleryVerticalEnd, Layers, LibraryBig, MessageSquarePlus, MonitorDown, Settings2, TriangleAlert, Upload } from 'lucide-react';
+import { BookmarkPlus, ChevronDown, ChevronUp, ClipboardCopy, ClipboardPaste, GalleryVerticalEnd, Layers, LibraryBig, MessageSquarePlus, MonitorDown, PanelBottomClose, PanelBottomOpen, Settings2, TriangleAlert, Upload } from 'lucide-react';
+import {
+  minimizeAllTimelines,
+  restoreAllTimelines,
+  setFilmDockOpen,
+  toggleFilmDock,
+  toggleSourceDock,
+  type TimelineDockSnapshot,
+} from '@/lib/timeline-dock';
 import { applyOps } from '../../../server/ops.mjs';
 import { api, ApiError, PREFS_EVENT, projectEvents, type Clip, type Film, type Listing, type Op, type ProjectFilm, type ProjectSettings } from '@/api';
 import { useT } from '@/i18n';
@@ -761,7 +769,36 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
   const [pickedMedia, setPickedMedia] = React.useState<WorkspaceResource | null>(null);
   const [sourceFile, setSourceFile] = React.useState<WorkspaceResource | null>(null);
   const [sourceClock, setSourceClock] = React.useState({ time: 0, duration: 0 });
-  const [sourceAxisOpen, setSourceAxisOpen] = React.useState(true);
+  const [sourceAxisOpen, setSourceAxisOpen] = useKeptFlag('daocut.project.sourceAxis', true);
+  const [timelineDockMinimized, setTimelineDockMinimized] = useKeptFlag('daocut.project.timelineDockMinimized', false);
+  const timelineDockSnapshotRef = React.useRef<TimelineDockSnapshot | null>((() => {
+    try {
+      const raw = localStorage.getItem('daocut.project.timelineDockSnapshot');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return typeof parsed?.sourceOpen === 'boolean' && typeof parsed?.filmOpen === 'boolean'
+        ? { sourceOpen: parsed.sourceOpen, filmOpen: parsed.filmOpen }
+        : null;
+    } catch {
+      return null;
+    }
+  })());
+  const timelineDockState = React.useMemo(() => ({
+    sourceOpen: sourceAxisOpen,
+    filmOpen: timelineOpen,
+    minimized: timelineDockMinimized,
+    restoreSnapshot: timelineDockSnapshotRef.current,
+  }), [sourceAxisOpen, timelineOpen, timelineDockMinimized]);
+  const applyTimelineDock = React.useCallback((next: ReturnType<typeof toggleSourceDock>) => {
+    timelineDockSnapshotRef.current = next.restoreSnapshot;
+    try {
+      if (next.restoreSnapshot) localStorage.setItem('daocut.project.timelineDockSnapshot', JSON.stringify(next.restoreSnapshot));
+      else localStorage.removeItem('daocut.project.timelineDockSnapshot');
+    } catch { /* not kept */ }
+    setSourceAxisOpen(next.sourceOpen);
+    setTimelineOpen(next.filmOpen);
+    setTimelineDockMinimized(next.minimized);
+  }, [setSourceAxisOpen, setTimelineOpen, setTimelineDockMinimized]);
   const [productData, setProductData] = React.useState<ProductAnalysisState | null>(null);
   const productDataRef = React.useRef(productData);
   productDataRef.current = productData;
@@ -3242,8 +3279,8 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
                 /* an app that keeps the media in its own panel opens it there, from its own button: not a pane of Studio's */
                 assets={hostAssets ? null : assetsPaneOpen} onAssets={setAssetsPaneOpen}
                 layers={layersPaneOpen} onLayers={setLayersPaneOpen}
-                timeline={timelineOpen} inspector={inspectorOpen}
-                onTimeline={setTimelineOpen} onInspector={setInspectorOpen}
+                timeline={timelineOpen && !timelineDockMinimized} inspector={inspectorOpen}
+                onTimeline={(open) => applyTimelineDock(setFilmDockOpen(timelineDockState, open))} onInspector={setInspectorOpen}
                 hostPanel={hostPanel ? { label: hostPanel.label, open: hostPanel.open, onChange: hostPanel.setOpen } : null} />
               <ProjectHistoryButton open={historyOpen} onClick={openHistory} className={TOP_BTN} />
               <Tooltip label={t('projectMenu.export')} side="bottom">
@@ -3598,32 +3635,79 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
               ) : null}
             </div>
 
-            <div className={`${PANE} mt-1 shrink-0 bg-[var(--dock-pane)]`} data-source-timeline-dock="">
-              <div className="flex min-h-8 items-center gap-2 px-3 text-[11px] text-[var(--text-muted)]">
-                <span className="font-medium text-[var(--text)]">直播原片 · 完整来源</span>
-                <span className="min-w-0 flex-1 truncate" title={sourceFile?.name}>{sourceFile?.name ?? '选择素材或商品后显示原片'}</span>
-                <button type="button" aria-expanded={sourceAxisOpen} onClick={() => setSourceAxisOpen((open) => !open)} className="rounded px-2 py-1 transition hover:bg-[var(--bg-hover)] active:scale-95">{sourceAxisOpen ? '收起' : '展开'}</button>
+            {!timelineDockMinimized ? (
+              <div className={`${PANE} mt-1 shrink-0 bg-[var(--dock-pane)]`} data-source-timeline-dock="">
+                <div className="flex min-h-8 items-center gap-2 px-3 text-[11px] text-[var(--text-muted)]">
+                  <span className="font-medium text-[var(--text)]">直播原片 · 完整来源</span>
+                  <span className="min-w-0 flex-1 truncate" title={sourceFile?.name}>{sourceFile?.name ?? '选择素材或商品后显示原片'}</span>
+                  <button
+                    type="button"
+                    data-source-timeline-toggle=""
+                    aria-expanded={sourceAxisOpen}
+                    onClick={() => applyTimelineDock(toggleSourceDock(timelineDockState))}
+                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[var(--text)] transition hover:bg-[var(--bg-hover)] active:scale-95"
+                  >
+                    {sourceAxisOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                    <span>{sourceAxisOpen ? '收起' : '展开'}</span>
+                  </button>
+                  <Tooltip label="全部收起为悬浮球" side="top">
+                    <button
+                      type="button"
+                      data-minimize-timelines=""
+                      onClick={() => applyTimelineDock(minimizeAllTimelines(timelineDockState))}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-hover)]/60 px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent)]/12 active:scale-95"
+                    >
+                      <PanelBottomClose size={13} />
+                      <span>收起全部</span>
+                    </button>
+                  </Tooltip>
+                </div>
+                {sourceAxisOpen && sourceFile ? <SourceTimeline sourceId={axisSourceId} time={sourceClock.time} duration={sourceClock.duration} sourceDurationMs={productData?.analysis.sources.find(source => source.id === axisSourceId)?.durationMs ?? sourceFile.durationMs ?? (facts.get(sourceFile.path)?.sourceDuration != null ? Math.round(facts.get(sourceFile.path)!.sourceDuration! * 1000) : null)} focusRangeRequest={productFocusTick} rightInset={METERS_W} headWidth={tools.timeline.solo ? 132 : 108}
+                  active={barAt === 'source'} onActivate={() => setBarAt('source')} onCopySource={copySourceBlocks}
+                  clearSelectionTick={clearSourceSelectionTick} onSelectTakeRange={previewSourceTake} onPreviewRange={take => previewSourceTake(take, true)} onResolveCandidateTake={resolveCandidateTake}
+                  onDragSourceRange={dragSourceRange} sourceDragAvailable={sourceDragAvailable} onTrimProductRange={trimProductRange}
+                  ranges={sourceRanges} selectedProductId={selectedProductId} selectedIntervalId={selectedProductRange.intervalId} selectedCandidateId={selectedCandidateId} candidateSelectionTick={candidateSelectionTick} selectedTag={selectedTag} onDragCandidate={dragProductCandidate} onDragCandidateEnd={clearResourceDrag} canDragCandidate={canDragCandidate} thumbnail={sourceFile.kind === 'video' ? { projectId, path: sourceFile.path, version: Math.round(sourceFile.mtimeMs) } : undefined}
+                  onSelectRange={selectSourceProductRange}
+                  onSeek={(seconds) => {
+                    const file = listing?.files.find((item) => item.path === sourceFile.path);
+                    if (!file || file.link?.missing || (file.link?.source && file.link.source.status !== 'available')) { toast.show('来源视频不可用，请检查素材关联'); return; }
+                    pickMedia(file);
+                    setClearSourceSelectionTick(value => value + 1);
+                    setSourceClock((clock) => ({ ...clock, time: seconds }));
+                    setSourceSeek({ sourceId: axisSourceId, timeMs: seconds * 1000, requestId: ++sourceSeekSeq.current });
+                  }} /> : sourceAxisOpen ? <p className="px-3 pb-2 text-[11px] text-[var(--text-muted)]">选择直播原片后，这里保留整段时间范围与商品标记</p> : null}
               </div>
-              {sourceAxisOpen && sourceFile ? <SourceTimeline sourceId={axisSourceId} time={sourceClock.time} duration={sourceClock.duration} sourceDurationMs={productData?.analysis.sources.find(source => source.id === axisSourceId)?.durationMs ?? sourceFile.durationMs ?? (facts.get(sourceFile.path)?.sourceDuration != null ? Math.round(facts.get(sourceFile.path)!.sourceDuration! * 1000) : null)} focusRangeRequest={productFocusTick} rightInset={METERS_W} headWidth={tools.timeline.solo ? 132 : 108}
-                active={barAt === 'source'} onActivate={() => setBarAt('source')} onCopySource={copySourceBlocks}
-                clearSelectionTick={clearSourceSelectionTick} onSelectTakeRange={previewSourceTake} onPreviewRange={take => previewSourceTake(take, true)} onResolveCandidateTake={resolveCandidateTake}
-                onDragSourceRange={dragSourceRange} sourceDragAvailable={sourceDragAvailable} onTrimProductRange={trimProductRange}
-                ranges={sourceRanges} selectedProductId={selectedProductId} selectedIntervalId={selectedProductRange.intervalId} selectedCandidateId={selectedCandidateId} candidateSelectionTick={candidateSelectionTick} selectedTag={selectedTag} onDragCandidate={dragProductCandidate} onDragCandidateEnd={clearResourceDrag} canDragCandidate={canDragCandidate} thumbnail={sourceFile.kind === 'video' ? { projectId, path: sourceFile.path, version: Math.round(sourceFile.mtimeMs) } : undefined}
-                onSelectRange={selectSourceProductRange}
-                onSeek={(seconds) => {
-                  const file = listing?.files.find((item) => item.path === sourceFile.path);
-                  if (!file || file.link?.missing || (file.link?.source && file.link.source.status !== 'available')) { toast.show('来源视频不可用，请检查素材关联'); return; }
-                  pickMedia(file);
-                  setClearSourceSelectionTick(value => value + 1);
-                  setSourceClock((clock) => ({ ...clock, time: seconds }));
-                  setSourceSeek({ sourceId: axisSourceId, timeMs: seconds * 1000, requestId: ++sourceSeekSeq.current });
-                }} /> : sourceAxisOpen ? <p className="px-3 pb-2 text-[11px] text-[var(--text-muted)]">选择直播原片后，这里保留整段时间范围与商品标记</p> : null}
-            </div>
-            {timelineOpen ? <DockPaneDivider height={timelineShownHeight} onResize={commitTimelineHeight} containerRef={dockColRef} label={t('timeline.resize')} /> : null}
-            {timelineOpen && value ? (
-              <div className={`${PANE} shrink-0 bg-[var(--dock-pane)]`} style={{ height: timelineShownHeight }}>
-                <div className="absolute inset-x-0 top-0 h-7 px-3 pt-1.5 text-[11px] font-medium text-[var(--text-muted)]">成片时间轴</div>
-                <div className="absolute inset-x-0 bottom-0 top-7 flex min-h-0 min-w-0 flex-col" data-timeline-scope="main" style={{ right: METERS_W }}
+            ) : null}
+            {!timelineDockMinimized && timelineOpen ? <DockPaneDivider height={timelineShownHeight} onResize={commitTimelineHeight} containerRef={dockColRef} label={t('timeline.resize')} /> : null}
+            {!timelineDockMinimized && value ? (
+              timelineOpen ? (
+                <div className={`${PANE} shrink-0 bg-[var(--dock-pane)]`} data-film-timeline-dock="" style={{ height: timelineShownHeight }}>
+                  <div className="relative z-10 flex h-7 items-center gap-2 px-3 text-[11px] text-[var(--text-muted)]">
+                    <span className="font-medium text-[var(--text)]">成片时间轴</span>
+                    <div className="flex-1" />
+                    <button
+                      type="button"
+                      data-film-timeline-toggle=""
+                      aria-expanded={timelineOpen}
+                      onClick={() => applyTimelineDock(toggleFilmDock(timelineDockState))}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[var(--text)] transition hover:bg-[var(--bg-hover)] active:scale-95"
+                    >
+                      <ChevronDown size={13} />
+                      <span>收起</span>
+                    </button>
+                    <Tooltip label="全部收起为悬浮球" side="top">
+                      <button
+                        type="button"
+                        data-minimize-timelines=""
+                        onClick={() => applyTimelineDock(minimizeAllTimelines(timelineDockState))}
+                        className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-hover)]/60 px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent)]/12 active:scale-95"
+                      >
+                        <PanelBottomClose size={13} />
+                        <span>收起全部</span>
+                      </button>
+                    </Tooltip>
+                  </div>
+                  <div className="absolute inset-x-0 bottom-0 top-7 flex min-h-0 min-w-0 flex-col" data-timeline-scope="main" style={{ right: METERS_W }}
                   onPointerDownCapture={activateFilmTimeline} onFocusCapture={activateFilmTimeline} onDropCapture={activateFilmTimeline}>
                   <Timeline
                     blockMenuExtra={timelineMenuExtra}
@@ -3688,6 +3772,48 @@ export const ProjectView = React.memo(function ProjectView({ projectId, onProjec
                 {/* the audio meters, beside the timeline */}
                 <div className="absolute bottom-0 right-0 top-7"><AudioMeters levels={tools.levels} playing={playing} /></div>
               </div>
+              ) : (
+                <div className={`${PANE} mt-1 shrink-0 bg-[var(--dock-pane)]`} data-film-timeline-dock="">
+                  <div className="flex min-h-8 items-center gap-2 px-3 text-[11px] text-[var(--text-muted)]">
+                    <span className="font-medium text-[var(--text)]">成片时间轴</span>
+                    <div className="flex-1" />
+                    <button
+                      type="button"
+                      data-film-timeline-toggle=""
+                      aria-expanded={timelineOpen}
+                      onClick={() => applyTimelineDock(toggleFilmDock(timelineDockState))}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[var(--text)] transition hover:bg-[var(--bg-hover)] active:scale-95"
+                    >
+                      <ChevronUp size={13} />
+                      <span>展开</span>
+                    </button>
+                    <Tooltip label="全部收起为悬浮球" side="top">
+                      <button
+                        type="button"
+                        data-minimize-timelines=""
+                        onClick={() => applyTimelineDock(minimizeAllTimelines(timelineDockState))}
+                        className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-hover)]/60 px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent)]/12 active:scale-95"
+                      >
+                        <PanelBottomClose size={13} />
+                        <span>收起全部</span>
+                      </button>
+                    </Tooltip>
+                  </div>
+                </div>
+              )
+            ) : null}
+            {timelineDockMinimized ? (
+              <button
+                type="button"
+                data-timeline-floating-ball=""
+                aria-label="展开时间轴"
+                title="一键还原底部时间轴"
+                onClick={() => applyTimelineDock(restoreAllTimelines(timelineDockState))}
+                className="absolute bottom-4 right-5 z-30 flex items-center gap-2 rounded-full bg-[var(--accent)] px-4 py-2 text-[12px] font-medium text-white shadow-[0_10px_28px_rgba(37,99,235,0.38)] ring-2 ring-white/85 transition-all duration-200 hover:-translate-y-0.5 hover:brightness-110 active:scale-95"
+              >
+                <PanelBottomOpen size={15} />
+                <span>展开时间轴</span>
+              </button>
             ) : null}
           </section>
         </div>

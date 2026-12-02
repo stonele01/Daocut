@@ -15,6 +15,7 @@ import { hasNumericPriceDigit, isVerifiedPhysicalCut } from './speech-granularit
 import { combineTextStructureWindows, healMainLectureSubjectAttribution } from './text-structure.mjs';
 
 const schema = 'daocut.structure-plans.v1';
+const LEGACY_HEAL_REPLAY_VERSIONS = new Set(['text-structure-v1', 'text-structure-v2']);
 const hex = /^[a-f0-9]{64}$/;
 const issue = (code, message) => ({ code, message });
 const read = async path => { try { return JSON.parse(await readFile(path, 'utf8')); } catch (error) { if (error.code === 'ENOENT') return null; throw new HttpError(409, '结构方案记录无法读取，原文件已保留'); } };
@@ -503,11 +504,22 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       const localIntervalIds = {};
       for (const part of readyParts) for (const c of part.engineInput.candidates) localIntervalIds[c.id] = part.context.intervalId;
       const combinedWords = readyParts.find(part => Array.isArray(part.engineInput?.words))?.engineInput?.words;
+      const skippedParts = parts.filter(p => !readyParts.includes(p));
+      const skippedIntervalDetails = skippedParts.map(p => ({
+        intervalId: p.context?.intervalId,
+        visibility: p.visibility,
+        issues: p.issues ?? [],
+      })).filter(item => item.intervalId);
+      const readyIssues = readyParts.flatMap(part => part.issues ?? []);
+      if (skippedParts.length > 0) {
+        const codes = [...new Set(skippedParts.flatMap(p => (p.issues ?? []).map(i => i.code)).filter(Boolean))].join('、') || 'UNAVAILABLE';
+        readyIssues.push(issue('ALL_INTERVALS_PARTIAL_SKIPPED', `已跳过 ${skippedParts.length} 个不可用讲解段（${codes}），请检查商品范围或话术基线`));
+      }
       return {
         source, scope, context, visibility: 'local',
         analysisVersion: sharedHash(readyParts.map(part => part.analysisVersion)),
         semanticVersion: sharedHash(semanticReview),
-        compositionEvidence: { segmentIssues: allIssues, skippedIntervals: parts.filter(p => !readyParts.includes(p)).map(p => p.context?.intervalId).filter(Boolean) },
+        compositionEvidence: { segmentIssues: allIssues, skippedIntervals: skippedParts.map(p => p.context?.intervalId).filter(Boolean), ...(skippedIntervalDetails.length ? { skippedIntervalDetails } : {}) },
         engineInput: {
           sourceIdentity: sharedHash(readyParts.map(part => part.engineInput.sourceIdentity)),
           scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' },
@@ -517,7 +529,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
           semanticReview,
           ...(analysisIssues.length ? { analysisIssues } : {}),
         },
-        localCandidateIds, localIntervalIds, issues: readyParts.flatMap(part => part.issues ?? []),
+        localCandidateIds, localIntervalIds, issues: readyIssues,
       };
     }
     const parent = index.allRanges.find(item => (!request.joinedParentId || item.id === request.joinedParentId) && item.joinedScopeIds?.includes(request.intervalId));
@@ -675,12 +687,60 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     const savedAnalysis = live?.analyses?.[interval.id];
     const savedAttempt = savedAnalysis?.attemptId && live?.attempts?.[savedAnalysis.attemptId];
     let originalsById;
+    let healedOriginalsById;
+    let healedRaw;
+    const ensureHealedRaw = () => {
+      if (healedRaw !== undefined) return healedRaw;
+      const snapVersion = snapshot.payload?.version;
+      const snapSchema = snapshot.payload?.schema;
+      if (
+        interval.scopeStatus === 'uncertain'
+        || snapshot.payload?.writeTimeHealApplied === false
+        || savedAnalysis?.writeTimeHealApplied === false
+        || !LEGACY_HEAL_REPLAY_VERSIONS.has(snapVersion)
+        || snapSchema !== 'complete-speech-v1'
+        || !candidates.every(c => c.origin === 'ai-text' && LEGACY_HEAL_REPLAY_VERSIONS.has(c.version))
+      ) {
+        healedRaw = null;
+        return healedRaw;
+      }
+      healedRaw = raw.map((original) => {
+        const clone = structuredClone(original);
+        const origFirst = original?.cueRange?.[0], origLast = original?.cueRange?.[1];
+        const sIdx = Number.isInteger(origFirst) ? selected.cueIndices.indexOf(origFirst) : -1;
+        const eIdx = Number.isInteger(origLast) ? selected.cueIndices.indexOf(origLast) : -1;
+        const spanLines = sIdx >= 0 && eIdx >= sIdx ? selected.segments.slice(sIdx, eIdx + 1) : [];
+        const pc = original?.details?.granularity?.physicalCut;
+        clone.text = original?.text ?? pc?.cutText ?? (spanLines.length ? joinText(spanLines) : '');
+        clone.startMs = Number.isFinite(original?.startMs) ? original.startMs : (pc?.cutStartMs ?? (spanLines.length ? Math.min(...spanLines.map(c => c.startMs)) : 0));
+        clone.endMs = Number.isFinite(original?.endMs) ? original.endMs : (pc?.cutEndMs ?? (spanLines.length ? Math.max(...spanLines.map(c => c.endMs)) : 0));
+        return clone;
+      });
+      healMainLectureSubjectAttribution(healedRaw, {
+        productName: product.name,
+        cues: selected.segments,
+        scopeStatus: interval.scopeStatus ?? 'confirmed',
+      });
+      return healedRaw;
+    };
     for (const [rawIndex, original] of raw.entries()) {
       let found = candidates.filter(c => sharedHash(canonicalCandidate(c)) === sharedHash(canonicalCandidate(original)));
       let upgradedFromConflict = false;
+      let matchedViaHeal = false;
       if (!found.length && visibility === 'local') {
         found = candidates.filter(c => !matchedIds.has(c.id) && isLegacyDuplicateConflictUpgrade(c, original));
         if (found.length === 1) upgradedFromConflict = true;
+      }
+      if (!found.length) {
+        const healedCandidate = ensureHealedRaw()?.[rawIndex];
+        if (healedCandidate) {
+          found = candidates.filter(c => !matchedIds.has(c.id)
+            && sharedHash(canonicalCandidate(c)) === sharedHash(canonicalCandidate(healedCandidate))
+            && (typeof original?.text !== 'string' || c.text === original.text)
+            && (!Number.isFinite(original?.startMs) || c.startMs === original.startMs)
+            && (!Number.isFinite(original?.endMs) || c.endMs === original.endMs));
+          if (found.length === 1) matchedViaHeal = true;
+        }
       }
       if (found.length !== 1 || matchedIds.has(found[0].id)) return unavailable('PRIVATE_CANDIDATES', `本机话术标签或语义与${baselineLabel}不同，请核对；不会覆盖个人修改`, 'private');
       const candidate = found[0], [first, last] = candidate.cueRange ?? [];
@@ -699,7 +759,16 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
             intervalId: interval.id, cues: [], version: snapshot.payload.version });
           originalsById = new Map(withSavedVisualPayoff(merged.candidates, savedAttempt.visualPayoffCandidates).map(saved => [saved.id, saved]));
         }
-        const saved = originalsById?.get(candidate.id);
+        if (matchedViaHeal && originalsById && !healedOriginalsById) {
+          const healedList = [...originalsById.values()].map(item => structuredClone(item));
+          healMainLectureSubjectAttribution(healedList, {
+            productName: product.name,
+            cues: selected.segments,
+            scopeStatus: interval.scopeStatus ?? 'confirmed',
+          });
+          healedOriginalsById = new Map(healedList.map(item => [item.id, item]));
+        }
+        const saved = (matchedViaHeal ? healedOriginalsById : originalsById)?.get(candidate.id);
         const fromJournal = candidate.origin === 'ai-text' && candidate.runId === savedAnalysis?.currentRunId
           && saved?.sourceId === source.id && saved?.productId === product.id && saved?.intervalId === interval.id
           && saved.text === candidate.text && saved.startMs === candidate.startMs && saved.endMs === candidate.endMs

@@ -28,7 +28,7 @@ const TRAILING_FILLER_TOKEN_RE = /^(?:老铁们?|姐妹们?|家人们?|可以吗
 const INTRA_CONTROL_FILLER_RE = /^(?:(?:你们|大家|姐妹们?|老铁们?|家人们?)(?:得|要)?答应我一?个事情?|如果?(?:你|你们?|大家)?能答应|要是(?:你|你们?|大家)?答应|(?:你|你们?|大家|家人们?|老铁们?|姐妹们?)?(?:不要|别)在公屏上?(?:带节奏|刷|吵)|公屏上?(?:扣|打)(?:个?[1一689]|好|收到了?)|扣个?[1一689]|打个?[1一689]|换好?电池了?|拿个?样板|拿一?下(?:样品|链接)|点点?(?:关注|赞|小红心)|分享一?下|可以吗|行不行|好不好|是不是|对不对|懂不懂|明白吗|我看?一看?|我都|我说|我就给老铁说|我跟?你们?说|我跟你讲|然后呢?|所以呢?|就是说?|那个|那什么|而且的话|对吧|老铁们?|姐妹们?|家人们?|兄弟们?|宝宝们?|啊+|嗯+|哦+|呃+|哈+)$/u;
 const STANDALONE_BACKCHANNEL_RE = /^(?:是的|对|对的|对是的|嗯|嗯嗯|好的|好|行|没有|方便|可以|多少米|是|对啊|是啊|没错|真的|哦|啊|来了|来|上了|没问题|然后呢)$/u;
 
-const EMOTION_PHRASE_RE = /(?:疯了|都?颤抖|真没见过这么玩|不服就干|别气我(?:了)?|太吓人(?:了)?|可遇不可求|绝了|炸了|牛的打牛|有多牛|赚死了|白捡一样?|一毛(?:钱)?不赚|大?破价|闭眼冲|必买(?:呀)?|抢疯了?|太夸张了?|吓你一跳|服了|太牛了?)/gu;
+const EMOTION_PHRASE_RE = /(?:疯了|都?颤抖|真没见过这么玩|不服就干|别气我(?:了)?|太吓人(?:了)?|可遇不可求|绝了|炸了|牛的打牛|有多牛|赚死了|白捡一样?|一毛(?:钱)?不赚|大?破价|闭眼冲|必买(?:呀)?|抢疯了?|太夸张了?|吓你一跳|服了|太牛了?|我嘞个妈|我的妈呀?|显瘦不显瘦|太显瘦了?|真显瘦|好显瘦|好板正)/gu;
 
 const ASR_HIGH_EMOTION = new Set(['excited', 'angry', 'surprised', 'happy', 'enthusiastic', 'urgent']);
 const ASR_HIGH_EVENTS = new Set(['laughter', 'exclamation', 'cheering', 'gasp', 'scream', 'applause']);
@@ -594,7 +594,7 @@ export function isHeadlessNumericQuote(text) {
   const compact = cleanSpan(text).replace(ALL_PUNCT_RE, '');
   if (!compact || compact.length > 12) return false;
   if (!/(?:\d|[零一二三四五六七八九十百千万])/u.test(compact)) return false;
-  return /^(?:(?:只要|仅|就)?(?:[\d.]+|[零一二三四五六七八九十百千万两]+)(?:块钱?\d*|元|米|折)?)+$/u.test(compact);
+  return /^(?:(?:只要|仅|就)?(?:[\d.]+|[零一二三四五六七八九十百千万两]+)(?:块钱?[\d零一二三四五六七八九]*|元|米|折)?)+$/u.test(compact);
 }
 
 /**
@@ -862,7 +862,7 @@ function alignClausesToWords(lines, allWords) {
  *
  * @param {Array<{ startMs: number, endMs: number, text: string, emotion?: string, events?: string[], speaker?: string, acousticMismatch?: boolean, additions?: { emotion?: string, events?: string[], speaker?: string } }>} lines
  * @param {Array<{ text?: string, token?: string, startMs?: number, endMs?: number, start?: number, end?: number }>} [words]
- * @param {{ maxCutMs?: number, targetCutMs?: number, headPadMs?: number, tailPadMs?: number, isActionProtected?: boolean, speakerStats?: ReturnType<typeof analyzeSpeakers> | null }} [options]
+ * @param {{ maxCutMs?: number, targetCutMs?: number, headPadMs?: number, tailPadMs?: number, isActionProtected?: boolean, speakerStats?: ReturnType<typeof analyzeSpeakers> | null, protectedCueOffsets?: Set<number> | null, preservePriceMicroFiller?: boolean }} [options]
  */
 export function refineCandidateWithWords(lines, words = [], {
   maxCutMs = MAX_COMPOUND_CLAUSE_CUT_MS,
@@ -871,6 +871,8 @@ export function refineCandidateWithWords(lines, words = [], {
   tailPadMs = TAIL_BREATH_PAD_MS,
   isActionProtected = false,
   speakerStats = null,
+  protectedCueOffsets = null,
+  preservePriceMicroFiller = true,
 } = {}) {
   if (!Array.isArray(lines) || !lines.length) return [];
   const rawStart = Math.min(...lines.map((c) => c.startMs));
@@ -895,10 +897,28 @@ export function refineCandidateWithWords(lines, words = [], {
     const dur = clause.endMs - clause.startMs;
     const cue = lines[clause.cueOffset];
     const isAssistant = isOffscreenAssistantCue(cue, speakerStats);
+    const isProtectedPriceCue = Boolean(
+      isAssistant
+      && protectedCueOffsets instanceof Set
+      && protectedCueOffsets.has(clause.cueOffset)
+      && !OFFSCREEN_EXCLUSION_RE.test(clause.text)
+      && !isStandaloneBackchannelClause(clause.text, dur)
+      && hasNumericPriceDigit(clause.text),
+    );
+    const prevInSameCue = idx > 0 && aligned[idx - 1].cueOffset === clause.cueOffset ? aligned[idx - 1] : null;
+    const nextInSameCue = idx < aligned.length - 1 && aligned[idx + 1].cueOffset === clause.cueOffset ? aligned[idx + 1] : null;
+    const isPriceAdjacentMicroFiller = Boolean(
+      preservePriceMicroFiller !== false
+      && idx > 0 && idx < aligned.length - 1
+      && !isAssistant
+      && dur <= 300
+      && cleanSpan(clause.text).replace(ALL_PUNCT_RE, '').length <= 2
+      && ((prevInSameCue && hasNumericPriceDigit(prevInSameCue.text)) || (nextInSameCue && hasNumericPriceDigit(nextInSameCue.text))),
+    );
     const isDanglingOnly = TRAILING_DANGLING_CONJ_RE.test(cleanSpan(clause.text))
       || (idx === aligned.length - 1 && TRAILING_STUTTER_CLAUSE_RE.test(cleanSpan(clause.text)));
     const clauseProtected = detectVisualActionCue(clause.text).actionProtected;
-    const isFillerOrControl = isAssistant || isDanglingOnly || (!clauseProtected && (
+    const isFillerOrControl = (isAssistant && !isProtectedPriceCue) || isDanglingOnly || (!clauseProtected && !isPriceAdjacentMicroFiller && (
       isIntraControlOrFillerClause(clause.text)
       || isStandaloneBackchannelClause(clause.text, dur)
     ));
@@ -1129,7 +1149,8 @@ export function hasExplicitPriceSignal(text) {
   return /(?:\d+(?:\.\d+)?\s*(?:块钱?|元|折|米)|只收|包装钱|原价|现价|特价|改价|降价|清货|破价|到手|一百|二百|三百|四百|五百|一二|多少钱|多少米)/u.test(stripped)
     || /\d{2,}/u.test(stripped)
     // ASR often writes prices in Chinese numerals: 三十九元 / 六十九块钱 / 九块九 (but not 一块儿 / 一块布).
-    || /(?:[零一二两三四五六七八九十百千万]{2,}\s*(?:块钱?|元|毛)|[一二两三四五六七八九十]\s*(?:块钱|元)|[一二两三四五六七八九]块[一二三四五六七八九])/u.test(stripped);
+    || /(?:[零一二两三四五六七八九十百千万]{2,}\s*(?:块钱?|元|毛)|[一二两三四五六七八九十]\s*(?:块钱|元)|[一二两三四五六七八九]块[一二三四五六七八九])/u.test(stripped)
+    || hasNumericPriceDigit(text);
 }
 
 /**
@@ -1141,14 +1162,19 @@ export function hasNumericPriceDigit(text) {
     .replace(MEASUREMENT_UNIT_RE, ' ')
     .replace(/\b20\d{2}\s*(?:年|款|新款|春季?|夏季?|秋季?|冬季?)/gu, ' ')
     .replace(/(?:衣长|袖长|肩宽|胸围|腰围|臀围|裤长|裙长|身高|体重|尺码|码数)\s*\d+(?:\.\d+)?/gu, ' ')
+    .replace(/\d+(?:\.\d+)?\s*(?:白?鸭?鹅?绒|绒子|的羽绒)/gu, ' ')
     .replace(/(?:[一两三四五六七八九十几]|\d+)\s*(?:号链接|号车|型|克|g|kg|ml|%|％|单|件|瓶|盒|袋|套|支|双|个|次|天|年|月|日|小时|分钟|秒|倍|岁|人|位|名|粉丝|款|色|斤|公斤|公分|厘米|mm|cm|m|码)/giu, ' ')
     .replace(/(?:上|贴|加|拍|买|送|发|倒数)\s*\d+(?!\.\d)(?=\s*(?:单|件|瓶|盒|袋|套|支|双|个|号|车|[，,。！!\s]|$))/gu, ' ')
     .replace(/来了\s*\d+/gu, ' ')
-    .replace(/\b321\b|321(?=[，,。！!\s]|$)/gu, ' ');
-  if (/(?:\d+(?:\.\d{1,2})?\s*(?:块钱?|元|米)|(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|降价|收你|都要?|得|值|亏)\s*(?:个|到|是|才)?\s*\d+(?:\.\d{1,2})?)/u.test(cleaned)) {
+    .replace(/\b321\b|321(?=[，,。！!\s]|$)/gu, ' ')
+    .replace(/三[、，,\s]*二[、，,\s]*一(?=[，,。！!\s]|$)/gu, ' ');
+  if (/(?:\d+(?:\.\d{1,2})?\s*(?:块钱?|元|米|块\s*[零一二三四五六七八九])|(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|降价|收你|都要?|得|值|亏)\s*(?:个|到|是|才)?\s*\d+(?:\.\d{1,2})?)/u.test(cleaned)) {
     return true;
   }
   if (/(?:(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|得)\s*(?:个|到|是)?\s*(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?)|(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?)(?:\s*(?:块钱?|元|米|块[零一二三四五六七八九\d]?|[上清](?=$|[\s，,。！？!?]))|(?=$|[，,。！？!?])))/u.test(cleaned)) {
+    return true;
+  }
+  if (/(?:(?:改价?|卖|只要|到手|价格|原价|现价|特价|上|清|就|来|搞个)\s*(?:个|到|是)?\s*(?!三二一)[一二两三四五六七八九][零〇一二三四五六七八九]{2}(?=$|[\s，,。！？!?块元上清])|(?:^|[，,。！？!\s])(?!三二一)[一二两三四五六七八九][零〇一二三四五六七八九]{2}(?=$|[，,。！？!\s块元上清]*(?:[，,。！？!上清]|$)))/u.test(cleaned)) {
     return true;
   }
   if (/^(?:一块(?:[，,。！？!\s]|$))+$/u.test(cleaned.trim())) {
@@ -1275,21 +1301,42 @@ export function isVerifiedPhysicalCut(candidate, lines, words = undefined, optio
     // Match normCut onto contiguous blocks inside normRaw and ensure every skipped internal slice
     // is explicitly declared in strippedInternal (and validated as filler/backchannel/control).
     const expectedGaps = internalList.map((/** @type {string} */ s) => s.replace(ALL_PUNCT_RE, '')).filter(Boolean);
+    const leadPrefix = leadList.join('').replace(ALL_PUNCT_RE, '');
     let rawCursor = 0;
     let cutCursor = 0;
     let gapMatchIdx = 0;
     while (cutCursor < normCut.length) {
-      // Find longest contiguous prefix anchor (4 down to 1 chars) inside normRaw starting at or after rawCursor
-      const maxAnchorLen = Math.min(4, normCut.length - cutCursor);
       let anchor = '';
       let foundAt = -1;
-      for (let len = maxAnchorLen; len >= 1; len--) {
-        const probe = normCut.slice(cutCursor, cutCursor + len);
-        const idx = normRaw.indexOf(probe, rawCursor);
-        if (idx >= 0) {
-          anchor = probe;
-          foundAt = idx;
-          break;
+      if (cutCursor === 0 && leadPrefix && normRaw.startsWith(leadPrefix) && normCut[0] === normRaw[leadPrefix.length]) {
+        anchor = normCut[0];
+        foundAt = leadPrefix.length;
+      } else if (normRaw[rawCursor] === normCut[cutCursor]) {
+        anchor = normCut[cutCursor];
+        foundAt = rawCursor;
+      } else if (cutCursor > 0 && gapMatchIdx < expectedGaps.length && normRaw.startsWith(expectedGaps[gapMatchIdx], rawCursor)) {
+        const skipLen = expectedGaps[gapMatchIdx].length;
+        if (normRaw[rawCursor + skipLen] === normCut[cutCursor]) {
+          anchor = normCut[cutCursor];
+          foundAt = rawCursor + skipLen;
+        }
+      }
+      if (foundAt < 0) {
+        // Find earliest match starting at or after rawCursor (longest prefix among earliest positions)
+        const maxAnchorLen = Math.min(4, normCut.length - cutCursor);
+        let bestPos = Infinity;
+        let bestAnchor = '';
+        for (let len = maxAnchorLen; len >= 1; len--) {
+          const probe = normCut.slice(cutCursor, cutCursor + len);
+          const idx = normRaw.indexOf(probe, rawCursor);
+          if (idx >= 0 && idx < bestPos) {
+            bestPos = idx;
+            bestAnchor = probe;
+          }
+        }
+        if (Number.isFinite(bestPos)) {
+          foundAt = bestPos;
+          anchor = bestAnchor;
         }
       }
       if (foundAt < 0) return { valid: false, reason: 'QUOTE_MISMATCH' };
@@ -1327,8 +1374,14 @@ export function isVerifiedPhysicalCut(candidate, lines, words = undefined, optio
   if (coveringWords.length > 0) {
     const isShortAction = detectVisualActionCue(rawText).actionProtected;
     const authoritative = refineCandidateWithWords(lines, coveringWords, { isActionProtected: isShortAction });
-    if (!authoritative.some((seg) => seg.startMs === candidate.startMs && seg.endMs === candidate.endMs && seg.text === candidate.text && seg.mode === pc.mode)) {
-      return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+    const matchedAuth = authoritative.some((seg) => seg.startMs === candidate.startMs && seg.endMs === candidate.endMs && seg.text === candidate.text && seg.mode === pc.mode);
+    if (!matchedAuth) {
+      const legacyAuth = Array.isArray(pc.strippedInternal) && pc.strippedInternal.length
+        ? refineCandidateWithWords(lines, coveringWords, { isActionProtected: isShortAction, preservePriceMicroFiller: false })
+        : [];
+      if (!legacyAuth.some((seg) => seg.startMs === candidate.startMs && seg.endMs === candidate.endMs && seg.text === candidate.text && seg.mode === pc.mode)) {
+        return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+      }
     }
     return { valid: true };
   }
@@ -1682,14 +1735,43 @@ export function isCrossSegmentRescuedHost(candidate, review, lines, speakerStats
 }
 
 /**
- * Unified host rescue predicate: either an excited host deal/CTA claim or visually verified on-camera host speech.
+ * Rescue an explicit curated emotion opening hook spoken by an on-camera co-host/model
+ * (e.g. "哇，我嘞个妈，显瘦不显瘦？") when VLM does not flag offscreen/head-down rejection.
+ * @param {any} candidate
+ * @param {any} review
+ * @param {any} [vt]
+ * @returns {boolean}
+ */
+export function isRescuableEmotionOpeningHook(candidate, review, vt) {
+  if (!review || review.speakerRole !== 'offscreen_assistant') return false;
+  if (review.openingPolicy !== 'curated-openings-v1' || !review.opening || typeof review.opening !== 'object') return false;
+  if (review.subject?.kind !== 'self') return false;
+  if (!Array.isArray(review.roles) || !review.roles.length) return false;
+  if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
+  if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
+  const text = String(candidate?.text ?? '').trim();
+  const compact = text.replace(ALL_PUNCT_RE, '');
+  const dur = Math.max(0, Number(candidate?.endMs ?? 0) - Number(candidate?.startMs ?? 0));
+  if (!text || compact.length < 6 || OFFSCREEN_EXCLUSION_RE.test(text) || isStandaloneBackchannelClause(text, dur)) return false;
+  const notes = Array.isArray(candidate?.details?.review) ? candidate.details.review : [];
+  const hasBlockingNote = notes.some((/** @type {unknown} */ n) => typeof n === 'string' && n.trim() && !OFFSCREEN_REVIEW_NOTE_RE.test(n) && !ADVISORY_NOTE_SELF_RE.test(n));
+  if (hasBlockingNote) return false;
+  const emo = detectEmotionHook(text);
+  return Boolean((review.emotionHook === true || emo.isEmotionHook) && emo.triggers.some((t) => t.startsWith('phrase:')));
+}
+
+/**
+ * Unified host rescue predicate: an excited host deal/CTA claim, visually verified on-camera host speech,
+ * or a curated non-rejected emotion opening hook.
  * @param {any} candidate
  * @param {any} review
  * @param {any} [vt]
  * @returns {boolean}
  */
 export function isHostConfirmedSpeech(candidate, review, vt) {
-  return isHostHighEnergyClaim(candidate, review, vt) || isVisuallyVerifiedHostSpeech(candidate, review, vt);
+  return isHostHighEnergyClaim(candidate, review, vt)
+    || isVisuallyVerifiedHostSpeech(candidate, review, vt)
+    || isRescuableEmotionOpeningHook(candidate, review, vt);
 }
 
 /**
