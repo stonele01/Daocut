@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { AUDIO_SEGMENT_POLICY, planAudioSegments } from './transcription-segments.mjs';
+import { KNOWN_AUDIO_SEGMENT_POLICIES, planAudioSegments } from './transcription-segments.mjs';
 import { ProjectBackupError } from './project-backup-error.mjs';
 import { readReviewedTranscript, readCompletedSegmentTranscript } from './transcript-review.mjs';
 import { parseVtt, transcriptPath } from './transcripts.mjs';
@@ -35,14 +35,21 @@ export async function rebindRestoredProject(stage, target, sources, options = {}
       const reviewPath = `${cachePath}.review.json`, review = await read(reviewPath), oldText = await readFile(manifestPath, 'utf8');
       const oldReviewIdentity = hash({ manifest: hash(oldText), sourceId: source.sourceId, assetPath: source.assetPath, fingerprint: source.fingerprint, durationMs: source.durationMs });
       if (review && review.identity !== oldReviewIdentity) throw new ProjectBackupError('接缝修改与备份来源不一致，不能安全恢复');
-      const plan = planAudioSegments(source.durationMs);
-      const segmentIdentityFor = (model, fp) => hash(JSON.stringify({ sourceId: source.sourceId, assetPath: source.assetPath, fingerprint: fp, durationMs: source.durationMs, plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model, audio: 'mp3-16k-mono-32k' }));
-      const matchedModel = ['volc.bigasr.auc_turbo', 'volc.seedasr.auc'].find((model) => manifest.identity === segmentIdentityFor(model, source.fingerprint));
+      const segmentIdentityFor = (policy, plan, model, fp) => hash(JSON.stringify({ sourceId: source.sourceId, assetPath: source.assetPath, fingerprint: fp, durationMs: source.durationMs, plan, policyVersion: policy.version, model, audio: 'mp3-16k-mono-32k' }));
+      let matched = null;
+      for (const policy of KNOWN_AUDIO_SEGMENT_POLICIES) {
+        const plan = planAudioSegments(source.durationMs, policy);
+        const model = ['volc.bigasr.auc_turbo', 'volc.seedasr.auc'].find((candidate) => manifest.identity === segmentIdentityFor(policy, plan, candidate, source.fingerprint));
+        if (model) {
+          matched = { policy, plan, model };
+          break;
+        }
+      }
       // Only rebind a recognized plan. An unknown incomplete plan cannot safely resume.
-      if (!matchedModel && manifest.segments.some(segment => segment.status !== 'complete')) throw new ProjectBackupError('旧分段计划无法安全恢复，未重新请求任何分段');
-      if (matchedModel) {
+      if (!matched && manifest.segments.some(segment => segment.status !== 'complete')) throw new ProjectBackupError('旧分段计划无法安全恢复，未重新请求任何分段');
+      if (matched) {
         manifest.restoreProvenance = { identity: manifest.identity, backupId: options.backupId };
-        manifest.identity = segmentIdentityFor(matchedModel, fingerprint);
+        manifest.identity = segmentIdentityFor(matched.policy, matched.plan, matched.model, fingerprint);
         await save(manifestPath, manifest);
       }
       if (review) { review.restoreProvenance = { identity: review.identity, backupId: options.backupId }; review.identity = hash({ manifest: hash(await readFile(manifestPath, 'utf8')), sourceId: source.sourceId, assetPath: source.assetPath, fingerprint, durationMs: source.durationMs }); await save(reviewPath, review); }

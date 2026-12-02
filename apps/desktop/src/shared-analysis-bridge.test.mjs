@@ -125,3 +125,27 @@ test('desktop version inspection and new version claims send only stable metadat
   await assert.rejects(f.client.sharedAnalysis('claim', { taskKey, familyKey: 'not a hash', inputHash, clientAttemptId: 'bad-family' }));
   assert.equal(f.calls.length, 2);
 });
+
+test('desktop presign bridge forwards company-asr-presign when signed in and allows /asr-audio/presign transport', async t => {
+  const f = await fixture(t);
+  f.reply({ presign: { objectKey: 'asr-temp/a.mp3', putUrl: 'https://tos.invalid/put', getUrl: 'https://tos.invalid/get', deleteUrl: 'https://tos.invalid/del', contentType: 'audio/mpeg' } });
+  const bridge = createDesktopTextService({ company: () => f.client, roster: () => null, fetch: () => { throw Error('no model'); } });
+  const presign = await bridge({ operation: 'company-asr-presign', contentType: 'audio/mpeg', ext: 'mp3' });
+  assert.equal(presign.objectKey, 'asr-temp/a.mp3');
+  assert.deepEqual(f.calls[0].options.body, { contentType: 'audio/mpeg', ext: 'mp3' });
+  assert.equal(f.calls[0].endpoint, '/asr-audio/presign');
+
+  const signedOutBridge = createDesktopTextService({ company: () => null, roster: () => null, fetch: () => { throw Error('no model'); } });
+  await assert.rejects(signedOutBridge({ operation: 'company-asr-presign', ext: 'mp3' }), { code: 'COMPANY_AUTH_REQUIRED' });
+
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* consume */ }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ presign: { objectKey: 'ok.mp3' } }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(done => server.close(done)));
+  const local = { ...profile, serverUrl: `http://127.0.0.1:${server.address().port}` };
+  const transportOut = await companyRequest(local, '/asr-audio/presign', { allowLoopbackHttp: true, method: 'POST', token: 'synthetic', body: { ext: 'mp3' } });
+  assert.equal(transportOut.presign.objectKey, 'ok.mp3');
+});

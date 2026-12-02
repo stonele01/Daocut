@@ -1,6 +1,54 @@
+import { createHash } from 'node:crypto';
 import { inspectAudioSeams, resolveAudioSeams } from './transcription-seams.mjs';
 // Audio windows are independent of text/model windows. All persisted times are source milliseconds.
 export const AUDIO_SEGMENT_POLICY = { version: 'audio-window-v1', targetMs: 20 * 60_000, overlapMs: 10_000 };
+export const LONG_AUDIO_SEGMENT_POLICY = { version: 'audio-window-v2', targetMs: 235 * 60_000, overlapMs: 10_000 };
+export const KNOWN_AUDIO_SEGMENT_POLICIES = [AUDIO_SEGMENT_POLICY, LONG_AUDIO_SEGMENT_POLICY];
+
+const FINGERPRINT_KEYS = new Set(['size', 'mtimeMs', 'ctimeMs', 'path']);
+
+export function audioSegmentFingerprint(sourceInput) {
+  if (!sourceInput || typeof sourceInput !== 'object') return null;
+  const { size, mtimeMs, ctimeMs, path } = sourceInput;
+  if (!Number.isFinite(size) || !Number.isFinite(mtimeMs) || !Number.isFinite(ctimeMs) || typeof path !== 'string' || !path) return null;
+  const picked = {};
+  for (const key of Object.keys(sourceInput)) {
+    if (FINGERPRINT_KEYS.has(key)) picked[key] = sourceInput[key];
+  }
+  return picked;
+}
+
+export function audioSegmentManifestIdentity({ source, fingerprint, plan, policy, modelTag, audio = 'mp3-16k-mono-32k' }) {
+  const cleanFingerprint = audioSegmentFingerprint(fingerprint);
+  if (!source?.id || !source?.assetPath || !cleanFingerprint || !Array.isArray(plan)) return null;
+  return createHash('sha256').update(JSON.stringify({
+    sourceId: source.id,
+    assetPath: source.assetPath,
+    fingerprint: cleanFingerprint,
+    durationMs: source.durationMs,
+    plan,
+    policyVersion: policy?.version || AUDIO_SEGMENT_POLICY.version,
+    model: modelTag,
+    audio,
+  })).digest('hex');
+}
+
+export function matchesAudioSegmentManifest(manifest, { source, fingerprint, plan, policy, modelTag, requireActiveSegment = false }) {
+  const expectedIdentity = audioSegmentManifestIdentity({ source, fingerprint, plan, policy, modelTag });
+  if (!expectedIdentity || !manifest || manifest.version !== 1 || manifest.identity !== expectedIdentity) return false;
+  if (manifest.sourceId !== source.id || manifest.durationMs !== source.durationMs) return false;
+  if (!Array.isArray(manifest.segments) || manifest.segments.length !== plan.length) return false;
+  if (!manifest.segments.every((s, i) => ['idle', 'pending', 'complete'].includes(s?.status)
+    && ['id', 'startMs', 'endMs', 'coreStartMs', 'coreEndMs'].every(field => s[field] === plan[i][field]))) return false;
+  if (requireActiveSegment && !manifest.segments.some(s => s.status === 'complete' || s.status === 'pending')) return false;
+  return true;
+}
+
+export function resolveAudioSegmentPolicy({ asrConfig, tosConfigured = false } = {}) {
+  const mode = asrConfig?.mode === 'flash' ? 'flash' : 'standard';
+  if (mode === 'standard' && tosConfigured === true) return LONG_AUDIO_SEGMENT_POLICY;
+  return AUDIO_SEGMENT_POLICY;
+}
 
 export function planAudioSegments(durationMs, { targetMs = AUDIO_SEGMENT_POLICY.targetMs, overlapMs = AUDIO_SEGMENT_POLICY.overlapMs } = {}) {
   if (!Number.isFinite(durationMs) || durationMs <= 0 || !Number.isFinite(targetMs) || targetMs <= 0 || !Number.isFinite(overlapMs) || overlapMs < 0 || overlapMs >= targetMs) throw new Error('Invalid audio segmentation policy.');

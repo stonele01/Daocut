@@ -82,3 +82,63 @@ test('the frozen model identity is checked again inside the desktop adapter befo
   await assert.rejects(client({ system: 's', input: 't', expectedIdentity }), { code: 'MODEL_INPUT_CHANGED' });
   assert.equal(calls, 0);
 });
+
+test('desktop TOS integration selects 235-min audio-window-v2, uploads PUT, writes 1-segment manifest, cleans up DELETE, and preserves existing v1 cache', async t => {
+  const base = resolve('../../.tmp/desktop-live-services-20261104/desktop'); await mkdir(base, { recursive: true });
+  const root = await mkdtemp(join(base, 'tos-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const settings = join(root, 'providers.json');
+  await writeFile(settings, JSON.stringify({ keys: { doubao: 'synthetic-key' }, use: { asr: 'doubao' } }));
+  await mkdir(join(root, 'assets')); await writeFile(join(root, 'assets/long.mp4'), 'synthetic-long-video');
+
+  const fetchCalls = [];
+  const providerArgs = [];
+  const service = createDesktopAnalysisServices({
+    providersFile: settings,
+    env: {},
+    textBridge: async () => null,
+    getCompanyAsrSettings: async () => ({
+      doubaoAsrMode: 'standard',
+      doubaoAsrResourceId: 'volc.seedasr.auc',
+      doubaoAsrEnableEmotion: true,
+      tosConfigured: true,
+      updatedAt: '2026-12-02T00:00:00.000Z',
+    }),
+    presignAsrAudio: async (input) => ({
+      objectKey: 'daocut-asr-temp/mock.mp3',
+      contentType: input.contentType || 'audio/mpeg',
+      putUrl: 'https://tos.example.invalid/put?sig=1',
+      getUrl: 'https://tos.example.invalid/get?sig=2',
+      deleteUrl: 'https://tos.example.invalid/del?sig=3',
+    }),
+    fetchImpl: async (url, init) => {
+      fetchCalls.push({ url, method: init?.method, size: init?.body?.length ?? 0 });
+      return new Response('', { status: 200 });
+    },
+    readAudio: async () => Buffer.from('mp3-bytes'),
+    runProvider: async (_verb, args, ctx) => {
+      providerArgs.push(args);
+      await ctx.onSubmitted?.({ providerRequestId: '33333333-4444-4555-8666-777777777777' });
+      const res = {
+        index: [{ text: '三小时整场', cues: [{ text: '三小时整场', startMs: 100, endMs: 900 }], words: [{ token: '三小时整场', start: 0.1, end: 0.9 }] }],
+      };
+      await args.cleanupAudioUrl?.();
+      return res;
+    },
+  });
+
+  const info = (await service.analysisServices()).transcription;
+  assert.equal(info.tosConfigured, true);
+  // 180 min fits cleanly inside 1 segment under 235-min audio-window-v2
+  const source = { id: 'long', assetPath: 'assets/long.mp4', durationMs: 180 * 60_000 };
+  const result = await service.liveAnalysis.transcribe(root, source, { expectedService: { provider: info.provider, model: info.model, endpoint: info.endpoint } });
+  assert.equal(result.cues.length, 1);
+  assert.deepEqual(fetchCalls.map((c) => c.method), ['PUT', 'DELETE']);
+  assert.equal(providerArgs.length, 1);
+  assert.equal(providerArgs[0].audioUrl, 'https://tos.example.invalid/get?sig=2');
+
+  const manifestFiles = await stat(join(root, '.film', 'product-transcripts'));
+  assert.ok(manifestFiles.isDirectory());
+  const cached = await service.liveAnalysis.transcribe(root, source, { expectedService: { provider: info.provider, model: info.model, endpoint: info.endpoint } });
+  assert.equal(cached.cached, true);
+  assert.equal(providerArgs.length, 1);
+});

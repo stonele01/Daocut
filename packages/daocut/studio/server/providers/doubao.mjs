@@ -118,9 +118,9 @@ export function resolveDoubaoAsrConfig(options = {}) {
  * Build Volcengine Seed-ASR / BigModel ASR request payload.
  * Explicitly locks `enable_ddc: false` and `enable_itn: true` to preserve exact word-level mouth-sync bounds.
  * @param {ReturnType<typeof resolveDoubaoAsrConfig>} config
- * @param {{ audioBase64: string, audioFormat: string, productNames?: unknown, disableOptionalExtensions?: boolean }} params
+ * @param {{ audioBase64?: string, audioUrl?: string, audioFormat: string, productNames?: unknown, disableOptionalExtensions?: boolean }} params
  */
-export function buildDoubaoRequestBody(config, { audioBase64, audioFormat, productNames, disableOptionalExtensions = false }) {
+export function buildDoubaoRequestBody(config, { audioBase64 = '', audioUrl = '', audioFormat, productNames, disableOptionalExtensions = false }) {
   /** @type {Record<string, any>} */
   const request = {
     model_name: 'bigmodel',
@@ -143,7 +143,7 @@ export function buildDoubaoRequestBody(config, { audioBase64, audioFormat, produ
   }
   return {
     user: { uid: 'daocut-local' },
-    audio: { data: audioBase64, format: audioFormat },
+    audio: audioUrl ? { url: audioUrl, format: audioFormat } : { data: audioBase64, format: audioFormat },
     request,
   };
 }
@@ -355,18 +355,41 @@ async function runFlash(ctx, config, src, bytes, audioFormat, outerRequestId, fa
   };
 }
 
-/** @param {Record<string, unknown>} args @param {any} ctx @param {ReturnType<typeof resolveDoubaoAsrConfig>} config @param {string} src @param {Buffer} bytes @param {string} audioFormat @param {string} requestId */
-async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId) {
+/** @param {Record<string, unknown>} args @param {any} ctx @param {ReturnType<typeof resolveDoubaoAsrConfig>} config @param {string} src @param {Buffer | null} bytes @param {string} audioFormat @param {string} requestId @param {{ resumeProviderRequestId?: string, audioUrl?: string, cleanupAudioUrl?: (() => Promise<void>) | null }} [options] */
+async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId, options = {}) {
   const anyCtx = /** @type {any} */ (ctx);
   const timeoutMs = Number.isFinite(ctx?.timeoutMs) && ctx.timeoutMs > 0 ? ctx.timeoutMs : STANDARD_TIMEOUT_MS;
   const fastMs = Number.isFinite(ctx?.fastPollIntervalMs) && ctx.fastPollIntervalMs > 0 ? ctx.fastPollIntervalMs : STANDARD_FAST_POLL_INTERVAL_MS;
   const slowMs = Number.isFinite(ctx?.slowPollIntervalMs) && ctx.slowPollIntervalMs > 0 ? ctx.slowPollIntervalMs : STANDARD_SLOW_POLL_INTERVAL_MS;
   const fastWindowMs = Number.isFinite(ctx?.fastPollWindowMs) && ctx.fastPollWindowMs >= 0 ? ctx.fastPollWindowMs : STANDARD_FAST_POLL_WINDOW_MS;
-  const audioBase64 = bytes.toString('base64');
-  const secrets = [ctx.key, audioBase64];
+  const resumeId = typeof options?.resumeProviderRequestId === 'string' && /^[a-f0-9-]{36}$/i.test(options.resumeProviderRequestId)
+    ? options.resumeProviderRequestId
+    : '';
+  let audioUrl = typeof options?.audioUrl === 'string' && options.audioUrl ? options.audioUrl : '';
+  /** @type {(() => Promise<void>) | null} */
+  let cleanupAudioUrl = typeof options?.cleanupAudioUrl === 'function' ? options.cleanupAudioUrl : null;
+  const prepareFn = /** @type {((input: { bytes: Buffer, format: string, signal: AbortSignal }) => Promise<{ getUrl?: string, cleanup?: () => Promise<void> }>) | undefined} */ (args?.prepareAudioUrl ?? anyCtx?.prepareAudioUrl);
+  if (!resumeId && !audioUrl && typeof prepareFn === 'function') {
+    if (!bytes?.length) throw new Error('Doubao requires non-empty audio. No audio was uploaded.');
+    const prepared = await prepareFn({ bytes, format: audioFormat, signal: ctx.signal });
+    audioUrl = typeof prepared?.getUrl === 'string' ? prepared.getUrl : '';
+    if (typeof prepared?.cleanup === 'function') cleanupAudioUrl = prepared.cleanup;
+  }
+  const safeCleanup = async () => {
+    if (!cleanupAudioUrl) return;
+    const fn = cleanupAudioUrl;
+    cleanupAudioUrl = null;
+    await fn().catch(() => {});
+  };
+
+  const audioBase64 = resumeId || audioUrl ? '' : (bytes ? bytes.toString('base64') : '');
+  const secrets = [ctx.key, audioBase64, audioUrl].filter(Boolean);
   const productNames = args?.productNames ?? anyCtx?.productNames;
   const submitWith = async (/** @type {string} */ activeId, /** @type {boolean} */ disableOptionalExtensions) => {
-    const reqBody = buildDoubaoRequestBody(config, { audioBase64, audioFormat, productNames, disableOptionalExtensions });
+    if (typeof anyCtx?.onSubmitting === 'function') {
+      await anyCtx.onSubmitting({ providerRequestId: activeId, requestId, model: config.resourceId });
+    }
+    const reqBody = buildDoubaoRequestBody(config, { audioBase64, audioUrl, audioFormat, productNames, disableOptionalExtensions });
     const res = await postWithReconnect(() => fetch(config.submitEndpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(180_000)]),
       headers: {
@@ -381,65 +404,88 @@ async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId
     return { res, reqBody };
   };
 
-  let activeRequestId = requestId;
-  let { res: submitRes, reqBody } = await submitWith(activeRequestId, false);
-  let submitStatus = submitRes.headers.get('X-Api-Status-Code');
-  let submitMessage = submitRes.headers.get('X-Api-Message') || '';
-  const hasOptionalExtensions = Boolean(
-    reqBody.request.enable_emotion_detection
-    || reqBody.request.show_speech_rate
-    || reqBody.request.show_volume
-    || reqBody.request.enable_speaker_info
-    || reqBody.request.corpus,
-  );
+  let activeRequestId = resumeId || requestId;
   let degradedExtensions = false;
   let degradedReason = '';
 
-  // Level-1 graceful fallback: when submit explicitly refuses optional 2.0 parameters or permissions before queueing,
-  // strip optional 2.0 extensions and retry standard submit once with a fresh request ID.
-  // Never retry after 20000000 acceptance or on auth (401), billing (402), rate-limit (429), or 5xx responses.
-  const canDegradeSubmit = hasOptionalExtensions
-    && submitStatus !== '20000000'
-    && submitRes.status !== 401
-    && submitRes.status !== 402
-    && submitRes.status !== 429
-    && submitRes.status < 500
-    && (submitRes.status === 400 || submitRes.status === 403 || submitStatus === '45000001' || submitStatus === '45000010');
-  if (canDegradeSubmit) {
-    degradedExtensions = true;
-    degradedReason = submitMessage || (submitStatus ? `status ${submitStatus}` : `HTTP ${submitRes.status}`);
-    activeRequestId = randomUUID();
-    ({ res: submitRes, reqBody } = await submitWith(activeRequestId, true));
-    submitStatus = submitRes.headers.get('X-Api-Status-Code');
-    submitMessage = submitRes.headers.get('X-Api-Message') || '';
-  }
+  if (!resumeId) {
+    let { res: submitRes, reqBody } = await submitWith(activeRequestId, false);
+    let submitStatus = submitRes.headers.get('X-Api-Status-Code');
+    let submitMessage = submitRes.headers.get('X-Api-Message') || '';
+    const hasOptionalExtensions = Boolean(
+      reqBody.request.enable_emotion_detection
+      || reqBody.request.show_speech_rate
+      || reqBody.request.show_volume
+      || reqBody.request.enable_speaker_info
+      || reqBody.request.corpus,
+    );
 
-  // Level-2 graceful fallback: if basic 2.0 submit still fails explicitly due to missing 2.0 permission (403 / 45000010 / 45000030),
-  // fall back once to Flash basic mode and mark degradedToFlash so downstream uses local acoustic/visual fallbacks.
-  const canDegradeToFlash = config.allowFlashFallback !== false
-    && config.resourceId === DOUBAO_STANDARD_MODEL
-    && submitStatus !== '20000000'
-    && submitRes.status !== 401
-    && submitRes.status !== 402
-    && submitRes.status !== 429
-    && submitRes.status < 500
-    && (submitRes.status === 403 || submitStatus === '45000010' || submitStatus === '45000030');
-  if (canDegradeToFlash) {
-    const flashReason = submitMessage || (submitStatus ? `status ${submitStatus}` : `HTTP ${submitRes.status}`);
-    return runFlash(ctx, config, src, bytes, audioFormat, requestId, {
-      activeRequestId: randomUUID(),
-      degradedExtensions: true,
-      degradedToFlash: true,
-      degradedReason: degradedReason || flashReason,
-    });
-  }
+    const canDegradeSubmit = hasOptionalExtensions
+      && submitStatus !== '20000000'
+      && submitRes.status !== 401
+      && submitRes.status !== 402
+      && submitRes.status !== 429
+      && submitRes.status < 500
+      && (submitRes.status === 400 || submitRes.status === 403 || submitStatus === '45000001' || submitStatus === '45000010');
+    if (canDegradeSubmit) {
+      if (typeof anyCtx?.onSubmitRejected === 'function') {
+        await anyCtx.onSubmitRejected({ providerRequestId: activeRequestId, requestId, httpStatus: submitRes.status, serviceStatus: submitStatus });
+      }
+      degradedExtensions = true;
+      degradedReason = submitMessage || (submitStatus ? `status ${submitStatus}` : `HTTP ${submitRes.status}`);
+      activeRequestId = randomUUID();
+      ({ res: submitRes, reqBody } = await submitWith(activeRequestId, true));
+      submitStatus = submitRes.headers.get('X-Api-Status-Code');
+      submitMessage = submitRes.headers.get('X-Api-Message') || '';
+    }
 
-  if (!submitRes.ok) {
-    if (submitRes.status === 402) throw Object.assign(noBalance(NAME), { diagnostic: '服务返回 HTTP 402（余额或计费问题）' });
-    throw Object.assign(new Error(`Doubao Standard 2.0 submit HTTP ${submitRes.status}${submitMessage ? ` (${submitMessage})` : ''}. Request id: ${activeRequestId}. Not retried.`), { diagnostic: `标准版 2.0 提交返回 HTTP ${submitRes.status}` });
-  }
-  if (submitStatus !== '20000000') {
-    throw Object.assign(new Error(`Doubao Standard 2.0 submit returned status ${submitStatus || 'unknown'}${submitMessage ? ` (${submitMessage})` : ''}. Request id: ${activeRequestId}. Not retried.`), { diagnostic: `标准版 2.0 提交未受理（${submitStatus || '未知状态'}）` });
+    const canDegradeToFlash = config.allowFlashFallback !== false
+      && !audioUrl
+      && Boolean(bytes && bytes.length <= 20_000_000)
+      && config.resourceId === DOUBAO_STANDARD_MODEL
+      && submitStatus !== '20000000'
+      && submitRes.status !== 401
+      && submitRes.status !== 402
+      && submitRes.status !== 429
+      && submitRes.status < 500
+      && (submitRes.status === 403 || submitStatus === '45000010' || submitStatus === '45000030');
+    if (canDegradeToFlash && bytes) {
+      if (typeof anyCtx?.onSubmitRejected === 'function') {
+        await anyCtx.onSubmitRejected({ providerRequestId: activeRequestId, requestId, httpStatus: submitRes.status, serviceStatus: submitStatus });
+      }
+      const flashReason = submitMessage || (submitStatus ? `status ${submitStatus}` : `HTTP ${submitRes.status}`);
+      return runFlash(ctx, config, src, bytes, audioFormat, requestId, {
+        activeRequestId: randomUUID(),
+        degradedExtensions: true,
+        degradedToFlash: true,
+        degradedReason: degradedReason || flashReason,
+      });
+    }
+
+    if (!submitRes.ok) {
+      const definiteReject = submitRes.status < 500;
+      if (definiteReject) {
+        if (typeof anyCtx?.onSubmitRejected === 'function') {
+          await anyCtx.onSubmitRejected({ providerRequestId: activeRequestId, requestId, httpStatus: submitRes.status, serviceStatus: submitStatus });
+        }
+        await safeCleanup();
+      }
+      if (submitRes.status === 402) throw Object.assign(noBalance(NAME), { diagnostic: '服务返回 HTTP 402（余额或计费问题）' });
+      throw Object.assign(new Error(`Doubao Standard 2.0 submit HTTP ${submitRes.status}${submitMessage ? ` (${submitMessage})` : ''}. Request id: ${activeRequestId}. Not retried.`), { diagnostic: `标准版 2.0 提交返回 HTTP ${submitRes.status}` });
+    }
+    if (submitStatus !== '20000000') {
+      const uncertainServerError = /^5\d{7}$/.test(submitStatus ?? '');
+      if (!uncertainServerError) {
+        if (typeof anyCtx?.onSubmitRejected === 'function') {
+          await anyCtx.onSubmitRejected({ providerRequestId: activeRequestId, requestId, httpStatus: submitRes.status, serviceStatus: submitStatus });
+        }
+        await safeCleanup();
+      }
+      throw Object.assign(new Error(`Doubao Standard 2.0 submit returned status ${submitStatus || 'unknown'}${submitMessage ? ` (${submitMessage})` : ''}. Request id: ${activeRequestId}. Not retried.`), { diagnostic: `标准版 2.0 提交未受理（${submitStatus || '未知状态'}）` });
+    }
+    if (typeof anyCtx?.onSubmitted === 'function') {
+      await anyCtx.onSubmitted({ providerRequestId: activeRequestId, requestId, model: config.resourceId });
+    }
   }
 
   const queryEndpoint = config.queryEndpoint ?? DOUBAO_STANDARD_QUERY_ENDPOINT;
@@ -475,6 +521,7 @@ async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId
     let body;
     try { body = await queryRes.json(); }
     catch {
+      await safeCleanup();
       throw Object.assign(new Error(`Doubao response could not be read and may have charged. Check the console before retrying. Request id: ${activeRequestId}. Not retried.`), { diagnostic: '标准版 2.0 查询回包未能完整读取' });
     }
     if (ctx.onResponse && body !== undefined) {
@@ -487,6 +534,7 @@ async function runStandard(args, ctx, config, src, bytes, audioFormat, requestId
         body: archivedBody(body, secrets),
       });
     }
+    await safeCleanup();
     let result;
     try { result = doubaoResult(body, queryStatus, { allowUtteranceFallback: true }); }
     catch (error) {
@@ -515,10 +563,31 @@ export default {
     const src = needed(args, 'src');
     const anyCtx = /** @type {any} */ (ctx);
     const config = resolveDoubaoAsrConfig(args?.asrConfig ?? anyCtx?.asrConfig);
-    const bytes = Buffer.from(await ctx.read(src));
-    if (!bytes.length || bytes.length >= 100_000_000) throw new Error('Doubao requires audio smaller than 100 MB. No audio was uploaded.');
-    const audioFormat = detectAudioFormat(src, bytes, args?.audioFormat ?? anyCtx?.audioFormat);
     const requestId = typeof args.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(args.requestId) ? args.requestId : randomUUID();
+    const resumeProviderRequestId = typeof args?.resumeProviderRequestId === 'string' && /^[a-f0-9-]{36}$/i.test(args.resumeProviderRequestId)
+      ? args.resumeProviderRequestId
+      : '';
+    const explicitAudioUrl = typeof args?.audioUrl === 'string' && args.audioUrl ? args.audioUrl : '';
+    const cleanupAudioUrl = typeof args?.cleanupAudioUrl === 'function'
+      ? args.cleanupAudioUrl
+      : (typeof anyCtx?.cleanupAudioUrl === 'function' ? anyCtx.cleanupAudioUrl : null);
+
+    if (config.mode === 'standard' && (resumeProviderRequestId || explicitAudioUrl)) {
+      const audioFormat = detectAudioFormat(src, Buffer.alloc(0), args?.audioFormat ?? anyCtx?.audioFormat);
+      return runStandard(args, ctx, config, src, null, audioFormat, requestId, {
+        resumeProviderRequestId,
+        audioUrl: explicitAudioUrl,
+        cleanupAudioUrl,
+      });
+    }
+
+    const bytes = Buffer.from(await ctx.read(src));
+    const hasPrepareAudioUrl = config.mode === 'standard' && typeof (args?.prepareAudioUrl ?? anyCtx?.prepareAudioUrl) === 'function';
+    const maxBytes = hasPrepareAudioUrl ? 500_000_000 : 100_000_000;
+    if (!bytes.length || bytes.length >= maxBytes) {
+      throw new Error(`Doubao requires audio smaller than ${hasPrepareAudioUrl ? '500 MB' : '100 MB'}. No audio was uploaded.`);
+    }
+    const audioFormat = detectAudioFormat(src, bytes, args?.audioFormat ?? anyCtx?.audioFormat);
     if (config.mode === 'standard') return runStandard(args, ctx, config, src, bytes, audioFormat, requestId);
     return runFlash(ctx, config, src, bytes, audioFormat, requestId);
   },

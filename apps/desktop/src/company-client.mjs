@@ -74,7 +74,7 @@ export function validateCompanyProfile(input, { allowLoopbackHttp = false } = {}
 /** HTTPS uses ordinary chain, hostname and expiry checks with the imported company CA. No redirects. */
 export function companyRequest(profile, endpoint, { method = 'GET', token, body, timeoutMs = 12000, allowLoopbackHttp = false } = {}) {
   const trusted = validateCompanyProfile(profile, { allowLoopbackHttp });
-  if (!/^\/[a-z]+$/.test(endpoint) && !/^\/feedback\/[A-Za-z0-9-]{1,80}$/.test(endpoint) && !/^\/quota\/(reserve|settle|release)$/.test(endpoint) && !/^\/shared-analysis\/(status|claim|submitted|complete|fail|retry|versions|catalog)$/.test(endpoint)) return Promise.reject(fault('未知公司接口。'));
+  if (!/^\/[a-z]+$/.test(endpoint) && endpoint !== '/asr-audio/presign' && !/^\/feedback\/[A-Za-z0-9-]{1,80}$/.test(endpoint) && !/^\/quota\/(reserve|settle|release)$/.test(endpoint) && !/^\/shared-analysis\/(status|claim|submitted|complete|fail|retry|versions|catalog)$/.test(endpoint)) return Promise.reject(fault('未知公司接口。'));
   const url = new URL('/api/company' + endpoint, trusted.serverUrl);
   const bytes = body === undefined ? null : Buffer.from(JSON.stringify(body));
   return new Promise((resolve, reject) => {
@@ -225,6 +225,13 @@ export function createCompanyClient({ dataDir, appVersion, platform = process.pl
       ? { serverUrl: profile.serverUrl, userId: current.user.id, epoch } : null,
     quota: (identity) => authenticated('/quota', {}, identity),
     settings: (identity) => authenticated('/settings', {}, identity),
+    presignAsrAudio: (input = {}, identity) => authenticated('/asr-audio/presign', {
+      method: 'POST',
+      body: {
+        ...(typeof input?.contentType === 'string' && input.contentType.trim() ? { contentType: input.contentType.trim() } : {}),
+        ...(typeof input?.ext === 'string' && input.ext.trim() ? { ext: input.ext.trim() } : {}),
+      },
+    }, identity),
     reserveQuota: (input, identity) => authenticated('/quota/reserve', { method: 'POST', body: { id: input.id, model: input.model, reservedTokens: input.reservedTokens, appVersion } }, identity),
     releaseQuota: (id, identity) => authenticated('/quota/release', { method: 'POST', body: { id, reason: 'not-sent' } }, identity),
     settleQuota: (event, identity) => authenticated('/quota/settle', { method: 'POST', body: { event } }, identity),

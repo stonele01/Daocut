@@ -19,7 +19,7 @@ export const TEXT_OPENING_POLICY = 'curated-openings-v1';
 export const TEXT_STRUCTURE_WINDOW_VERSION = 'cue-byte-windows-v1';
 export const TEXT_CUE_ENCODING = 'indexed-cues-v1';
 export const LEGACY_TEXT_CUE_ENCODING = 'array-positions-v1';
-export const DEEPSEEK_TEXT_POLICY = Object.freeze({ maxOutputTokens: 65536, reasoningEffort: 'high', outputFormat: 'json_object' });
+export const DEEPSEEK_TEXT_POLICY = Object.freeze({ maxOutputTokens: 65536, reasoningEffort: 'medium', outputFormat: 'json_object' });
 export const DEEPSEEK_DISCOVERY_POLICY = Object.freeze({ maxOutputTokens: 65536, reasoningEffort: 'medium', outputFormat: 'json_object' });
 export const DEEPSEEK_COMPOSITION_POLICY = Object.freeze({ ...DEEPSEEK_TEXT_POLICY, maxOutputTokens: 65536 });
 /** A stronger default applies to new requests; it does not invalidate saved

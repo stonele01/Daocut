@@ -321,7 +321,7 @@ test('injected DeepSeek client uses only fake fetch and returns parsed output', 
     const body = JSON.parse(options.body);
     assert.equal(body.input[0].role, 'system');
     assert.equal(body.max_output_tokens, 65536);
-    assert.deepEqual(body.reasoning, { effort: 'high' });
+    assert.deepEqual(body.reasoning, { effort: 'medium' });
     assert.deepEqual(body.text, { format: { type: 'json_object' } });
     return { ok: true, json: async () => ({ status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify({ candidates: [item], issues: [] }) }] }] }) };
   } });

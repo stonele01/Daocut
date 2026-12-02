@@ -96,6 +96,7 @@ function extractResponsesText(body) {
  *   apiFormat?: 'auto' | 'chat' | 'responses',
  *   timeoutMs?: number,
  *   maxOutputTokens?: number,
+ *   reasoningEffort?: 'low' | 'medium' | 'high',
  *   allowCustomEndpoint?: boolean,
  * }} options
  */
@@ -105,6 +106,7 @@ export function createDeepSeekVisionClient({
   apiFormat = 'auto',
   timeoutMs = 90_000,
   maxOutputTokens = 2048,
+  reasoningEffort = 'low',
   allowCustomEndpoint = false,
 }) {
   if (typeof getConfig !== 'function' || typeof fetchImpl !== 'function') {
@@ -177,6 +179,7 @@ export function createDeepSeekVisionClient({
         : {
           model,
           max_output_tokens: maxOutputTokens,
+          reasoning: { effort: reasoningEffort },
           text: { format: { type: 'json_object' } },
           input: [
             { role: 'system', content: system },

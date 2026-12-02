@@ -26,6 +26,18 @@ export function createDesktopTextService({ roster, company = () => null, quota =
       try { return (await client.settings())?.settings ?? null; }
       catch { return null; }
     }
+    if (message?.operation === 'company-asr-presign') {
+      const client = company();
+      const current = client?.state?.();
+      if (!client || !current?.configured || current.status !== 'signed-in') {
+        throw Object.assign(new Error('请先登录公司账号后再使用 TOS 长音频直传'), { code: 'COMPANY_AUTH_REQUIRED' });
+      }
+      const res = await client.presignAsrAudio({
+        ...(typeof message.contentType === 'string' ? { contentType: message.contentType } : {}),
+        ...(typeof message.ext === 'string' ? { ext: message.ext } : {}),
+      });
+      return res?.presign ?? null;
+    }
     if (message?.operation === 'public-config') return roster()?.analysisModel() ?? null;
     if (message?.operation === 'public-visual-config') return roster()?.visualModel() ?? null;
     if (message?.operation === 'execute-deepseek-vision') {

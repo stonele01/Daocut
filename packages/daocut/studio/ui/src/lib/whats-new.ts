@@ -17,6 +17,30 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.103', date: '2026-12-03', notes: {
+      en: [
+        { kind: 'new', text: 'Added 235-minute single-segment Doubao ASR 2.0 transcription via Volcengine TOS temporary presigned direct upload, with admin TOS configuration and safe query-only resume.' },
+        { kind: 'improved', text: 'Tuned DeepSeek speech analysis and composition reasoning effort to medium and visual review to low, cutting token cost while preserving full shared cache compatibility.' },
+      ],
+      'zh-CN': [
+        { kind: 'new', text: '新增豆包 ASR 2.0 火山引擎 TOS 临时预签名直传，支持单段最长 235 分钟整场转写、管理后台配置与安全只查不重传恢复。' },
+        { kind: 'improved', text: '将 DeepSeek 话术分析与拼结构推理深度调优至中档（medium）、视觉核查调为低档（low），大幅降低费用消耗并保持原有共享缓存 100% 兼容。' },
+      ],
+      ja: [
+        { kind: 'new', text: 'Volcengine TOS の一時署名付きダイレクトアップロードによる Doubao ASR 2.0 最大235分の単一区間文字起こし、管理画面でのTOS設定、および安全な照会専用再開に対応しました。' },
+        { kind: 'improved', text: 'DeepSeek の話術分析と構成の推論深度を medium（画像確認は low）に最適化し、共有キャッシュの完全互換を保ったままトークンコストを大幅に削減しました。' },
+      ],
+      ko: [
+        { kind: 'new', text: 'Volcengine TOS 임시 사전 서명 직접 업로드를 통한 Doubao ASR 2.0 최대 235분 단일 구간 전사, 관리자 TOS 설정 및 안전한 조회 전용 재개를 추가했습니다.' },
+        { kind: 'improved', text: 'DeepSeek 화법 분석 및 구조 조합의 추론 강도를 medium(시각 검토는 low)으로 조정해 기존 공유 캐시 100% 호환을 유지하면서 토큰 비용을 크게 절감했습니다.' },
+      ],
+      es: [
+        { kind: 'new', text: 'Se añade transcripción Doubao ASR 2.0 de hasta 235 minutos por segmento mediante carga directa prefirmada temporal en Volcengine TOS, con configuración TOS en administración y reanudación segura solo por consulta.' },
+        { kind: 'improved', text: 'Se ajustó el nivel de razonamiento de DeepSeek a medio en análisis y composición (y bajo en revisión visual), reduciendo costes de tokens sin perder compatibilidad con la caché compartida.' },
+      ],
+    },
+  },
+  {
     version: '0.2.102', date: '2026-12-01', notes: {
       en: [
         { kind: 'improved', text: 'Moved the whole-live analysis control into the left status card and hide it once normal product analysis is ready.' },

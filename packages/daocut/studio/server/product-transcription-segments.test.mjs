@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, realpath, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { transcribeProductSource, readProductTranscript, confirmProductTranscript, confirmCachedProductTranscript } from './product-transcription.mjs';
+import { createProductWorkflow } from './product-workflow.mjs';
+import { writeProductAnalysis } from './product-analysis.mjs';
+import { AUDIO_SEGMENT_POLICY, LONG_AUDIO_SEGMENT_POLICY, audioSegmentManifestIdentity, planAudioSegments } from './transcription-segments.mjs';
+import doubao, { DOUBAO_STANDARD_MODEL, resolveDoubaoAsrConfig } from './providers/doubao.mjs';
 
 async function fixture(t) {
   const base = resolve(import.meta.dirname, '../../../../.tmp/transcript-seams-20261104/backend');
@@ -149,4 +154,251 @@ test('segment success on disk resumes next segment without a second upload', asy
   const result = await transcribeProductSource(root, source, { ...options, runProvider });
   assert.equal(result.cues.length, 2);
   assert.deepEqual(uploads, ['audio-1', 'audio-2']);
+});
+
+test('queued 20000000 providerRequestId resumes directly via query without re-extracting audio or re-uploading to TOS', async t => {
+  const { root } = await fixture(t);
+  const longSource = { id: 'long-source', assetPath: 'assets/source.mp4', durationMs: 30 * 60_000 };
+  const longPolicy = { version: 'audio-window-v2', targetMs: 235 * 60_000, overlapMs: 10_000 };
+  const providerUuid = '44444444-5555-4666-8777-888888888888';
+  let extractCalls = 0;
+  let presignCalls = 0;
+  let resumeCalls = 0;
+
+  await assert.rejects(
+    transcribeProductSource(root, longSource, {
+      getKey: options.getKey,
+      audioPolicy: longPolicy,
+      readAudio: async () => { extractCalls++; return Buffer.from('mp3-data'); },
+      prepareAudioUrl: async () => { presignCalls++; return { getUrl: 'https://tos.invalid/1.mp3', cleanup: async () => {} }; },
+      runProvider: async (_verb, args, ctx) => {
+        assert.equal(args.audioUrl, 'https://tos.invalid/1.mp3');
+        await ctx.onSubmitted({ providerRequestId: providerUuid });
+        throw Object.assign(new Error('network drop during poll'), { diagnostic: '轮询网络中断' });
+      },
+    }),
+    /may have begun/,
+  );
+  assert.equal(extractCalls, 1);
+  assert.equal(presignCalls, 1);
+
+  const resumed = await transcribeProductSource(root, longSource, {
+    getKey: options.getKey,
+    audioPolicy: longPolicy,
+    retryUncertain: true,
+    readAudio: async () => { extractCalls++; return Buffer.from('should-not-run'); },
+    prepareAudioUrl: async () => { presignCalls++; throw new Error('must not re-upload on resume'); },
+    runProvider: async (_verb, args) => {
+      resumeCalls++;
+      assert.equal(args.resumeProviderRequestId, providerUuid);
+      return row('续传成功', 500);
+    },
+  });
+  assert.equal(extractCalls, 1);
+  assert.equal(presignCalls, 1);
+  assert.equal(resumeCalls, 1);
+  assert.equal(resumed.cues[0].text, '续传成功');
+
+  const manifestPath = join(root, '.film', 'product-transcripts', createHash('sha256').update(longSource.id).digest('hex') + '.json.segments.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.equal(manifest.segments.length, 1);
+  assert.equal(manifest.segments[0].status, 'complete');
+  assert.equal(manifest.segments[0].providerRequestId, providerUuid);
+});
+
+test('workflow shared contract resolves existing v1 segment manifest before preparing task even when v2 TOS is enabled', async t => {
+  const { root } = await fixture(t);
+  const longSource = { id: 'long-v1', assetPath: 'assets/source.mp4', durationMs: 30 * 60_000 };
+  await writeProductAnalysis(root, { version: 1, sources: [longSource], products: [], intervals: [], candidates: [] }, async () => ({ duration: 30 * 60 }));
+
+  const videoPath = await realpath(join(root, 'assets', 'source.mp4'));
+  const st = await stat(videoPath);
+  const fp = { path: videoPath, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+  const legacySegments = planAudioSegments(longSource.durationMs, AUDIO_SEGMENT_POLICY);
+  assert.equal(legacySegments.length, 2);
+
+  // Compute historical v1 identity with original baseline serialization formula (not the new helper),
+  // preserving non-canonical property order { path, size, mtimeMs, ctimeMs } stored in old.fingerprint.
+  const validLegacyIdentity = createHash('sha256').update(JSON.stringify({
+    sourceId: longSource.id,
+    assetPath: longSource.assetPath,
+    fingerprint: fp,
+    durationMs: longSource.durationMs,
+    plan: legacySegments,
+    policyVersion: AUDIO_SEGMENT_POLICY.version,
+    model: DOUBAO_STANDARD_MODEL,
+    audio: 'mp3-16k-mono-32k',
+  })).digest('hex');
+  assert.equal(validLegacyIdentity, audioSegmentManifestIdentity({
+    source: longSource,
+    fingerprint: fp,
+    plan: legacySegments,
+    policy: AUDIO_SEGMENT_POLICY,
+    modelTag: DOUBAO_STANDARD_MODEL,
+  }));
+
+  const hashId = createHash('sha256').update(longSource.id).digest('hex');
+  await mkdir(join(root, '.film', 'product-transcripts'), { recursive: true });
+  await writeFile(join(root, '.film', 'product-transcripts', `${hashId}.json`), JSON.stringify({
+    version: 1,
+    status: 'pending',
+    sourceId: longSource.id,
+    assetPath: longSource.assetPath,
+    durationMs: longSource.durationMs,
+    fingerprint: fp,
+    segmented: true,
+  }));
+  await writeFile(join(root, '.film', 'product-transcripts', `${hashId}.json.segments.json`), JSON.stringify({
+    version: 1,
+    identity: validLegacyIdentity,
+    sourceId: longSource.id,
+    durationMs: longSource.durationMs,
+    segments: legacySegments.map((seg, idx) => ({ ...seg, status: idx === 0 ? 'complete' : 'pending' })),
+  }));
+
+  const preparedContracts = [];
+  const workflow = createProductWorkflow({
+    probeSource: async () => ({ duration: 30 * 60 }),
+    analysisServices: async () => ({
+      transcription: { enabled: true, provider: 'doubao', model: DOUBAO_STANDARD_MODEL, endpoint: 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/submit', mode: 'standard', tosConfigured: true },
+      text: { enabled: false, provider: 'deepseek', model: '', endpoint: '' },
+    }),
+    liveAnalysis: {
+      view: async () => ({ transcription: { status: 'failed', retryRequired: true } }),
+    },
+    discovery: { view: async () => ({ status: 'idle' }) },
+    sharedAnalysis: {
+      prepare: async (_root, _source, opts) => {
+        preparedContracts.push(opts.contract);
+        return { mode: 'publish', taskKey: 't1', sourceIdentity: 's1', dataHash: 'd1', inputHash: createHash('sha256').update(JSON.stringify(opts.contract)).digest('hex') };
+      },
+    },
+  });
+
+  const planned = await workflow.plan(root, { action: 'transcription', sourceId: longSource.id, retry: true });
+  assert.equal(planned.audioSegments.length, 2);
+  assert.equal(planned.totalRequests, 2);
+  assert.equal(planned.reusedRequests, 1);
+  assert.equal(preparedContracts.length, 1);
+  assert.equal(preparedContracts[0].audioPolicy.version, AUDIO_SEGMENT_POLICY.version);
+  assert.notEqual(preparedContracts[0].audioPolicy.version, LONG_AUDIO_SEGMENT_POLICY.version);
+
+  // Mismatched/stale manifest identity must NOT downgrade shared contract or count completed segments as reusable
+  await writeFile(join(root, '.film', 'product-transcripts', `${hashId}.json.segments.json`), JSON.stringify({
+    version: 1,
+    identity: 'wrong-or-corrupted-identity',
+    sourceId: longSource.id,
+    durationMs: longSource.durationMs,
+    segments: legacySegments.map((seg, idx) => ({ ...seg, status: idx === 0 ? 'complete' : 'pending' })),
+  }));
+  const fallbackV2 = await workflow.plan(root, { action: 'transcription', sourceId: longSource.id, retry: true });
+  assert.equal(fallbackV2.audioSegments.length, 1);
+  assert.equal(fallbackV2.totalRequests, 1);
+  assert.equal(fallbackV2.reusedRequests, 0);
+  assert.equal(preparedContracts.at(-1).audioPolicy.version, LONG_AUDIO_SEGMENT_POLICY.version);
+});
+
+test('uncertain submit with lost response after extension degrade persists fresh providerRequestId before submit and resumes via query only', async t => {
+  const { root } = await fixture(t);
+  const longSource = { id: 'uncertain-submit-socket', assetPath: 'assets/source.mp4', durationMs: 30 * 60_000 };
+  const longPolicy = { version: 'audio-window-v2', targetMs: 235 * 60_000, overlapMs: 10_000 };
+  const seenSubmits = [];
+  const seenQueries = [];
+  let submitCount = 0;
+
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const reqId = String(req.headers['x-api-request-id'] || '');
+      if (req.url === '/submit') {
+        submitCount++;
+        seenSubmits.push(reqId);
+        if (submitCount === 1) {
+          // Optional extension rejected -> triggers fresh UUID degraded submit
+          res.writeHead(400, { 'X-Api-Status-Code': '45000001', 'X-Api-Message': 'unsupported extension' });
+          res.end('{}');
+          return;
+        }
+        // Second submit accepted server-side, then response socket drops before 20000000 reaches client!
+        req.socket.destroy();
+        return;
+      }
+      if (req.url === '/query') {
+        seenQueries.push(reqId);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '20000000' });
+        res.end(JSON.stringify({
+          audio_info: { duration: 1000 },
+          result: {
+            text: '丢包后只查恢复',
+            utterances: [{ text: '丢包后只查恢复', start_time: 100, end_time: 700, words: [{ text: '丢包后只查恢复', start_time: 100, end_time: 700 }] }],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const asrConfig = resolveDoubaoAsrConfig({
+    mode: 'standard',
+    submitEndpoint: `http://127.0.0.1:${port}/submit`,
+    queryEndpoint: `http://127.0.0.1:${port}/query`,
+    enableEmotion: true,
+    allowFlashFallback: false,
+  });
+
+  let extractCalls = 0;
+  let presignCalls = 0;
+  const lifecycleEvents = [];
+  await assert.rejects(
+    transcribeProductSource(root, longSource, {
+      getKey: async () => 'synthetic-key',
+      audioPolicy: longPolicy,
+      asrConfig,
+      readAudio: async () => { extractCalls++; return Buffer.from('mp3-data'); },
+      prepareAudioUrl: async () => { presignCalls++; return { getUrl: 'https://tos.invalid/1.mp3', cleanup: async () => {} }; },
+      runProvider: (verb, args, ctx) => doubao.run(verb, args, {
+        ...ctx,
+        fastPollIntervalMs: 5,
+        slowPollIntervalMs: 5,
+        onSubmitting: async (ev) => { lifecycleEvents.push(['submitting', ev.providerRequestId]); await ctx.onSubmitting?.(ev); },
+        onSubmitRejected: async (ev) => { lifecycleEvents.push(['rejected', ev.providerRequestId]); await ctx.onSubmitRejected?.(ev); },
+        onSubmitted: async (ev) => { lifecycleEvents.push(['submitted', ev.providerRequestId]); await ctx.onSubmitted?.(ev); },
+      }),
+    }),
+    /may have begun/,
+  );
+  assert.equal(extractCalls, 1);
+  assert.equal(presignCalls, 1);
+  assert.equal(seenSubmits.length, 2);
+  const degradedProviderId = seenSubmits[1];
+  assert.notEqual(seenSubmits[0], degradedProviderId);
+  assert.deepEqual(lifecycleEvents, [
+    ['submitting', seenSubmits[0]],
+    ['rejected', seenSubmits[0]],
+    ['submitting', degradedProviderId],
+  ]);
+
+  const manifestPath = join(root, '.film', 'product-transcripts', `${createHash('sha256').update(longSource.id).digest('hex')}.json.segments.json`);
+  const savedManifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.equal(savedManifest.segments[0].status, 'pending');
+  assert.equal(savedManifest.segments[0].providerRequestId, degradedProviderId);
+
+  const resumed = await transcribeProductSource(root, longSource, {
+    getKey: async () => 'synthetic-key',
+    audioPolicy: longPolicy,
+    asrConfig,
+    retryUncertain: true,
+    readAudio: async () => { extractCalls++; throw new Error('must not extract audio on query-only resume'); },
+    prepareAudioUrl: async () => { presignCalls++; throw new Error('must not upload to TOS on query-only resume'); },
+    runProvider: (verb, args, ctx) => doubao.run(verb, args, { ...ctx, fastPollIntervalMs: 5, slowPollIntervalMs: 5 }),
+  });
+  assert.equal(extractCalls, 1);
+  assert.equal(presignCalls, 1);
+  assert.equal(seenSubmits.length, 2);
+  assert.deepEqual(seenQueries, [degradedProviderId]);
+  assert.equal(resumed.cues[0].text, '丢包后只查恢复');
 });

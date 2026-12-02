@@ -40,7 +40,14 @@ function settingsView() {
   const resourceId = state.settings?.doubaoAsrResourceId || defaultId;
   const enableEmotion = typeof state.settings?.doubaoAsrEnableEmotion === 'boolean' ? state.settings.doubaoAsrEnableEmotion : mode === 'standard';
   const hotwords = state.settings?.doubaoAsrHotwords || '';
-  return `<section class="panel"><div class="panel-header"><div><h2>豆包语音识别（ASR）设置</h2><p>默认直通标准版 2.0 全增强模式（含主助播声纹分离、情绪、语速与音量），远端无 2.0 权限时自动回退</p></div><span class="badge blue">${mode === 'standard' ? '标准版 2.0' : '极速版'}</span></div><form class="settings-form" data-form="company-settings"><div class="field"><label for="doubao-asr-mode">豆包服务模式</label><select id="doubao-asr-mode" name="doubaoAsrMode"><option value="standard" ${mode === 'standard' ? 'selected' : ''}>标准版 2.0（默认，volc.seedasr.auc，含声纹分离与情绪/语速/音量增强）</option><option value="flash" ${mode === 'flash' ? 'selected' : ''}>极速版（原有同步接口，兼容回退）</option></select><small>开箱默认启用标准版 2.0；已填豆包 API Key 无需重填，权限不足时自动回退至基础识别。</small></div><div class="field"><label for="doubao-asr-resource-id">豆包资源 ID（可选高级项）</label><input id="doubao-asr-resource-id" name="doubaoAsrResourceId" maxlength="128" pattern="[A-Za-z0-9._-]*" value="${esc(resourceId)}" placeholder="${defaultId}"><small>标准版 2.0 默认 volc.seedasr.auc，极速版默认 volc.bigasr.auc_turbo；切换模式不会清空任何 API Key。</small></div><div class="field"><label class="checkbox"><input type="checkbox" id="doubao-asr-emotion" name="doubaoAsrEnableEmotion" ${enableEmotion ? 'checked' : ''}> 启用标准版 2.0 情绪、主助播声纹、语速与音量识别（默认开启）</label><small>仅在标准版 2.0 生效，用于标记高情绪钩子、破价呐喊与主助播隔离。</small></div><div class="field"><label for="doubao-asr-hotwords">上下文热词（可选，逗号或换行分隔）</label><textarea id="doubao-asr-hotwords" name="doubaoAsrHotwords" maxlength="2000" rows="2" placeholder="例如：积雪草, 重组Ⅲ型胶原蛋白, 江南印象, 29块9">${esc(hotwords)}</textarea><small>提升带货专有成分、品名和报价术语识别准确度。</small></div><div class="form-error" role="alert"></div><div class="settings-actions"><button type="submit" class="primary">保存设置</button></div></form><div class="note">标准版 2.0 使用字节异步 submit / query 接口，单次最长等待 60 分钟；保存后员工桌面端无需重新输入个人密钥，将在下次转写时自动生效。</div></section>`;
+  const tosEnabled = state.settings?.tosEnabled === true;
+  const tosEndpoint = state.settings?.tosEndpoint || 'tos-s3-cn-beijing.volces.com';
+  const tosRegion = state.settings?.tosRegion || 'cn-beijing';
+  const tosBucket = state.settings?.tosBucket || '';
+  const tosPrefix = state.settings?.tosPrefix || 'daocut-asr-temp/';
+  const tosHasCredentials = state.settings?.tosHasCredentials === true;
+  const tosAccessKeyMasked = state.settings?.tosAccessKeyMasked || '';
+  return `<section class="panel"><div class="panel-header"><div><h2>豆包语音识别（ASR）设置</h2><p>默认直通标准版 2.0 全增强模式（含主助播声纹分离、情绪、语速与音量），远端无 2.0 权限时自动回退</p></div><span class="badge blue">${mode === 'standard' ? '标准版 2.0' : '极速版'}</span></div><form class="settings-form" data-form="company-settings"><div class="field"><label for="doubao-asr-mode">豆包服务模式</label><select id="doubao-asr-mode" name="doubaoAsrMode"><option value="standard" ${mode === 'standard' ? 'selected' : ''}>标准版 2.0（默认，volc.seedasr.auc，含声纹分离与情绪/语速/音量增强）</option><option value="flash" ${mode === 'flash' ? 'selected' : ''}>极速版（原有同步接口，兼容回退）</option></select><small>开箱默认启用标准版 2.0；已填豆包 API Key 无需重填，权限不足时自动回退至基础识别。</small></div><div class="field"><label for="doubao-asr-resource-id">豆包资源 ID（可选高级项）</label><input id="doubao-asr-resource-id" name="doubaoAsrResourceId" maxlength="128" pattern="[A-Za-z0-9._-]*" value="${esc(resourceId)}" placeholder="${defaultId}"><small>标准版 2.0 默认 volc.seedasr.auc，极速版默认 volc.bigasr.auc_turbo；切换模式不会清空任何 API Key。</small></div><div class="field"><label class="checkbox"><input type="checkbox" id="doubao-asr-emotion" name="doubaoAsrEnableEmotion" ${enableEmotion ? 'checked' : ''}> 启用标准版 2.0 情绪、主助播声纹、语速与音量识别（默认开启）</label><small>仅在标准版 2.0 生效，用于标记高情绪钩子、破价呐喊与主助播隔离。</small></div><div class="field"><label for="doubao-asr-hotwords">上下文热词（可选，逗号或换行分隔）</label><textarea id="doubao-asr-hotwords" name="doubaoAsrHotwords" maxlength="2000" rows="2" placeholder="例如：积雪草, 重组Ⅲ型胶原蛋白, 江南印象, 29块9">${esc(hotwords)}</textarea><small>提升带货专有成分、品名和报价术语识别准确度。</small></div><hr><div class="field"><label class="checkbox"><input type="checkbox" id="tos-enabled" name="tosEnabled" ${tosEnabled ? 'checked' : ''}> 启用火山 TOS 音频临时直传（支持标准版 2.0 单段最长 235 分钟转写）</label><small>仅公司端保存 AK/SK 并签发短时预签名 URL，员工桌面端直接上传 MP3 到 TOS 后提交 URL 给豆包。</small></div><div class="field"><label for="tos-endpoint">TOS S3 Endpoint</label><input id="tos-endpoint" name="tosEndpoint" maxlength="128" value="${esc(tosEndpoint)}" placeholder="tos-s3-cn-beijing.volces.com"></div><div class="field"><label for="tos-region">TOS Region</label><input id="tos-region" name="tosRegion" maxlength="32" value="${esc(tosRegion)}" placeholder="cn-beijing"></div><div class="field"><label for="tos-bucket">TOS 存储桶名称（Bucket）</label><input id="tos-bucket" name="tosBucket" maxlength="64" value="${esc(tosBucket)}" placeholder="daocut-asr-temp-261202"></div><div class="field"><label for="tos-prefix">临时对象前缀</label><input id="tos-prefix" name="tosPrefix" maxlength="128" value="${esc(tosPrefix)}" placeholder="daocut-asr-temp/"></div><div class="field"><label for="tos-ak">IAM AccessKey ID${tosHasCredentials ? `（已保存 ${esc(tosAccessKeyMasked)}）` : ''}</label><input id="tos-ak" name="tosAccessKeyId" type="password" autocomplete="off" maxlength="128" placeholder="${tosHasCredentials ? '已配置，留空保持不变' : '填写子用户 AccessKey ID'}"></div><div class="field"><label for="tos-sk">IAM SecretAccessKey${tosHasCredentials ? '（已保存）' : ''}</label><input id="tos-sk" name="tosSecretAccessKey" type="password" autocomplete="off" maxlength="256" placeholder="${tosHasCredentials ? '已配置，留空保持不变' : '填写子用户 SecretAccessKey'}"></div><div class="form-error" role="alert"></div><div class="settings-actions"><button type="button" class="small" data-action="test-tos">测试 TOS 连接</button><button type="submit" class="primary">保存设置</button></div></form><div class="note">标准版 2.0 启用 TOS 后可单段提交最长 235 分钟音频；未启用时按 20 分钟自动分段，已配置 1 天自动过期生命周期清理临时音频。</div></section>`;
 }
 function usersView() {
   return `<section class="panel"><div class="panel-header"><div><h2>账号列表</h2><p>停用或重置密码后，原有登录会话立即失效</p></div><span class="badge">${state.users.length} 个账号</span></div><div class="table-wrap"><table><thead><tr><th>姓名 / 账号</th><th>身份</th><th>状态</th><th></th></tr></thead><tbody>${state.users.map((user) => `<tr><td>${esc(user.name)}<small>${esc(user.username)}</small></td><td>${user.role === 'admin' ? '管理员' : '员工'}</td><td><span class="badge ${user.enabled ? 'blue' : 'disabled'}">${user.enabled ? '已启用' : '已停用'}</span></td><td><div class="row-actions"><button class="small" data-action="quota" data-id="${esc(user.id)}">Token 额度</button><button class="small" data-action="reset" data-id="${esc(user.id)}">重置密码</button>${user.id !== state.user.id ? `<button class="small ${user.enabled ? 'danger' : ''}" data-action="status" data-id="${esc(user.id)}">${user.enabled ? '停用' : '启用'}</button>` : '<span class="badge">当前账号</span>'}</div></td></tr>`).join('')}</tbody></table></div><div class="note">员工自行配置 AI 服务 API Key。公司服务管理账号、反馈、Token 用量与额度和应用更新。</div></section>`;
@@ -166,6 +173,27 @@ app.addEventListener('click', async (event) => {
       const item = state.feedback.find((entry) => entry.id === button.dataset.id); if (!item) return;
       modal('更新反馈进度', item.title, `<div class="field"><label for="status">处理状态</label><select id="status" name="status">${Object.entries(statusLabels).map(([key, value]) => `<option value="${key}" ${key === item.status ? 'selected' : ''}>${value}</option>`).join('')}</select></div><div class="field"><label for="adminNote">处理说明（反馈人可见）</label><textarea id="adminNote" name="adminNote" maxlength="4000" rows="4">${esc(item.adminNote)}</textarea></div>`, 'triage', item.id);
     }
+    if (action === 'test-tos') {
+      const form = document.querySelector('form[data-form="company-settings"]');
+      if (!(form instanceof HTMLFormElement)) return;
+      const body = Object.fromEntries(new FormData(form));
+      const tosBox = form.querySelector('#tos-enabled');
+      button.disabled = true;
+      await api('/settings/tos-test', {
+        method: 'POST',
+        body: {
+          tosEnabled: Boolean(tosBox instanceof HTMLInputElement && tosBox.checked),
+          tosEndpoint: String(body.tosEndpoint ?? '').trim(),
+          tosRegion: String(body.tosRegion ?? '').trim(),
+          tosBucket: String(body.tosBucket ?? '').trim(),
+          tosPrefix: String(body.tosPrefix ?? '').trim(),
+          ...(String(body.tosAccessKeyId ?? '').trim() ? { tosAccessKeyId: String(body.tosAccessKeyId).trim() } : {}),
+          ...(String(body.tosSecretAccessKey ?? '').trim() ? { tosSecretAccessKey: String(body.tosSecretAccessKey).trim() } : {}),
+        },
+      });
+      button.disabled = false;
+      toast('TOS 读写与清理测试通过');
+    }
   } catch (error) { toast(error.message); button.disabled = false; }
 });
 app.addEventListener('change', (event) => {
@@ -192,6 +220,9 @@ app.addEventListener('submit', async (event) => {
     if (type === 'usage') { state.usageFilters = { ...state.usageFilters, ...body }; await loadUsage(); return; }
     if (type === 'company-settings') {
       const emotionBox = form.querySelector('#doubao-asr-emotion');
+      const tosBox = form.querySelector('#tos-enabled');
+      const ak = String(body.tosAccessKeyId ?? '').trim();
+      const sk = String(body.tosSecretAccessKey ?? '').trim();
       const saved = await api('/settings', {
         method: 'PUT',
         body: {
@@ -199,6 +230,13 @@ app.addEventListener('submit', async (event) => {
           doubaoAsrResourceId: String(body.doubaoAsrResourceId ?? '').trim(),
           doubaoAsrEnableEmotion: Boolean(emotionBox instanceof HTMLInputElement && emotionBox.checked),
           doubaoAsrHotwords: String(body.doubaoAsrHotwords ?? '').trim(),
+          tosEnabled: Boolean(tosBox instanceof HTMLInputElement && tosBox.checked),
+          tosEndpoint: String(body.tosEndpoint ?? '').trim(),
+          tosRegion: String(body.tosRegion ?? '').trim(),
+          tosBucket: String(body.tosBucket ?? '').trim(),
+          tosPrefix: String(body.tosPrefix ?? '').trim(),
+          ...(ak ? { tosAccessKeyId: ak } : {}),
+          ...(sk ? { tosSecretAccessKey: sk } : {}),
         },
       });
       state.settings = saved.settings;

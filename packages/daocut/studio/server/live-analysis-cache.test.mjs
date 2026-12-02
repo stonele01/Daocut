@@ -209,7 +209,7 @@ test('public model identity inspection never decrypts credentials or sends a req
   const c = await setup(t); let credentialReads = 0, network = 0;
   const client = createDeepSeekTextClient({ getConfig: async () => { credentialReads++; throw Error('must not decrypt'); }, getPublicConfig: async () => ({ baseUrl: 'https://api.deepseek.com/v1', model: 'example-model', apiKey: 'must-not-be-returned' }), fetch: async () => { network++; } });
   const publicIdentity = await client.getCacheIdentity();
-  assert.deepEqual(publicIdentity, { provider: 'deepseek', endpoint: 'https://api.deepseek.com/v1/responses', model: 'example-model', maxOutputTokens: 65536, reasoningEffort: 'high', outputFormat: 'json_object' });
+  assert.deepEqual(publicIdentity, { provider: 'deepseek', endpoint: 'https://api.deepseek.com/v1/responses', model: 'example-model', maxOutputTokens: 65536, reasoningEffort: 'medium', outputFormat: 'json_object' });
   const route = createLiveAnalysis({ ...c.options, modelIdentity: undefined, modelClient: client });
   await request(route, c.root, 'GET', 'a1'); await request(route, c.root, 'GET', 'b1');
   assert.equal(credentialReads, 0); assert.equal(network, 0);
@@ -279,4 +279,37 @@ for (const promptName of ['PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT', 'PREVIOUS
   assert.equal((await request(reopened, c.root, 'GET', 'a1')).analysis.stale, true, 'transcript changes still invalidate old evidence');
   await assert.rejects(reopened.existingSharedContract(c.root, 's', { intervalId: 'a1', productId: 'a' }), /原始请求身份/);
   assert.equal(c.calls(), 1);
+});
+
+test('0.2.103 medium default reuses completed high-reasoning analysis and shared contract with zero new model calls', async t => {
+  const c = await setup(t);
+  c.identity = {
+    provider: 'deepseek',
+    endpoint: 'https://api.deepseek.com/responses',
+    model: 'deepseek-flash',
+    maxOutputTokens: 65536,
+    reasoningEffort: 'high',
+    outputFormat: 'json_object',
+    configurationId: 'synthetic',
+  };
+  const oldRoute = createLiveAnalysis(c.options);
+  const first = await analyze(c, 'a1', oldRoute);
+  const oldShared = await oldRoute.sharedContract();
+  const file = join(c.root, '.film/live-analysis', `${createHash('sha256').update('s').digest('hex')}.json`);
+  const before = await readFile(file, 'utf8');
+
+  c.identity = { ...c.identity, ...textStructureModule.DEEPSEEK_TEXT_POLICY };
+  const reopened = createLiveAnalysis(c.options);
+  const reopenedShared = await reopened.sharedContract();
+  assert.deepEqual(reopenedShared, oldShared);
+
+  const state = await request(reopened, c.root, 'GET', 'a1');
+  assert.equal(state.analysis.status, 'complete');
+  assert.equal(state.analysis.stale, false);
+  assert.equal(state.analysis.currentRunId, first.analysis.currentRunId);
+
+  const postState = await request(reopened, c.root, 'POST', 'a1');
+  assert.equal(postState.analysis.currentRunId, first.analysis.currentRunId);
+  assert.equal(c.calls(), 1);
+  assert.equal(await readFile(file, 'utf8'), before);
 });

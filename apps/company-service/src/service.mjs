@@ -12,6 +12,7 @@ import { admin, bearer, username } from 'better-auth/plugins';
 import { CompanyDataError, createCompanyData, validateFeedbackExtras } from './company-data.mjs';
 import { createExportHistory } from './export-history.mjs';
 import { createSharedAnalysis } from './shared-analysis.mjs';
+import { createAsrAudioPresignSet, testTosBucketAccess, validateTosConfigFields } from './tos-presign.mjs';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const categories = new Set(['bug', 'suggestion', 'other']);
@@ -52,6 +53,7 @@ export async function createCompanyService(options = {}) {
   const host = options.host || process.env.DAOCUT_COMPANY_HOST || '127.0.0.1';
   const port = Number(options.port ?? process.env.DAOCUT_COMPANY_PORT ?? 4715);
   const tls = options.tls;
+  const tosTest = options.tosTest || testTosBucketAccess;
   if (!isLoopback(host) && !tls) throw new Error('局域网服务须配置 TLS 证书。无证书时仅允许 127.0.0.1 本机运行。');
   const baseURL = options.baseURL || process.env.DAOCUT_COMPANY_URL || `${tls ? 'https' : 'http'}://${host === '::1' ? '[::1]' : host}:${port}`;
   const base = new URL(baseURL);
@@ -233,6 +235,35 @@ export async function createCompanyService(options = {}) {
       if (pathname === '/api/company/settings' && method === 'PUT') {
         await session(req, true);
         return json(res, 200, { settings: companyData.updateSettings(await readJson(req)) });
+      }
+      if (pathname === '/api/company/settings/tos-test' && method === 'POST') {
+        await session(req, true);
+        const body = await readJson(req);
+        const existing = companyData.getTosCredentials();
+        let validated;
+        try { validated = validateTosConfigFields(body, existing); }
+        catch (error) { fail(400, 'INVALID_INPUT', error instanceof Error ? error.message : 'TOS 配置无效'); }
+        try {
+          const probe = await tosTest(validated);
+          return json(res, 200, { ok: true, probe });
+        } catch (error) {
+          fail(502, 'TOS_TEST_FAILED', error instanceof Error ? error.message : 'TOS 连接测试失败');
+        }
+      }
+      if (pathname === '/api/company/asr-audio/presign' && method === 'POST') {
+        const actor = await session(req);
+        const body = await readJson(req);
+        const creds = companyData.getTosCredentials();
+        if (!creds.tosEnabled || !creds.tosConfigured) {
+          fail(409, 'TOS_NOT_CONFIGURED', '公司尚未启用或完整配置 TOS 音频临时存储');
+        }
+        return json(res, 200, {
+          presign: createAsrAudioPresignSet(creds, {
+            contentType: body.contentType,
+            ext: body.ext,
+            userId: actor.user.id,
+          }),
+        });
       }
       if (pathname === '/api/company/quotas' && method === 'GET') {
         await session(req, true);

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { maskSecretValue, validateTosConfigFields } from './tos-presign.mjs';
 
 export class CompanyDataError extends Error {
   constructor(message, code = 'INVALID_INPUT', status = 400) { super(message); this.status = status; this.code = code; }
@@ -255,19 +256,62 @@ export function createCompanyData(db, { now = Date.now } = {}) {
     const allModels = actor.role === 'admin' && !userId ? db.prepare('SELECT DISTINCT model FROM company_usage ORDER BY model').all() : db.prepare('SELECT DISTINCT model FROM company_usage WHERE userId=? ORDER BY model').all(userId || actor.id);
     return { from: from.day, to: to.day, timeZone: 'Asia/Shanghai', totals: aggregate(rows), daily: grouped((row) => dayInShanghai(row.at), (date) => ({ date })), employees, models: grouped((row) => row.model, (name) => ({ model: name })), availableModels: allModels.map((item) => item.model), lastSyncedAt: employees.map((item) => item.lastSyncedAt).filter(Boolean).sort().at(-1) || null };
   }
-  function getSettings() {
+  const tosKeys = ['tosEnabled', 'tosEndpoint', 'tosRegion', 'tosBucket', 'tosPrefix', 'tosAccessKeyId', 'tosSecretAccessKey'];
+  function readSettingsMap() {
     const rows = db.prepare('SELECT key, value, updatedAt FROM company_settings').all();
-    const map = Object.fromEntries(rows.map((row) => [row.key, row]));
+    return { rows, map: Object.fromEntries(rows.map((row) => [row.key, row])) };
+  }
+  function getTosCredentials(existingMap) {
+    const map = existingMap || readSettingsMap().map;
+    const hasAnyTos = tosKeys.some((key) => map[key] !== undefined);
+    const tosEnabled = map.tosEnabled?.value === 'true';
+    const tosEndpoint = typeof map.tosEndpoint?.value === 'string' ? map.tosEndpoint.value : '';
+    const tosRegion = typeof map.tosRegion?.value === 'string' ? map.tosRegion.value : '';
+    const tosBucket = typeof map.tosBucket?.value === 'string' ? map.tosBucket.value : '';
+    const tosPrefix = typeof map.tosPrefix?.value === 'string' ? map.tosPrefix.value : '';
+    const tosAccessKeyId = typeof map.tosAccessKeyId?.value === 'string' ? map.tosAccessKeyId.value : '';
+    const tosSecretAccessKey = typeof map.tosSecretAccessKey?.value === 'string' ? map.tosSecretAccessKey.value : '';
+    const tosHasCredentials = Boolean(tosAccessKeyId && tosSecretAccessKey);
+    const tosConfigured = Boolean(tosEnabled && tosEndpoint && tosRegion && tosBucket && tosHasCredentials);
+    return {
+      hasAnyTos,
+      tosEnabled,
+      tosEndpoint,
+      tosRegion,
+      tosBucket,
+      tosPrefix,
+      tosAccessKeyId,
+      tosSecretAccessKey,
+      tosHasCredentials,
+      tosAccessKeyMasked: maskSecretValue(tosAccessKeyId),
+      tosConfigured,
+    };
+  }
+  function getSettings() {
+    const { rows, map } = readSettingsMap();
     const mode = map.doubaoAsrMode?.value === 'flash' ? 'flash' : 'standard';
     const rawId = typeof map.doubaoAsrResourceId?.value === 'string' ? map.doubaoAsrResourceId.value : '';
     const enableEmotion = map.doubaoAsrEnableEmotion ? map.doubaoAsrEnableEmotion.value === 'true' : mode === 'standard';
     const hotwords = typeof map.doubaoAsrHotwords?.value === 'string' ? map.doubaoAsrHotwords.value : '';
     const updatedAt = rows.map((row) => row.updatedAt).filter(Boolean).sort().at(-1) || null;
+    const tos = getTosCredentials(map);
     return {
       doubaoAsrMode: mode,
       doubaoAsrResourceId: rawId,
       doubaoAsrEnableEmotion: enableEmotion,
       ...(hotwords ? { doubaoAsrHotwords: hotwords } : {}),
+      ...(tos.hasAnyTos
+        ? {
+            tosEnabled: tos.tosEnabled,
+            tosEndpoint: tos.tosEndpoint,
+            tosRegion: tos.tosRegion,
+            tosBucket: tos.tosBucket,
+            tosPrefix: tos.tosPrefix,
+            tosHasCredentials: tos.tosHasCredentials,
+            tosAccessKeyMasked: tos.tosAccessKeyMasked,
+            tosConfigured: tos.tosConfigured,
+          }
+        : {}),
       updatedAt,
     };
   }
@@ -280,6 +324,14 @@ export function createCompanyData(db, { now = Date.now } = {}) {
     if (body.doubaoAsrHotwords !== undefined && body.doubaoAsrHotwords !== null && typeof body.doubaoAsrHotwords !== 'string') invalid('热词设置必须为文本');
     const hotwords = typeof body.doubaoAsrHotwords === 'string' ? body.doubaoAsrHotwords.trim() : '';
     if (hotwords.length > 2000) invalid('热词长度不能超过 2000 个字符');
+    const touchesTos = ['tosEnabled', 'tosEndpoint', 'tosRegion', 'tosBucket', 'tosPrefix', 'tosAccessKeyId', 'tosSecretAccessKey', 'tosClearCredentials']
+      .some((key) => body[key] !== undefined);
+    let nextTos = null;
+    if (touchesTos) {
+      const existingTos = getTosCredentials();
+      try { nextTos = validateTosConfigFields(body, existingTos); }
+      catch (error) { invalid(error instanceof Error ? error.message : 'TOS 配置无效'); }
+    }
     const updatedAt = currentTime();
     const upsert = db.prepare(`INSERT INTO company_settings(key,value,updatedAt) VALUES (?,?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updatedAt=excluded.updatedAt`);
@@ -288,8 +340,17 @@ export function createCompanyData(db, { now = Date.now } = {}) {
       upsert.run('doubaoAsrResourceId', resourceId, updatedAt);
       if (body.doubaoAsrEnableEmotion !== undefined) upsert.run('doubaoAsrEnableEmotion', String(body.doubaoAsrEnableEmotion), updatedAt);
       if (body.doubaoAsrHotwords !== undefined) upsert.run('doubaoAsrHotwords', hotwords, updatedAt);
+      if (nextTos) {
+        upsert.run('tosEnabled', String(nextTos.tosEnabled), updatedAt);
+        upsert.run('tosEndpoint', nextTos.tosEndpoint, updatedAt);
+        upsert.run('tosRegion', nextTos.tosRegion, updatedAt);
+        upsert.run('tosBucket', nextTos.tosBucket, updatedAt);
+        upsert.run('tosPrefix', nextTos.tosPrefix, updatedAt);
+        upsert.run('tosAccessKeyId', nextTos.tosAccessKeyId, updatedAt);
+        upsert.run('tosSecretAccessKey', nextTos.tosSecretAccessKey, updatedAt);
+      }
     }).immediate();
     return getSettings();
   }
-  return { feedbackMeta, saveFeedbackExtras, recordUsage, usageSummary, quotaSummary, allQuotas, setQuota, reserveQuota, settleQuota, releaseQuota, getSettings, updateSettings };
+  return { feedbackMeta, saveFeedbackExtras, recordUsage, usageSummary, quotaSummary, allQuotas, setQuota, reserveQuota, settleQuota, releaseQuota, getSettings, getTosCredentials, updateSettings };
 }

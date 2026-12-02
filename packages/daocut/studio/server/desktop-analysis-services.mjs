@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { providersFile as defaultProvidersFile, providerKey } from './keys.mjs';
 import { transcribeProductSource } from './product-transcription.mjs';
 import doubao, { DOUBAO_FLASH_ENDPOINT, DOUBAO_STANDARD_QUERY_ENDPOINT, DOUBAO_STANDARD_SUBMIT_ENDPOINT, resolveDoubaoAsrConfig } from './providers/doubao.mjs';
+import { resolveAudioSegmentPolicy } from './transcription-segments.mjs';
 import { DEEPSEEK_TEXT_POLICY, DEEPSEEK_DISCOVERY_POLICY, DEEPSEEK_COMPOSITION_POLICY } from './text-structure.mjs';
 export { createDeepSeekTextClient } from './text-structure.mjs';
 export { createDeepSeekVisionClient } from './deepseek-vision-client.mjs';
@@ -9,7 +10,7 @@ export { createDeepSeekVisionClient } from './deepseek-vision-client.mjs';
 const defaultInfo = (config) => ({ provider: 'doubao', name: '豆包录音转写', endpoint: config.endpoint, model: config.model, mode: config.mode });
 
 /** Normal desktop wiring. Construction and inspection never submit a service request. */
-export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSettings, providersFile = defaultProvidersFile, env = process.env, readAudio, runProvider, mediaReview, visualReview } = {}) {
+export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSettings, presignAsrAudio, fetchImpl = fetch, providersFile = defaultProvidersFile, env = process.env, readAudio, runProvider, mediaReview, visualReview } = {}) {
   async function audioConfig() {
     let settings;
     try { settings = JSON.parse(await readFile(typeof providersFile === 'function' ? providersFile() : providersFile, 'utf8')); }
@@ -31,7 +32,18 @@ export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSetting
       ? asrConfig.submitEndpoint === DOUBAO_STANDARD_SUBMIT_ENDPOINT && asrConfig.queryEndpoint === DOUBAO_STANDARD_QUERY_ENDPOINT
       : asrConfig.endpoint === DOUBAO_FLASH_ENDPOINT;
     const enabled = settings.use?.asr === 'doubao' && !!key && (runProvider || officialUrls);
-    return { info: { ...defaultInfo(asrConfig), enabled: !!enabled, ...(!enabled ? { error: '请在设置的服务中选择豆包转写并配置密钥' } : {}) }, key, asrConfig };
+    const tosConfigured = Boolean(useCompany && companySettings?.tosConfigured === true && asrConfig.mode === 'standard' && typeof presignAsrAudio === 'function');
+    return {
+      info: {
+        ...defaultInfo(asrConfig),
+        enabled: !!enabled,
+        ...(tosConfigured ? { tosConfigured: true } : {}),
+        ...(!enabled ? { error: '请在设置的服务中选择豆包转写并配置密钥' } : {}),
+      },
+      key,
+      asrConfig,
+      tosConfigured,
+    };
   }
   const publicText = async () => await textBridge({ operation: 'public-config' });
   const policyFor = (purpose) => purpose === 'curated-composition'
@@ -59,9 +71,55 @@ export function createDesktopAnalysisServices({ textBridge, getCompanyAsrSetting
       return current;
     };
     const initial = await check();
+    const audioPolicy = resolveAudioSegmentPolicy({ asrConfig: initial.asrConfig, tosConfigured: initial.tosConfigured });
+    const prepareAudioUrl = initial.tosConfigured
+      ? async ({ bytes, format = 'mp3', signal }) => {
+        let presign;
+        try {
+          presign = await presignAsrAudio({
+            contentType: format === 'mp3' ? 'audio/mpeg' : `audio/${format}`,
+            ext: format,
+          });
+        } catch (error) {
+          throw Object.assign(
+            new Error(error instanceof Error && error.message ? error.message : '申请 TOS 上传签名失败'),
+            { code: 'ASR_NOT_SUBMITTED', reason: 'upload' },
+          );
+        }
+        if (!presign?.putUrl || !presign?.getUrl) {
+          throw Object.assign(new Error('TOS 预签名响应不完整，音频未提交'), { code: 'ASR_NOT_SUBMITTED', reason: 'upload' });
+        }
+        const uploadSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10 * 60_000)]) : AbortSignal.timeout(10 * 60_000);
+        let putRes;
+        try {
+          putRes = await fetchImpl(presign.putUrl, {
+            method: 'PUT',
+            headers: { 'content-type': presign.contentType || 'audio/mpeg' },
+            body: bytes,
+            redirect: 'error',
+            signal: uploadSignal,
+          });
+        } catch {
+          throw Object.assign(new Error('音频上传至 TOS 临时存储失败，未触发识别计费'), { code: 'ASR_NOT_SUBMITTED', reason: 'upload' });
+        }
+        if (!putRes.ok) {
+          throw Object.assign(new Error(`音频上传至 TOS 临时存储失败（HTTP ${putRes.status}）`), { code: 'ASR_NOT_SUBMITTED', reason: 'upload' });
+        }
+        return {
+          getUrl: presign.getUrl,
+          cleanup: presign.deleteUrl
+            ? async () => {
+              await fetchImpl(presign.deleteUrl, { method: 'DELETE', redirect: 'error', signal: AbortSignal.timeout(30_000) }).catch(() => {});
+            }
+            : async () => {},
+        };
+      }
+      : undefined;
     return transcribeProductSource(root, source, {
       retryUncertain: options.retryUncertain === true,
       asrConfig: initial.asrConfig,
+      audioPolicy,
+      ...(prepareAudioUrl ? { prepareAudioUrl } : {}),
       ...(Array.isArray(options.productNames) && options.productNames.length ? { productNames: options.productNames } : {}),
       getKey: async () => (await check()).key,
       onProgress: options.onProgress,

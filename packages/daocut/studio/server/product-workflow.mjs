@@ -8,7 +8,8 @@ import { readProductAnalysis, updateProductAnalysis } from './product-analysis.m
 import { hasSavedProductResult, readProductPreparationState, writeProductPreparationState } from './product-preparation.mjs';
 import { confirmCachedProductTranscript, confirmProductTranscript, importSharedProductTranscript, productSourcePath, readProductTranscript } from './product-transcription.mjs';
 import { productTranscriptRange } from './product-transcript-range.mjs';
-import { AUDIO_SEGMENT_POLICY, planAudioSegments, validateTranscriptCues } from './transcription-segments.mjs';
+import { AUDIO_SEGMENT_POLICY, matchesAudioSegmentManifest, planAudioSegments, resolveAudioSegmentPolicy, validateTranscriptCues } from './transcription-segments.mjs';
+import { DOUBAO_FLASH_MODEL, DOUBAO_STANDARD_MODEL } from './providers/doubao.mjs';
 import { parseVtt, transcriptPath } from './transcripts.mjs';
 import { readable } from './files.mjs';
 import { analyzeTextStructure } from './text-structure.mjs';
@@ -29,6 +30,46 @@ const noCost = basis => ({ estimate: null, currency: null, uncertain: true, basi
 
 export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis, analysisServices = async () => ({}), readTranscript = readProductTranscript, probeSource = probe, audioPolicy = AUDIO_SEGMENT_POLICY, authorizeTask = async () => {} } = {}) {
   const starting = new Map(), running = new Map(), preparing = new Map(), adopting = new Set();
+  async function effectiveAudioPolicy(transcriptionService) {
+    if (audioPolicy !== AUDIO_SEGMENT_POLICY) return audioPolicy;
+    const svc = transcriptionService ?? (await analysisServices()).transcription;
+    return resolveAudioSegmentPolicy({
+      asrConfig: { mode: svc?.mode === 'flash' ? 'flash' : 'standard' },
+      tosConfigured: svc?.tosConfigured === true,
+    });
+  }
+  async function resolveActiveTranscriptionPolicy(root, source, transcriptionService, sourceInput, { cached = false } = {}) {
+    const svc = transcriptionService ?? (await analysisServices()).transcription;
+    let activeAudioPolicy = await effectiveAudioPolicy(svc);
+    let audioSegments = planAudioSegments(source.durationMs, activeAudioPolicy);
+    let reusedRequests = cached ? audioSegments.length : 0;
+    const modelTag = svc?.mode === 'flash' ? (svc?.model || DOUBAO_FLASH_MODEL) : (svc?.model || DOUBAO_STANDARD_MODEL);
+    let resolvedInput = sourceInput;
+    if (!resolvedInput) {
+      try { resolvedInput = await fingerprint(root, source); } catch { resolvedInput = null; }
+    }
+    if (resolvedInput) {
+      try {
+        const saved = JSON.parse(await readFile(join(root, '.film', 'product-transcripts', `${sourceHash(source.id)}.json.segments.json`), 'utf8'));
+        const old = JSON.parse(await readFile(join(root, '.film', 'product-transcripts', `${sourceHash(source.id)}.json`), 'utf8'));
+        if (old.sourceId === source.id && old.assetPath === source.assetPath && ['size', 'mtimeMs', 'ctimeMs', 'path'].every(field => old.fingerprint?.[field] === resolvedInput[field])) {
+          if (activeAudioPolicy.version !== AUDIO_SEGMENT_POLICY.version) {
+            const legacySegments = planAudioSegments(source.durationMs, AUDIO_SEGMENT_POLICY);
+            if (matchesAudioSegmentManifest(saved, { source, fingerprint: old.fingerprint, plan: legacySegments, policy: AUDIO_SEGMENT_POLICY, modelTag, requireActiveSegment: true })) {
+              activeAudioPolicy = AUDIO_SEGMENT_POLICY;
+              audioSegments = legacySegments;
+            }
+          }
+          if (cached) {
+            reusedRequests = audioSegments.length;
+          } else if (matchesAudioSegmentManifest(saved, { source, fingerprint: old.fingerprint, plan: audioSegments, policy: activeAudioPolicy, modelTag })) {
+            reusedRequests = saved.segments.filter(item => item.status === 'complete').length;
+          }
+        }
+      } catch { /* No completed segmented upload to reuse. */ }
+    }
+    return { activeAudioPolicy, audioSegments, reusedRequests };
+  }
   const hasActiveKey = (map, root, sourceId) => {
     const sourceKey = `${root}\0${sourceId}`;
     const prefix = `${sourceKey}\0`;
@@ -122,7 +163,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     return { ...(sharingWarning ? { sharingWarning } : {}), source, ready, discoveryReady, needsReview, busy: hasActiveKey(starting, root, sourceId) || hasActiveKey(running, root, sourceId) || preparing.has(`${root}\0${sourceId}`), phase: discoveryReady ? 'ready' : live.transcription.status === 'complete' ? 'discovery' : 'transcription', transcription: live.transcription, discovery: split, ...(preparation ? { preparation } : {}), ...(binding ? { binding } : {}), ...(shared ? { shared } : {}) };
   }
   const sharedPublic = descriptor => descriptor ? Object.fromEntries(['mode', 'taskKey', 'attemptId', 'status', 'reason', 'result', 'coordinationId', 'familyKey', 'newVersion', 'recoverCached'].filter(k => descriptor[k] !== undefined).map(k => [k, descriptor[k]])) : undefined;
-  async function sharedFor(root, source, analysis, action, scope, rerun, newVersion = false) {
+  async function sharedFor(root, source, analysis, action, scope, rerun, newVersion = false, sourceInput = null) {
     if (!sharedAnalysis) return null;
     let transcript = null;
     try { transcript = await readTranscript(root, source); } catch (error) { if (action !== 'transcription') throw error; }
@@ -139,7 +180,11 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
       ? action === 'analysis' ? await liveAnalysis.existingSharedContract?.(root, source.id, scope)
         : action === 'discovery' ? await discovery.existingSharedContract?.(root, source.id) : null
       : null;
-    const contract = existingContract ?? (action === 'transcription' ? { service: serviceIdentity(cleanService((await analysisServices()).transcription)), audioPolicy, audio: 'mp3-16k-mono-32k' } : action === 'analysis' ? await liveAnalysis.sharedContract() : await discovery.sharedContract());
+    const transcriptionService = action === 'transcription' ? (await analysisServices()).transcription : null;
+    const activeAudioPolicy = action === 'transcription'
+      ? (await resolveActiveTranscriptionPolicy(root, source, transcriptionService, sourceInput)).activeAudioPolicy
+      : audioPolicy;
+    const contract = existingContract ?? (action === 'transcription' ? { service: serviceIdentity(cleanService(transcriptionService)), audioPolicy: activeAudioPolicy, audio: 'mp3-16k-mono-32k' } : action === 'analysis' ? await liveAnalysis.sharedContract() : await discovery.sharedContract());
     if (rerun && action === 'analysis' && !newVersion && !localOnly) {
       const previous = await sharedAnalysis.prepare(root, source, { action, scope, data, contract });
       if (previous?.mode === 'reuse') {
@@ -289,17 +334,12 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
       const binding = !cached && await bindingFor(root, source);
       if (binding) error = '检测到待关联的同源字幕，请先核对来源后复用；未发送音频';
       if (localReviewRequired || live.transcription.code === 'ASR_READ_BLOCKED') error = live.transcription.error;
-      audioSegments = planAudioSegments(source.durationMs, audioPolicy);
+      const resolved = await resolveActiveTranscriptionPolicy(root, source, publicServices.transcription, sourceInput, { cached });
+      const activeAudioPolicy = resolved.activeAudioPolicy;
+      audioSegments = resolved.audioSegments;
       totalRequests = audioSegments.length;
-      reusedRequests = cached ? totalRequests : 0;
-      if (!cached) {
-        try {
-          const saved = JSON.parse(await readFile(join(root, '.film', 'product-transcripts', `${sourceHash(source.id)}.json.segments.json`), 'utf8'));
-          const old = JSON.parse(await readFile(join(root, '.film', 'product-transcripts', `${sourceHash(source.id)}.json`), 'utf8'));
-          if (old.sourceId === source.id && old.assetPath === source.assetPath && ['size', 'mtimeMs', 'ctimeMs', 'path'].every(field => old.fingerprint?.[field] === sourceInput[field]) && Array.isArray(saved.segments) && saved.segments.length === audioSegments.length && saved.segments.every((item, index) => ['id', 'startMs', 'endMs', 'coreStartMs', 'coreEndMs'].every(key => item[key] === audioSegments[index][key]))) reusedRequests = saved.segments.filter(item => item.status === 'complete').length;
-        } catch { /* No completed segmented upload to reuse. */ }
-      }
-      inputIdentity = hash({ sourceInput, policy: audioPolicy, audio: 'mp3-16k-mono-32k' });
+      reusedRequests = resolved.reusedRequests;
+      inputIdentity = hash({ sourceInput, policy: activeAudioPolicy, audio: 'mp3-16k-mono-32k' });
     } else if (action === 'discovery') {
       const prepared = await discovery.plan(root, sourceId, { retry, rerun: rerun || newVersion });
       ({ cached, totalRequests, reusedRequests, transcriptSegments, retryRequired, inputIdentity, generation, windows } = prepared);
@@ -320,7 +360,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
       error = live.analysisPlan?.error;
       if (!inputIdentity) error ??= '当前商品段转写或模型配置不可用';
     }
-    const sharedDescriptor = await sharedFor(root, source, analysis, action, scope, rerun, newVersion);
+    const sharedDescriptor = await sharedFor(root, source, analysis, action, scope, rerun, newVersion, sourceInput);
     if (sharedDescriptor?.newVersion) newVersion = true;
     if (newVersion && sharedDescriptor?.mode === 'retry-required' && await sharedAnalysis.recoverable(root, sharedDescriptor)) {
       try {

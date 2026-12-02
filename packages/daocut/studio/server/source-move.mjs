@@ -7,7 +7,7 @@ import { HttpError } from './http.mjs';
 import { readProductAnalysis } from './product-analysis.mjs';
 import { productSourcePath, readProductTranscript } from './product-transcription.mjs';
 import { readSourceTakes } from './source-takes.mjs';
-import { AUDIO_SEGMENT_POLICY } from './transcription-segments.mjs';
+import { KNOWN_AUDIO_SEGMENT_POLICIES } from './transcription-segments.mjs';
 import { validateDiscoveryCues } from './product-discovery.mjs';
 
 const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
@@ -60,10 +60,17 @@ export async function prepareSourceMove(root, from, to) {
       const segments = record.segments;
       if (segments.version !== 1 || segments.sourceId !== source.id || !Array.isArray(segments.segments)) fail('分段记录无效');
       record.plan = segments.segments.map(({ id, coreStartMs, coreEndMs, startMs, endMs }) => ({ id, coreStartMs, coreEndMs, startMs, endMs }));
-      const buildSegmentIdentity = (model, assetPath, fingerprint) => hash(JSON.stringify({ sourceId: source.id, assetPath, fingerprint, durationMs: source.durationMs, plan: record.plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model, audio: 'mp3-16k-mono-32k' }));
-      const matchedModel = ['volc.bigasr.auc_turbo', 'volc.seedasr.auc'].find((model) => segments.identity === buildSegmentIdentity(model, source.assetPath, record.fingerprint));
-      if (!matchedModel) fail('旧分段身份无法安全迁移，请先核对');
-      record.segmentIdentity = (assetPath, fingerprint) => buildSegmentIdentity(matchedModel, assetPath, fingerprint);
+      const buildSegmentIdentity = (policyVersion, model, assetPath, fingerprint) => hash(JSON.stringify({ sourceId: source.id, assetPath, fingerprint, durationMs: source.durationMs, plan: record.plan, policyVersion, model, audio: 'mp3-16k-mono-32k' }));
+      let matched = null;
+      for (const policy of KNOWN_AUDIO_SEGMENT_POLICIES) {
+        const model = ['volc.bigasr.auc_turbo', 'volc.seedasr.auc'].find((candidate) => segments.identity === buildSegmentIdentity(policy.version, candidate, source.assetPath, record.fingerprint));
+        if (model) {
+          matched = { policyVersion: policy.version, model };
+          break;
+        }
+      }
+      if (!matched) fail('旧分段身份无法安全迁移，请先核对');
+      record.segmentIdentity = (assetPath, fingerprint) => buildSegmentIdentity(matched.policyVersion, matched.model, assetPath, fingerprint);
     }
     if (record.review) {
       const previous = hash({ manifest: hash(files.get(`${record.cachePath}.segments.json`)?.text ?? ''), sourceId: source.id, assetPath: source.assetPath, fingerprint: record.fingerprint, durationMs: source.durationMs });

@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { writeAtomic } from './atomic.mjs';
 import { inside, readable } from './files.mjs';
 import { parseVtt, transcriptPath } from './transcripts.mjs';
-import { AUDIO_SEGMENT_POLICY, planAudioSegments, mergeAudioTranscript, validateTranscriptCues } from './transcription-segments.mjs';
+import { AUDIO_SEGMENT_POLICY, LONG_AUDIO_SEGMENT_POLICY, audioSegmentManifestIdentity, matchesAudioSegmentManifest, planAudioSegments, mergeAudioTranscript, validateTranscriptCues } from './transcription-segments.mjs';
 import { resolveSharedMedia, sharedMediaManifest } from './shared-media.mjs';
 import doubao, { DOUBAO_FLASH_MODEL, DOUBAO_STANDARD_MODEL, doubaoResult } from './providers/doubao.mjs';
 import { probe } from './derived.mjs';
@@ -239,10 +240,22 @@ export async function importSharedProductTranscript(root, source, payload, share
   return readProductTranscript(root, source);
 }
 
-function extractAudio(input, signal, range) {
+async function extractAudio(input, signal, range) {
+  const tempDir = await mkdtemp(join(tmpdir(), 'daocut-asr-'));
+  const outPath = join(tempDir, 'audio.mp3');
   const seek = range ? ['-ss', String(range.startMs / 1000)] : [];
   const duration = range ? ['-t', String((range.endMs - range.startMs) / 1000)] : [];
-  return new Promise((resolve, reject) => execFile('ffmpeg', ['-nostdin', '-v', 'error', ...seek, '-i', input, ...duration, '-vn', '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-af', 'aresample=async=1:first_pts=0', '-c:a', 'libmp3lame', '-b:a', '32k', '-f', 'mp3', 'pipe:1'], { signal, windowsHide: true, encoding: 'buffer', maxBuffer: 48 << 20 }, (error, out) => error ? reject(new Error('Could not prepare audio. No audio was uploaded.')) : resolve(out)));
+  try {
+    await new Promise((resolve, reject) => execFile(
+      'ffmpeg',
+      ['-nostdin', '-y', '-v', 'error', ...seek, '-i', input, ...duration, '-vn', '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-af', 'aresample=async=1:first_pts=0', '-c:a', 'libmp3lame', '-b:a', '32k', outPath],
+      { signal, windowsHide: true },
+      (error) => error ? reject(new Error('Could not prepare audio. No audio was uploaded.')) : resolve(undefined),
+    ));
+    return await readFile(outPath);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /** The provider calls this before parsing/validating the response; no request headers or audio are stored. */
@@ -260,7 +273,7 @@ function rawResponseWriter(loc, requestId) {
   };
 }
 
-export async function transcribeProductSource(root, source, { getKey, signal = new AbortController().signal, retryUncertain = false, runProvider = doubao.run.bind(doubao), readAudio = extractAudio, audioFormat, asrConfig, productNames, audioPolicy = AUDIO_SEGMENT_POLICY, probeSource = probe, onProgress } = {}) {
+export async function transcribeProductSource(root, source, { getKey, signal = new AbortController().signal, retryUncertain = false, runProvider = doubao.run.bind(doubao), readAudio = extractAudio, prepareAudioUrl, audioFormat, asrConfig, productNames, audioPolicy = AUDIO_SEGMENT_POLICY, probeSource = probe, onProgress } = {}) {
   const key = `${root}\0${source?.id}`;
   if (running.has(key)) return running.get(key);
   const job = (async () => {
@@ -288,25 +301,103 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
       if (!Number.isFinite(durationMs) || durationMs <= 0) throw notSubmitted('source');
       source = { ...source, durationMs }; loc.durationMs = durationMs;
     }
-    if (Number.isFinite(source.durationMs) && source.durationMs > audioPolicy.targetMs) return transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, productNames, audioPolicy, onProgress });
+    if (Number.isFinite(source.durationMs) && (source.durationMs > audioPolicy.targetMs || audioPolicy.version === LONG_AUDIO_SEGMENT_POLICY.version)) {
+      return transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, prepareAudioUrl, audioFormat, asrConfig, productNames, audioPolicy, onProgress });
+    }
     if (previous?.status === 'pending' && !retryUncertain) throw Object.assign(new Error('The previous transcription may have been submitted. Check the service before retrying.'), { code: 'ASR_SUBMISSION_UNCERTAIN' });
+    const resumeSingleProviderId = retryUncertain
+      && previous?.status === 'pending'
+      && !previous.segmented
+      && same(previous, loc)
+      && asrConfig?.mode !== 'flash'
+      && typeof previous.providerRequestId === 'string'
+      && /^[a-f0-9-]{36}$/i.test(previous.providerRequestId)
+      ? previous.providerRequestId
+      : '';
     if (typeof getKey !== 'function') throw notSubmitted('configuration');
     let credential;
     try { credential = await getKey(); } catch { throw notSubmitted('configuration'); }
     if (typeof credential !== 'string' || !credential.trim()) throw notSubmitted('configuration');
-    let audio;
-    try { audio = await readAudio(loc.input, signal); } catch { throw notSubmitted('audio'); }
-    if (!audio?.length || audio.length > (48 << 20)) throw notSubmitted('audio');
     const resolvedFormat = audioFormat ?? (readAudio === extractAudio ? 'mp3' : undefined);
-    let now;
-    try { now = await stat(loc.input); } catch { throw notSubmitted('source'); }
-    if (now.size !== loc.fingerprint.size || now.mtimeMs !== loc.fingerprint.mtimeMs || now.ctimeMs !== loc.fingerprint.ctimeMs) throw notSubmitted('source');
+    const canUploadUrl = typeof prepareAudioUrl === 'function' && asrConfig?.mode !== 'flash';
+    let audio = Buffer.alloc(0);
+    let prepared = null;
+    if (!resumeSingleProviderId) {
+      try { audio = await readAudio(loc.input, signal); } catch { throw notSubmitted('audio'); }
+      const maxAudioBytes = canUploadUrl ? 500_000_000 : (48 << 20);
+      if (!audio?.length || audio.length > maxAudioBytes) throw notSubmitted('audio');
+      let now;
+      try { now = await stat(loc.input); } catch { throw notSubmitted('source'); }
+      if (now.size !== loc.fingerprint.size || now.mtimeMs !== loc.fingerprint.mtimeMs || now.ctimeMs !== loc.fingerprint.ctimeMs) throw notSubmitted('source');
+      if (canUploadUrl) {
+        try { prepared = await prepareAudioUrl({ bytes: audio, format: resolvedFormat || 'mp3', signal }); }
+        catch (error) {
+          if (error?.code === 'ASR_NOT_SUBMITTED') throw error;
+          throw notSubmitted('audio');
+        }
+      }
+    }
     const requestId = randomUUID();
-    const state = { version: 1, status: 'pending', sourceId: loc.sourceId, assetPath: loc.assetPath, durationMs: source.durationMs, fingerprint: loc.fingerprint, requestId, attempts: [...(same(previous ?? {}, loc) ? previous?.attempts ?? [] : []), { requestId, startedAt: new Date().toISOString(), status: 'submitted' }] };
+    const state = {
+      version: 1,
+      status: 'pending',
+      sourceId: loc.sourceId,
+      assetPath: loc.assetPath,
+      durationMs: source.durationMs,
+      fingerprint: loc.fingerprint,
+      requestId,
+      ...(resumeSingleProviderId ? { providerRequestId: resumeSingleProviderId } : {}),
+      attempts: [
+        ...(same(previous ?? {}, loc) ? previous?.attempts ?? [] : []),
+        { requestId, ...(resumeSingleProviderId ? { providerRequestId: resumeSingleProviderId, resumedQuery: true } : {}), startedAt: new Date().toISOString(), status: 'submitted' },
+      ],
+    };
     await save(loc, state);
+    const persistSingleProviderId = async ({ providerRequestId }) => {
+      if (typeof providerRequestId === 'string' && /^[a-f0-9-]{36}$/i.test(providerRequestId)) {
+        state.providerRequestId = providerRequestId;
+        const last = state.attempts?.at(-1);
+        if (last) last.providerRequestId = providerRequestId;
+        await save(loc, state);
+      }
+    };
+    const clearSingleProviderId = async () => {
+      delete state.providerRequestId;
+      const last = state.attempts?.at(-1);
+      if (last) delete last.providerRequestId;
+      await save(loc, state);
+    };
     const cleanProductNames = Array.isArray(productNames) ? productNames.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim()) : [];
     let result;
-    try { result = await runProvider('asr', { src: source.assetPath, requestId: state.requestId, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}) }, { key: credential, signal, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}), read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, state.requestId) }); }
+    try {
+      result = await runProvider(
+        'asr',
+        {
+          src: source.assetPath,
+          requestId: state.requestId,
+          ...(asrConfig ? { asrConfig } : {}),
+          ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}),
+          ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}),
+          ...(resumeSingleProviderId ? { resumeProviderRequestId: resumeSingleProviderId } : {}),
+          ...(prepared?.getUrl ? { audioUrl: prepared.getUrl } : {}),
+          ...(prepared?.cleanup ? { cleanupAudioUrl: prepared.cleanup } : {}),
+        },
+        {
+          key: credential,
+          signal,
+          ...(asrConfig ? { asrConfig } : {}),
+          ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}),
+          ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}),
+          read: async () => audio,
+          say: () => {},
+          root,
+          onResponse: rawResponseWriter(loc, state.requestId),
+          onSubmitting: persistSingleProviderId,
+          onSubmitted: persistSingleProviderId,
+          onSubmitRejected: clearSingleProviderId,
+        },
+      );
+    }
     catch (error) {
       const recovered = await savedResponse(loc, state);
       if (recovered) { await save(loc, recovered); return view(recovered); }
@@ -336,16 +427,26 @@ export async function transcribeProductSource(root, source, { getKey, signal = n
   try { return await job; } finally { if (running.get(key) === job) running.delete(key); }
 }
 
-async function transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, audioFormat, asrConfig, productNames, audioPolicy, onProgress }) {
-  const plan = planAudioSegments(source.durationMs, audioPolicy);
+async function transcribeSegments(root, source, loc, { getKey, signal, retryUncertain, runProvider, readAudio, prepareAudioUrl, audioFormat, asrConfig, productNames, audioPolicy, onProgress }) {
+  let activePolicy = audioPolicy;
+  let plan = planAudioSegments(source.durationMs, activePolicy);
   const resolvedFormat = audioFormat ?? (readAudio === extractAudio ? 'mp3' : undefined);
   const modelTag = asrConfig?.mode === 'flash' ? (asrConfig.model || DOUBAO_FLASH_MODEL) : (asrConfig?.model || DOUBAO_STANDARD_MODEL);
-  const identity = digest(JSON.stringify({ sourceId: source.id, assetPath: source.assetPath, fingerprint: loc.fingerprint, durationMs: source.durationMs, plan, policyVersion: AUDIO_SEGMENT_POLICY.version, model: modelTag, audio: 'mp3-16k-mono-32k' }));
+  const identityFor = (policy, targetPlan) => audioSegmentManifestIdentity({ source, fingerprint: loc.fingerprint, plan: targetPlan, policy, modelTag });
+  let identity = identityFor(activePolicy, plan);
   const manifestPath = `${loc.path}.segments.json`;
   let manifest;
   try { manifest = JSON.parse(await readFile(manifestPath, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw new Error('Audio segment state cannot be read; it was not overwritten.'); }
   if (manifest && (manifest.version !== 1 || !Array.isArray(manifest.segments))) throw new Error('Invalid audio segment state; it was not overwritten.');
-  if (manifest?.identity === identity && (manifest.segments.length !== plan.length || manifest.segments.some((s, i) => !['idle', 'pending', 'complete'].includes(s.status) || ['id', 'startMs', 'endMs', 'coreStartMs', 'coreEndMs'].some(field => s[field] !== plan[i][field])))) throw new Error('Audio segment plan does not match the source; it was not overwritten.');
+  if (manifest && manifest.identity !== identity && activePolicy.version !== AUDIO_SEGMENT_POLICY.version) {
+    const legacyPlan = planAudioSegments(source.durationMs, AUDIO_SEGMENT_POLICY);
+    if (matchesAudioSegmentManifest(manifest, { source, fingerprint: loc.fingerprint, plan: legacyPlan, policy: AUDIO_SEGMENT_POLICY, modelTag, requireActiveSegment: true })) {
+      activePolicy = AUDIO_SEGMENT_POLICY;
+      plan = legacyPlan;
+      identity = identityFor(AUDIO_SEGMENT_POLICY, legacyPlan);
+    }
+  }
+  if (manifest?.identity === identity && !matchesAudioSegmentManifest(manifest, { source, fingerprint: loc.fingerprint, plan, policy: activePolicy, modelTag })) throw new Error('Audio segment plan does not match the source; it was not overwritten.');
   // Restore a successful receipt for this exact segment before considering another upload.
   async function restoreSegment(segment) {
     const receipt = await readReceipt(loc, segment.requestId);
@@ -368,25 +469,100 @@ async function transcribeSegments(root, source, loc, { getKey, signal, retryUnce
   if (!manifest || manifest.identity !== identity) manifest = { version: 1, identity, sourceId: source.id, durationMs: source.durationMs, segments: plan.map(range => ({ ...range, status: 'idle' })) };
   const persist = async () => { await checkCachePath(loc.root, loc.dir); await mkdir(loc.dir, { recursive: true }); await writeAtomic(manifestPath, JSON.stringify(manifest)); };
   const state = { version: 1, status: 'pending', sourceId: source.id, assetPath: source.assetPath, durationMs: source.durationMs, fingerprint: loc.fingerprint, segmented: true };
+  const canUploadUrl = typeof prepareAudioUrl === 'function' && asrConfig?.mode !== 'flash';
+  const maxAudioBytes = canUploadUrl ? 500_000_000 : (48 << 20);
   for (const segment of manifest.segments) {
     if (segment.status === 'complete') continue;
     const progress = phase => onProgress?.({ phase, currentSegment: manifest.segments.indexOf(segment) + 1, completedSegments: manifest.segments.filter(s => s.status === 'complete').length, totalSegments: manifest.segments.length });
     if (signal.aborted) throw notSubmitted('audio');
-    let credential, audio;
+    let credential;
     try { credential = await getKey?.(); } catch { throw notSubmitted('configuration'); }
     if (typeof credential !== 'string' || !credential.trim()) throw notSubmitted('configuration');
-    await progress('extracting');
-    try { audio = await readAudio(loc.input, signal, segment); } catch { throw notSubmitted('audio'); }
-    if (!audio?.length || audio.length > (48 << 20)) throw notSubmitted('audio');
-    const now = await stat(loc.input);
-    if (now.size !== loc.fingerprint.size || now.mtimeMs !== loc.fingerprint.mtimeMs || now.ctimeMs !== loc.fingerprint.ctimeMs) throw notSubmitted('source');
-    segment.status = 'pending'; segment.requestId = randomUUID(); segment.startedAt = new Date().toISOString();
-    segment.attempts ??= []; segment.attempts.push({ requestId: segment.requestId, startedAt: segment.startedAt, status: 'submitted' });
-    await persist(); await save(loc, state);
-    await progress('transcribing');
+
+    const resumeProviderRequestId = retryUncertain
+      && segment.status === 'pending'
+      && asrConfig?.mode !== 'flash'
+      && typeof segment.providerRequestId === 'string'
+      && /^[a-f0-9-]{36}$/i.test(segment.providerRequestId)
+      ? segment.providerRequestId
+      : '';
+
+    let audio = Buffer.alloc(0);
+    let prepared = null;
+    if (resumeProviderRequestId) {
+      const now = await stat(loc.input);
+      if (now.size !== loc.fingerprint.size || now.mtimeMs !== loc.fingerprint.mtimeMs || now.ctimeMs !== loc.fingerprint.ctimeMs) throw notSubmitted('source');
+      segment.requestId = segment.requestId || randomUUID();
+      segment.startedAt = new Date().toISOString();
+      segment.attempts ??= [];
+      segment.attempts.push({ requestId: segment.requestId, providerRequestId: resumeProviderRequestId, startedAt: segment.startedAt, status: 'submitted', resumedQuery: true });
+      await persist(); await save(loc, state);
+      await progress('transcribing');
+    } else {
+      await progress('extracting');
+      try { audio = await readAudio(loc.input, signal, segment); } catch { throw notSubmitted('audio'); }
+      if (!audio?.length || audio.length > maxAudioBytes) throw notSubmitted('audio');
+      const now = await stat(loc.input);
+      if (now.size !== loc.fingerprint.size || now.mtimeMs !== loc.fingerprint.mtimeMs || now.ctimeMs !== loc.fingerprint.ctimeMs) throw notSubmitted('source');
+      if (canUploadUrl) {
+        try { prepared = await prepareAudioUrl({ bytes: audio, format: resolvedFormat || 'mp3', signal }); }
+        catch (error) {
+          if (error?.code === 'ASR_NOT_SUBMITTED') throw error;
+          throw notSubmitted('audio');
+        }
+      }
+      segment.status = 'pending'; segment.requestId = randomUUID(); segment.startedAt = new Date().toISOString();
+      delete segment.providerRequestId;
+      segment.attempts ??= []; segment.attempts.push({ requestId: segment.requestId, startedAt: segment.startedAt, status: 'submitted' });
+      await persist(); await save(loc, state);
+      await progress('transcribing');
+    }
+
+    const persistSegmentProviderId = async ({ providerRequestId }) => {
+      if (typeof providerRequestId === 'string' && /^[a-f0-9-]{36}$/i.test(providerRequestId)) {
+        segment.providerRequestId = providerRequestId;
+        const last = segment.attempts?.at(-1);
+        if (last) last.providerRequestId = providerRequestId;
+        await persist();
+      }
+    };
+    const clearSegmentProviderId = async () => {
+      delete segment.providerRequestId;
+      const last = segment.attempts?.at(-1);
+      if (last) delete last.providerRequestId;
+      await persist();
+    };
     const cleanProductNames = Array.isArray(productNames) ? productNames.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim()) : [];
     let result;
-    try { result = await runProvider('asr', { src: source.assetPath, requestId: segment.requestId, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}) }, { key: credential, signal, ...(asrConfig ? { asrConfig } : {}), ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}), ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}), read: async () => audio, say: () => {}, root, onResponse: rawResponseWriter(loc, segment.requestId) }); }
+    try {
+      result = await runProvider(
+        'asr',
+        {
+          src: source.assetPath,
+          requestId: segment.requestId,
+          ...(asrConfig ? { asrConfig } : {}),
+          ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}),
+          ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}),
+          ...(resumeProviderRequestId ? { resumeProviderRequestId } : {}),
+          ...(prepared?.getUrl ? { audioUrl: prepared.getUrl } : {}),
+          ...(prepared?.cleanup ? { cleanupAudioUrl: prepared.cleanup } : {}),
+        },
+        {
+          key: credential,
+          signal,
+          ...(asrConfig ? { asrConfig } : {}),
+          ...(resolvedFormat ? { audioFormat: resolvedFormat } : {}),
+          ...(cleanProductNames.length ? { productNames: cleanProductNames } : {}),
+          read: async () => audio,
+          say: () => {},
+          root,
+          onResponse: rawResponseWriter(loc, segment.requestId),
+          onSubmitting: persistSegmentProviderId,
+          onSubmitted: persistSegmentProviderId,
+          onSubmitRejected: clearSegmentProviderId,
+        },
+      );
+    }
     catch (error) {
       if (await restoreSegment(segment)) continue;
       const attempt = segment.attempts.at(-1);

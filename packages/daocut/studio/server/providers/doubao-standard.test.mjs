@@ -327,3 +327,157 @@ test('doubao Standard 2.0 falls back to Flash only on explicit 2.0 permission de
     assert.equal(hits.filter((h) => h.url === '/flash').length, 0, `HTTP ${code} must never trigger flash fallback`);
   }
 });
+
+test('doubao Standard 2.0 supports TOS audio.url, redacts presign URLs, fires onSubmitted on 20000000, supports query-only resume, and cleans up only on terminal query', async (t) => {
+  const hits = [];
+  let submitStatus = 200;
+  let submitCode = '20000000';
+  let queryMode = 'complete';
+  const signedGetUrl = 'https://bucket.tos-s3-cn-beijing.volces.com/daocut-asr-temp/test.mp3?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef';
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    hits.push({ url: req.url, requestId: req.headers['x-api-request-id'], body });
+    if (req.url === '/submit') {
+      res.writeHead(submitStatus, { 'Content-Type': 'application/json', 'X-Api-Status-Code': submitCode });
+      res.end('{}');
+      return;
+    }
+    if (req.url === '/query') {
+      if (queryMode === 'pending-forever') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '20000001' });
+        res.end('{}');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Api-Status-Code': '20000000' });
+      res.end(JSON.stringify({
+        echoUrl: signedGetUrl,
+        audio_info: { duration: 2000 },
+        result: {
+          text: 'URL 直传测试',
+          utterances: [{ text: 'URL 直传测试', start_time: 0, end_time: 1000, words: [{ text: 'URL', start_time: 0, end_time: 400 }, { text: '直传测试', start_time: 400, end_time: 1000 }] }],
+        },
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const cfg = resolveDoubaoAsrConfig({
+    submitEndpoint: `http://127.0.0.1:${port}/submit`,
+    queryEndpoint: `http://127.0.0.1:${port}/query`,
+    endpoint: `http://127.0.0.1:${port}/flash`,
+  });
+
+  // 1) Normal TOS audio.url run: submits URL, fires onSubmitted, redacts URL, cleans up on query finish
+  const outerId = '11111111-2222-4333-8444-555555555555';
+  const submittedEvents = [];
+  const archived = [];
+  let cleanupCount = 0;
+  const res1 = await doubao.run('asr', {
+    src: 'long.mp3',
+    requestId: outerId,
+    asrConfig: cfg,
+    audioUrl: signedGetUrl,
+    cleanupAudioUrl: async () => { cleanupCount++; },
+  }, {
+    key: 'synthetic-key',
+    signal: new AbortController().signal,
+    fastPollIntervalMs: 5,
+    slowPollIntervalMs: 5,
+    onSubmitted: async (ev) => submittedEvents.push(ev),
+    onResponse: async (p) => archived.push(p),
+  });
+  assert.equal(res1.index[0].text, 'URL 直传测试');
+  assert.equal(hits.filter((h) => h.url === '/submit').length, 1);
+  assert.deepEqual(hits[0].body.audio, { url: signedGetUrl, format: 'mp3' });
+  assert.equal(submittedEvents.length, 1);
+  assert.equal(submittedEvents[0].providerRequestId, outerId);
+  assert.equal(cleanupCount, 1);
+  assert.equal(JSON.stringify(archived).includes('X-Amz-Signature'), false);
+  assert.equal(archived[0].body.echoUrl, '[redacted]');
+
+  // 2) Abort during /query does NOT delete TOS object
+  hits.length = 0;
+  queryMode = 'pending-forever';
+  let abortCleanupCount = 0;
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 30);
+  await assert.rejects(doubao.run('asr', {
+    src: 'long.mp3',
+    requestId: outerId,
+    asrConfig: cfg,
+    audioUrl: signedGetUrl,
+    cleanupAudioUrl: async () => { abortCleanupCount++; },
+  }, {
+    key: 'synthetic-key',
+    signal: ac.signal,
+    fastPollIntervalMs: 5,
+    slowPollIntervalMs: 5,
+  }));
+  assert.equal(abortCleanupCount, 0);
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 3) Resume via resumeProviderRequestId skips /submit and finishes via /query
+  hits.length = 0;
+  queryMode = 'complete';
+  const providerId = '22222222-3333-4444-8555-666666666666';
+  const res3 = await doubao.run('asr', {
+    src: 'long.mp3',
+    requestId: outerId,
+    resumeProviderRequestId: providerId,
+    asrConfig: cfg,
+  }, {
+    key: 'synthetic-key',
+    signal: new AbortController().signal,
+    fastPollIntervalMs: 5,
+    slowPollIntervalMs: 5,
+    read: async () => assert.fail('resumeProviderRequestId must not read audio bytes'),
+  });
+  assert.equal(hits.filter((h) => h.url === '/submit').length, 0);
+  assert.equal(hits.filter((h) => h.url === '/query' && h.requestId === providerId).length, 1);
+  assert.equal(res3.receipt.providerRequestId, providerId);
+
+  // 4) Flash fallback is disabled when audioUrl is present even on 403/45000010
+  hits.length = 0;
+  submitStatus = 403;
+  submitCode = '45000010';
+  let termCleanupCount = 0;
+  await assert.rejects(doubao.run('asr', {
+    src: 'long.mp3',
+    requestId: outerId,
+    asrConfig: cfg,
+    audioUrl: signedGetUrl,
+    cleanupAudioUrl: async () => { termCleanupCount++; },
+  }, { key: 'synthetic-key', signal: new AbortController().signal }));
+  assert.equal(hits.filter((h) => h.url === '/flash').length, 0);
+  assert.equal(termCleanupCount, 1);
+
+  // 5) Uncertain HTTP 5xx and service status 5xxxxxxx preserve providerRequestId (no onSubmitRejected) and do NOT delete TOS audio
+  for (const [httpCode, svcCode] of [[503, '55000000'], [200, '55000001']]) {
+    hits.length = 0;
+    submitStatus = httpCode;
+    submitCode = svcCode;
+    let uncertainCleanupCount = 0;
+    const submittingIds = [];
+    const rejectedIds = [];
+    await assert.rejects(doubao.run('asr', {
+      src: 'long.mp3',
+      requestId: outerId,
+      asrConfig: cfg,
+      audioUrl: signedGetUrl,
+      cleanupAudioUrl: async () => { uncertainCleanupCount++; },
+    }, {
+      key: 'synthetic-key',
+      signal: new AbortController().signal,
+      onSubmitting: async (ev) => submittingIds.push(ev.providerRequestId),
+      onSubmitRejected: async (ev) => rejectedIds.push(ev.providerRequestId),
+    }));
+    assert.deepEqual(submittingIds, [outerId]);
+    assert.deepEqual(rejectedIds, []);
+    assert.equal(uncertainCleanupCount, 0);
+  }
+});

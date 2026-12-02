@@ -24,7 +24,11 @@ import { createStudioAnalysisBridge } from './studio-analysis-bridge.mjs';
 const parent = process.parentPort;
 const send = (message) => parent.postMessage(message);
 const textBridge = createStudioAnalysisBridge({ send, subscribe: listen => parent.on('message', ({ data }) => listen(data)) });
-const analysisServices = createDesktopAnalysisServices({ textBridge, getCompanyAsrSettings: () => textBridge({ operation: 'company-asr-settings' }) });
+const analysisServices = createDesktopAnalysisServices({
+  textBridge,
+  getCompanyAsrSettings: () => textBridge({ operation: 'company-asr-settings' }),
+  presignAsrAudio: (input) => textBridge({ operation: 'company-asr-presign', ...(input ?? {}) }),
+});
 let companyRequestId = 0;
 const companyRequests = new Map();
 /** Main validates each new task; the utility process never receives a bearer token. */
