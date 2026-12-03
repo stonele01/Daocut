@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DISCOVER_PRODUCTS_PROMPT, PREVIOUS_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT } from './approved-prompts.mjs';
+import { extractSpokenPrices } from './spoken-price.mjs';
 
 export const DISCOVERY_VERSION = 'product-discovery-v1';
 export const PREVIOUS_DISCOVERY_PROMPT = `你只检查直播转写，没有检查原音或画面。识别完整商品讲解，不将简短提及、闲聊、过渡、混讲当作完整讲解。相同商品返场保留独立范围，不包住中间其他商品。不同规格或套装、证据不足的别名不能强行合并。时间由程序按原片 cue 恢复，只输出输入中的全局 cue 索引。跨窗口可以引用上下文，不能臆造窗口外索引。已知商品只供核对：复用 key 必须同名同规格；不同叫法合并必须给 matchKey、matchEvidence 和 matchReason，规格不明则 identityUncertain:true。所有 evidence 是输入中的 cue 索引。输出 JSON {products:[{key,name,variant:"",aliases:[{name,evidence:[0]}],evidence:[0],identityUncertain:false,matchKey?,matchEvidence?:[0],matchReason?:""}],ranges:[{key:"商品key或null",firstCue:0,lastCue:1,kind:"lecture|mixed|mention|uncertain|transition",reason:"依据",evidence:[0]}],issues:["问题"]}。lecture 才可关联商品，其他内容 key 必须 null。每个范围至少有一句证据。名称不明确或身份存疑可保留待确认商品，但必须说明。不得声称看到了画面或确认了画面内容。`;
@@ -83,51 +84,19 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
     return first - last <= 4 && cues[first].startMs - cues[last].endMs <= 2000
       && gap.every(cue => /^(?:嗯+|啊+|哦+|呃+|对|对的|是|是的|好的|好|没错)[。！!，,？?\s]*$/u.test(cue.text.trim()));
   };
-  const parseDiscNum = raw => {
-    const s = String(raw ?? '').trim();
-    if (!s) return null;
-    if (/^\d+(?:\.\d{1,2})?$/.test(s)) return Number(s);
-    const map = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
-    const clean = s.replace(/(?:块钱?|元)$/u, '').trim();
-    if (!clean) return null;
-    if (/^\d+(?:\.\d{1,2})?$/.test(clean)) return Number(clean);
-    if (/^[一二两三四五六七八九]?十[一二三四五六七八九]?$/u.test(clean)) {
-      const [t, u] = clean.split('十');
-      return (t ? map[t] : 1) * 10 + (u ? map[u] : 0);
-    }
-    if (/^[一二两三四五六七八九]百/u.test(clean)) {
-      const idx = clean.indexOf('百');
-      const h = map[clean.slice(0, idx)] ?? 0;
-      const rawRest = clean.slice(idx + 1);
-      const hasLeadingZero = /^[零〇]/u.test(rawRest);
-      const rest = rawRest.replace(/^[零〇]+/u, '');
-      if (!rest) return h * 100;
-      if (rest.length === 1 && map[rest] !== undefined) {
-        return h * 100 + (hasLeadingZero ? map[rest] : map[rest] * 10);
-      }
-      const sub = parseDiscNum(rest);
-      return sub !== null ? h * 100 + sub : null;
-    }
-    if ([...clean].every(ch => map[ch] !== undefined)) return Number([...clean].map(ch => map[ch]).join(''));
-    return null;
-  };
   const extractRangeDealPrices = (firstCue, lastCue) => {
     const out = [];
     const anchorRe = /(?:以前买|平时|原价|专柜|商场|市场价|别人|人家|外面|外边|同行|单独(?:一个|一条|卖)|如果我不实在|卖\d+行吗)/u;
     const nonMainItemRe = /(?:报错|减\s*(?:\d|[一二两三四五六七八九十])|补\s*(?:\d|[一二两三四五六七八九十])|腰带|赠品|送的|现金券|优惠券|小礼品|行吗)/u;
-    const launchRe = /(?:改价?|改成|改到|直接改|抖音|只要|到手|补贴|破价|清货|清仓|我卖|定价|卖你|收你|上链接|(?:\d+(?:\.\d{1,2})?|[一二两三四五六七八九]?十[一二三四五六七八九]?)(?:块钱?|元|块[零一二三四五六七八九\d]?)?\s*上|(?!一二三|三二一)[一二三四五六七八九][零〇一二三四五六七八九]{2}(?![十百\d])(?:块钱?|元)?)/u;
+    const launchRe = /(?:改价?|改成|改到|直接改|抖音|只要|到手|补贴|破价|清货|清仓|我卖|定价|卖你|收你|上链接|(?:\d+(?:\.\d{1,2})?|[一二两三四五六七八九]?十[一二三四五六七八九]?)(?:块钱?|元|块[零一二三四五六七八九\d]?)?\s*上|[一二两三四五六七八九]块[零一二三四五六七八九\d]|(?!一二三|三二一)[一二三四五六七八九幺][零〇一二三四五六七八九]{2}(?![十百\d])(?:块钱?|元)?)/u;
     for (let i = Math.max(0, firstCue); i <= Math.min(cues.length - 1, lastCue); i++) {
       for (const rawClause of String(cues[i]?.text ?? '').split(/[，,。！？!?；;]+/u)) {
         const clause = rawClause.trim();
         if (!clause || nonMainItemRe.test(clause)) continue;
         if (anchorRe.test(clause) && !/(?:改价?|改成|改到|直接改|今天只要|到手|补贴|破价)/u.test(clause)) continue;
-        const cleaned = clause
-          .replace(/(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百]+)\s*(?:单|件|条|袋|包|瓶|盒|套|双|个|人|公分|厘米|毫米|cm|mm|米|码|斤|公斤|kg|克|g|毫升|ml|%|折|号链接|号|天|年|倍)/giu, ' ')
-          .replace(/\b(?:321|123)\b|(?:三[、，,\s]*二[、，,\s]*一|一[、，,\s]*二[、，,\s]*三)/gu, ' ');
-        if (!launchRe.test(cleaned)) continue;
-        for (const m of cleaned.matchAll(/(?:\d+(?:\.\d{1,2})?|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九]百[零〇一二两三四五六七八九十]{0,4}|(?!一二三|三二一)[一二三四五六七八九][零〇一二三四五六七八九]{2}(?![十百\d]))(?:\s*(?:块钱?|元))?/gu)) {
-          const val = parseDiscNum(m[0]);
-          if (val !== null && val > 0 && val < 50000) out.push(val);
+        if (!launchRe.test(clause)) continue;
+        for (const item of extractSpokenPrices(clause)) {
+          if (item.amount > 0 && item.amount < 50000) out.push(item.amount);
         }
       }
     }

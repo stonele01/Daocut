@@ -42,6 +42,7 @@ export function isStandaloneIsolatedMicroPatch(item, eligibleItems = [], byId = 
   const dur = (item.endMs ?? 0) - (item.startMs ?? 0);
   const cleanLen = String(item.text ?? '').replace(/[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu, '').length;
   if (!(dur < 1000 && cleanLen <= 4)) return false;
+  if (dur >= MIN_CUT_DURATION_MS && item.review?.price?.kind === 'current' && hasNumericPriceDigit(item.text)) return false;
   const selfId = item.candidateId ?? item.id;
   const selfSourceId = byId?.get(selfId)?.sourceId ?? item.sourceId ?? fallbackSourceId;
   const hasContiguousEligibleNeighbor = (eligibleItems ?? []).some((other) => {
@@ -768,16 +769,30 @@ function checkedSequences(input, sequences, inspected, options = {}) {
         }
         const dur = clip.endMs - clip.startMs;
         const cleanLen = String(clip.text ?? '').replace(/[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu, '').length;
+        const priceKind = priceDecisions?.has(clip.candidateId)
+          ? priceDecisions.get(clip.candidateId)?.kind
+          : reviews.get(clip.candidateId)?.review?.price?.kind;
+        const isCurrentNumericPriceMicro = dur >= MIN_CUT_DURATION_MS && priceKind === 'current' && hasNumericPriceDigit(clip.text);
         const nextClip = clips[idx + 1];
         const isContiguousSameSource = (prev.sourceId === clip.sourceId && clip.startMs >= prev.endMs && (clip.startMs - prev.endMs) <= 1200)
           || (Boolean(nextClip) && nextClip.sourceId === clip.sourceId && nextClip.startMs >= clip.endMs && (nextClip.startMs - clip.endMs) <= 1200)
           || Boolean(activeEntries[idx]?.breathingBound);
-        if (dur < 1000 && cleanLen <= 4 && !isContiguousSameSource) {
+        if (dur < 1000 && cleanLen <= 4 && !isContiguousSameSource && !isCurrentNumericPriceMicro) {
           reject('AI_ISOLATED_MICRO_PATCH', '严禁单独切出不足 1.0 秒且仅 3～4 字的孤立超短补丁词，避免听感跳针。', idx, clip.candidateId); return;
         }
       }
+      const BARE_LEADIN_FILLER_RE = /^(?:(?:我+|咱+|其实)?(?:可以|就)?(?:这样|这么)(?:跟?(?:你|你们|大家|老铁|姐妹们)?)?(?:讲|说|告诉你)|(?:我+|咱+|其实)(?:跟?(?:你|你们|大家|老铁|姐妹们))(?:讲|说|告诉你)|实话(?:跟你|跟你们)?(?:讲|说)|我跟你说|听我说)[，,。！？!~～\s]*$/u;
+      const DANGLING_TRUNCATED_TAIL_RE = /(?:(?:拍立减|补贴|这个|就是|主要是|特别是)是|我不多|我就不多)[，,、\s]*$/u;
       for (let i = 0; i < clips.length; i++) {
         const cur = clips[i];
+        const nextClip = clips[i + 1];
+        const followsImmediately = Boolean(nextClip)
+          && nextClip.sourceId === cur.sourceId
+          && nextClip.startMs >= cur.endMs
+          && (nextClip.startMs - cur.endMs) <= 1500;
+        const adjacentCueContinuation = followsImmediately
+          && (!Array.isArray(cur.cueRange) || !Array.isArray(nextClip?.cueRange)
+            || (nextClip.cueRange[0] >= cur.cueRange[0] && nextClip.cueRange[0] <= cur.cueRange[1] + 1));
         if (hasLiveDemoPromise(cur.text)) {
           const next1 = clips[i + 1];
           const next2 = clips[i + 2];
@@ -794,6 +809,12 @@ function checkedSequences(input, sequences, inspected, options = {}) {
             reject('AI_UNFULFILLED_DEMO_PROMISE', '该段明确承诺了现场实验/测试（如“给你做个实验/现场看实验”），紧邻下一刀（最多隔1句同窗口过渡句）必须顺接原片后方 35 秒内的实测对比画面（closeup_showcase 或“看区别/涂了的手/现在的手”），严禁喊完做实验却跳去几分钟外的无关卖点。', i, cur.candidateId); return;
           }
         }
+        if (BARE_LEADIN_FILLER_RE.test(String(cur.text ?? '').trim()) && !adjacentCueContinuation) {
+          reject('AI_INCOMPLETE_LEADIN_FRAGMENT', '禁止单独切出无实质内容的纯说话引子碎片（如“我我可以这样讲”），必须在下一刀紧接紧邻正片句或直接删除。', i, cur.candidateId); return;
+        }
+        if (DANGLING_TRUNCATED_TAIL_RE.test(String(cur.text ?? '').trim()) && !adjacentCueContinuation) {
+          reject('AI_DANGLING_INCOMPLETE_CLAUSE', '禁止停在被截断的残缺谓语/半句话上（如“拍立减是”、“我不多”），必须紧接紧邻后续原话连播或更换完整候选。', i, cur.candidateId); return;
+        }
         if (hasTrailingBecauseClause(cur.text)) {
           const hasEligibleImmediateFollowup = eligibleItems.some(item => (
             item.candidateId !== cur.candidateId
@@ -802,11 +823,6 @@ function checkedSequences(input, sequences, inspected, options = {}) {
             && (item.startMs - cur.endMs) <= 1500
           ));
           if (hasEligibleImmediateFollowup) {
-            const next = clips[i + 1];
-            const followsImmediately = Boolean(next)
-              && next.sourceId === cur.sourceId
-              && next.startMs >= cur.endMs
-              && (next.startMs - cur.endMs) <= 1500;
             if (!followsImmediately) {
               reject('AI_UNFINISHED_TRAILING_BECAUSE', '该段末尾以“，因为……”铺垫因句收尾且原片紧邻 1.5 秒内有结论句（如“只卖了一次，里面都有反馈，99%的好评。”），必须在下一刀紧接该原片紧邻结论句连播，严禁停在半截“因为”上。', i, cur.candidateId); return;
             }

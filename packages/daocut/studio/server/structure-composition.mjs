@@ -24,15 +24,15 @@ const canOpen = atom => atom.completeSpeech || atom.aiComposition
   : atom.roles.includes('hook');
 
 const PRICE_ANCHOR_BLOCK_RE = /(?:专柜|线下|商场|平时|一直卖|原价|日常价|市场价|别人|外面|外边|同行|夜市|两三百|三四百|新品首发|卖过)/u;
-const LIVE_DEAL_LAUNCH_RE = /(?:上链接|改价|改成|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|破价|只收你?|我卖|到手|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
+const LIVE_DEAL_LAUNCH_RE = /(?:上链接|改价|改成|改了?\s*(?:\d|[零一二两三四五六七八九十百幺])|清货|清仓|破价|只收你?|我卖|到手|(?:[零一二两三四五六七八九十百幺\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
 const PRICE_FUTURE_UNCERTAIN_RE = /(?:还没想好|恢复正常价格|恢复原价|等会没券)/u;
 const HARD_PENDING_REVIEW_RE = /(?:商品归属不一致|尚不明确|语义不完整|残缺|漏词|听不清|截断|还没想好|恢复正常价格|无关|招商合作)/u;
 
 /** Allow historical pending current-price candidates blocked only by advisory notes or overlap evidence diffs. */
-export function isRescuableAdvisoryPendingPrice(candidate, review, vt) {
+export function isRescuableAdvisoryPendingPrice(candidate, review, vt, speakerContext = null) {
   if (!review || review.status !== 'pending') return false;
   if (review.subject?.kind === 'other' || review.subject?.kind === 'unknown') return false;
-  if (review.speakerRole === 'offscreen_assistant' && !isHostConfirmedSpeech(candidate, review, vt)) return false;
+  if (review.speakerRole === 'offscreen_assistant' && !isHostConfirmedSpeech(candidate, review, vt, speakerContext)) return false;
   if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
   if (!Array.isArray(review.roles) || !review.roles.includes('price')) return false;
   if (!Array.isArray(review.requires) || !review.conditions || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
@@ -124,8 +124,9 @@ function prepare(input = {}, { aiComposition = false } = {}) {
     if (rescuedCrossSegmentHost && clue.review) {
       clue.review.speakerRole = 'host';
     }
-    const rescuedHostClaim = isHostConfirmedSpeech(candidate, review, vt) || rescuedCrossSegmentHost;
-    const rescuedAdvisoryPrice = isRescuableAdvisoryPendingPrice(candidate, review, vt);
+    const speakerContext = { lines, speakerStats: cueSpeakerStats };
+    const rescuedHostClaim = isHostConfirmedSpeech(candidate, review, vt, speakerContext) || rescuedCrossSegmentHost;
+    const rescuedAdvisoryPrice = isRescuableAdvisoryPendingPrice(candidate, review, vt, speakerContext);
     const crossRejectIds = input.crossProductFilter?.rejectIds;
     if (Array.isArray(crossRejectIds) && crossRejectIds.includes(candidate.id)) {
       issue('CROSS_PRODUCT_CALLBACK_REJECT', '交界回马枪问答或搭配道具独立报价，已隔离出当前主品候选池。', candidate);

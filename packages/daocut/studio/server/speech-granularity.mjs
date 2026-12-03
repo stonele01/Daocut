@@ -1,5 +1,6 @@
 // @ts-check
 /** Pure sentence-level granularity, filler trimming, emotion-hook preservation, visual-action protection, and core-tier classification. */
+import { hasSpokenNumericPrice } from './spoken-price.mjs';
 
 const STRIP_PUNCT = /^[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+|[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+$/gu;
 const ALL_PUNCT_RE = /[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu;
@@ -214,14 +215,22 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
   }
   if (totalDuration > 0 && acousticMismatchDuration / totalDuration >= 0.35) {
     const joinedText = lines.map(c => String(c?.text ?? '').trim()).join('');
+    const hasLabeledPrimarySpeaker = Boolean(speakerStats?.enabled) && lines.some((c) => {
+      const sp = String(c?.speaker ?? c?.additions?.speaker ?? '').trim();
+      return Boolean(sp && isPrimarySpeakerForCue(c, speakerStats, sp));
+    });
     const noOtherSpeaker = !speakerStats?.enabled || lines.every((c) => {
       const sp = String(c?.speaker ?? c?.additions?.speaker ?? '').trim();
       return !sp || isPrimarySpeakerForCue(c, speakerStats, sp);
     });
+    const hasConfirmedNumericDeal = hasSpokenNumericPrice(joinedText)
+      && !/(?:先不上|恢复到|恢复原价|还没想好|报错|改好了吗|^(?:可能|也许|大概|好像)|(?:可能|也许|大概|好像).{0,8}(?:[0-9一二两三四五六七八九十百千幺]|吧[，,。！!?？\s]*$))/u.test(joinedText);
     const isHighEnergyHostShout = noOtherSpeaker
       && !OFFSCREEN_EXCLUSION_RE.test(joinedText)
       && !isStandaloneBackchannelClause(joinedText, totalDuration)
-      && (HOST_HIGH_ENERGY_CLAIM_RE.test(joinedText) || detectEmotionHook(joinedText, lines).isEmotionHook);
+      && (HOST_HIGH_ENERGY_CLAIM_RE.test(joinedText)
+        || detectEmotionHook(joinedText, lines).isEmotionHook
+        || hasConfirmedNumericDeal);
     if (!isHighEnergyHostShout) {
       return {
         speaker: speakerStats?.primarySpeaker ? `${speakerStats.primarySpeaker}_acoustic_mismatch` : 'acoustic_mismatch',
@@ -460,12 +469,25 @@ export function isLiveDemoShowcase(text, visualTag = null) {
  * (excluding clauses that already resolve with 所以/因此/才).
  * @param {string} text
  */
+/**
+ * Detect genuine incomplete trailing causal setups ("……，因为……") lacking an immediate resolution
+ * while leaving complete inverted causal sentences ("拼手速……，因为这个裤子我想改天好好剧透一下") intact.
+ * @param {string} text
+ */
 export function hasTrailingBecauseClause(text) {
   const sourceText = String(text ?? '').trim();
   if (!sourceText) return false;
-  const match = /[，,、]\s*因为([^。！？!?]{2,18})[。！？!?，,\s]*$/u.exec(sourceText);
+  const match = /[，,、]\s*因为([^。！？!?]{0,18})[。！？!?，,\s]*$/u.exec(sourceText);
   if (!match) return false;
-  return !/(?:所以|因此|才)/u.test(match[1]);
+  const after = match[1].trim();
+  if (/(?:所以|因此|才)/u.test(after)) return false;
+  const afterClean = after.replace(ALL_PUNCT_RE, '');
+  const prefixClean = sourceText.slice(0, match.index).replace(ALL_PUNCT_RE, '');
+  if (!afterClean.length) return true;
+  if (/(?:的话|的时候|这个|那个|这种|那种|因为|但是|可是|而且|并且|所以|就是|它是|他是|我们|你们|大家|在专柜里?|这批|这款|这件)$/u.test(afterClean)) return true;
+  if (/(?:便宜|划算|超值|好用|好看|舒服|合算|保真|不多|不够|有限|快没了|最后(?:一批|一次|一轮|一波)|只剩最后(?:\d+|[一二两三四五六七八九十]+)(?:件|单|个|盒|套)|真好|很厚|保暖|显瘦|显白|清货|清仓|亏本|赔钱|停产|断码|撤柜)$/u.test(afterClean)) return false;
+  if (prefixClean.length < 4 || afterClean.length <= 6) return true;
+  return false;
 }
 
 /**
@@ -1055,6 +1077,7 @@ export function refineCandidateWithWords(lines, words = [], {
   }
 
   // Drop incomplete causal setup fragments produced by intra-sentence splitting (e.g. "...因为我们里面用的这个胶原，")
+  let droppedSiblingGroups = 0;
   if (groups.length > 1) {
     const formatGroupText = (/** @type {{ items: Array<{ text: string }> }} */ g) => g.items.map((item) => item.text).reduce((/** @type {string} */ acc, /** @type {string} */ s) => {
       if (!acc) return s;
@@ -1065,7 +1088,7 @@ export function refineCandidateWithWords(lines, words = [], {
     for (let gIdx = groups.length - 1; gIdx >= 0; gIdx--) {
       const gText = formatGroupText(groups[gIdx]);
       if (hasIncompleteCausalSetup(gText)) {
-        strippedInternal.push(gText);
+        droppedSiblingGroups += 1;
         groups.splice(gIdx, 1);
       }
     }
@@ -1074,7 +1097,7 @@ export function refineCandidateWithWords(lines, words = [], {
 
   // If no modifications occurred at all and original span <= maxCutMs, return unmodified verbatim single segment
   const totalRemoved = strippedLeading.length + strippedTrailing.length + strippedInternal.length;
-  if (groups.length === 1 && totalRemoved === 0 && (rawEnd - rawStart) <= maxCutMs) {
+  if (groups.length === 1 && droppedSiblingGroups === 0 && totalRemoved === 0 && (rawEnd - rawStart) <= maxCutMs) {
     return [{
       startMs: rawStart,
       endMs: rawEnd,
@@ -1089,6 +1112,7 @@ export function refineCandidateWithWords(lines, words = [], {
   }
 
   // 3) Compute natural padded cut bounds per group, guaranteed strictly non-overlapping inside [rawStart, rawEnd]
+  const hasSplit = (groups.length + droppedSiblingGroups) > 1;
   const rawResults = groups.map((g, gIdx) => {
     const first = g.items[0];
     const last = g.items[g.items.length - 1];
@@ -1119,8 +1143,8 @@ export function refineCandidateWithWords(lines, words = [], {
       text,
       firstCueOffset: Math.min(...g.items.map((x) => x.cueOffset)),
       lastCueOffset: Math.max(...g.items.map((x) => x.cueOffset)),
-      mode: groups.length > 1 && strippedInternal.length ? 'split-and-excised'
-        : groups.length > 1 ? 'split-long-sentence'
+      mode: hasSplit && strippedInternal.length ? 'split-and-excised'
+        : hasSplit ? 'split-long-sentence'
         : strippedInternal.length ? 'split-and-excised'
         : totalRemoved > 0 ? 'word-trimmed'
         : 'exact',
@@ -1158,29 +1182,7 @@ export function hasExplicitPriceSignal(text) {
  * @param {string} text
  */
 export function hasNumericPriceDigit(text) {
-  const cleaned = String(text ?? '')
-    .replace(MEASUREMENT_UNIT_RE, ' ')
-    .replace(/\b20\d{2}\s*(?:年|款|新款|春季?|夏季?|秋季?|冬季?)/gu, ' ')
-    .replace(/(?:衣长|袖长|肩宽|胸围|腰围|臀围|裤长|裙长|身高|体重|尺码|码数)\s*\d+(?:\.\d+)?/gu, ' ')
-    .replace(/\d+(?:\.\d+)?\s*(?:白?鸭?鹅?绒|绒子|的羽绒)/gu, ' ')
-    .replace(/(?:[一两三四五六七八九十几]|\d+)\s*(?:号链接|号车|型|克|g|kg|ml|%|％|单|件|瓶|盒|袋|套|支|双|个|次|天|年|月|日|小时|分钟|秒|倍|岁|人|位|名|粉丝|款|色|斤|公斤|公分|厘米|mm|cm|m|码)/giu, ' ')
-    .replace(/(?:上|贴|加|拍|买|送|发|倒数)\s*\d+(?!\.\d)(?=\s*(?:单|件|瓶|盒|袋|套|支|双|个|号|车|[，,。！!\s]|$))/gu, ' ')
-    .replace(/来了\s*\d+/gu, ' ')
-    .replace(/\b321\b|321(?=[，,。！!\s]|$)/gu, ' ')
-    .replace(/三[、，,\s]*二[、，,\s]*一(?=[，,。！!\s]|$)/gu, ' ');
-  if (/(?:\d+(?:\.\d{1,2})?\s*(?:块钱?|元|米|块\s*[零一二三四五六七八九])|(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|降价|收你|都要?|得|值|亏)\s*(?:个|到|是|才)?\s*\d+(?:\.\d{1,2})?)/u.test(cleaned)) {
-    return true;
-  }
-  if (/(?:(?:卖|只要|到手|价格|恢复到?|改回到?|原价|原本|原来|现价|特价|得)\s*(?:个|到|是)?\s*(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?)|(?:[一二两三四五六七八九]?百[一二三四五六七八九十零两]{0,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?)(?:\s*(?:块钱?|元|米|块[零一二三四五六七八九\d]?|[上清](?=$|[\s，,。！？!?]))|(?=$|[，,。！？!?])))/u.test(cleaned)) {
-    return true;
-  }
-  if (/(?:(?:改价?|卖|只要|到手|价格|原价|现价|特价|上|清|就|来|搞个)\s*(?:个|到|是)?\s*(?!三二一)[一二两三四五六七八九][零〇一二三四五六七八九]{2}(?=$|[\s，,。！？!?块元上清])|(?:^|[，,。！？!\s])(?!三二一)[一二两三四五六七八九][零〇一二三四五六七八九]{2}(?=$|[，,。！？!\s块元上清]*(?:[，,。！？!上清]|$)))/u.test(cleaned)) {
-    return true;
-  }
-  if (/^(?:一块(?:[，,。！？!\s]|$))+$/u.test(cleaned.trim())) {
-    return true;
-  }
-  return /(?:^|[^\d.])(?:\d{1,4}\.\d{1,2}|\d{2,4})(?=$|[^\d.])/u.test(cleaned);
+  return hasSpokenNumericPrice(text);
 }
 
 /**
@@ -1280,6 +1282,7 @@ export function isVerifiedPhysicalCut(candidate, lines, words = undefined, optio
   const normCut = String(candidate.text ?? '').replace(ALL_PUNCT_RE, '');
   const normRaw = rawText.replace(ALL_PUNCT_RE, '');
   if (normCut.length < 2) return { valid: false, reason: 'QUOTE_MISMATCH' };
+  const isContiguousSlice = normRaw.includes(normCut);
   if (pc.mode === 'word-trimmed') {
     const leadList = Array.isArray(pc.strippedLeading) ? pc.strippedLeading : [];
     const trailList = Array.isArray(pc.strippedTrailing) ? pc.strippedTrailing : [];
@@ -1295,73 +1298,75 @@ export function isVerifiedPhysicalCut(candidate, lines, words = undefined, optio
     const trailList = Array.isArray(pc.strippedTrailing) ? pc.strippedTrailing : [];
     if (leadList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, true))
       || trailList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, false))
-      || internalList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, true) && !VALID_STRIPPED_EDGE(s, false))) {
+      || (!isContiguousSlice && internalList.some((/** @type {string} */ s) => !VALID_STRIPPED_EDGE(s, true) && !VALID_STRIPPED_EDGE(s, false)))) {
       return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
     }
-    // Match normCut onto contiguous blocks inside normRaw and ensure every skipped internal slice
-    // is explicitly declared in strippedInternal (and validated as filler/backchannel/control).
-    const expectedGaps = internalList.map((/** @type {string} */ s) => s.replace(ALL_PUNCT_RE, '')).filter(Boolean);
-    const leadPrefix = leadList.join('').replace(ALL_PUNCT_RE, '');
-    let rawCursor = 0;
-    let cutCursor = 0;
-    let gapMatchIdx = 0;
-    while (cutCursor < normCut.length) {
-      let anchor = '';
-      let foundAt = -1;
-      if (cutCursor === 0 && leadPrefix && normRaw.startsWith(leadPrefix) && normCut[0] === normRaw[leadPrefix.length]) {
-        anchor = normCut[0];
-        foundAt = leadPrefix.length;
-      } else if (normRaw[rawCursor] === normCut[cutCursor]) {
-        anchor = normCut[cutCursor];
-        foundAt = rawCursor;
-      } else if (cutCursor > 0 && gapMatchIdx < expectedGaps.length && normRaw.startsWith(expectedGaps[gapMatchIdx], rawCursor)) {
-        const skipLen = expectedGaps[gapMatchIdx].length;
-        if (normRaw[rawCursor + skipLen] === normCut[cutCursor]) {
+    if (!isContiguousSlice) {
+      // Match normCut onto contiguous blocks inside normRaw and ensure every skipped internal slice
+      // is explicitly declared in strippedInternal (and validated as filler/backchannel/control).
+      const expectedGaps = internalList.map((/** @type {string} */ s) => s.replace(ALL_PUNCT_RE, '')).filter(Boolean);
+      const leadPrefix = leadList.join('').replace(ALL_PUNCT_RE, '');
+      let rawCursor = 0;
+      let cutCursor = 0;
+      let gapMatchIdx = 0;
+      while (cutCursor < normCut.length) {
+        let anchor = '';
+        let foundAt = -1;
+        if (cutCursor === 0 && leadPrefix && normRaw.startsWith(leadPrefix) && normCut[0] === normRaw[leadPrefix.length]) {
+          anchor = normCut[0];
+          foundAt = leadPrefix.length;
+        } else if (normRaw[rawCursor] === normCut[cutCursor]) {
           anchor = normCut[cutCursor];
-          foundAt = rawCursor + skipLen;
-        }
-      }
-      if (foundAt < 0) {
-        // Find earliest match starting at or after rawCursor (longest prefix among earliest positions)
-        const maxAnchorLen = Math.min(4, normCut.length - cutCursor);
-        let bestPos = Infinity;
-        let bestAnchor = '';
-        for (let len = maxAnchorLen; len >= 1; len--) {
-          const probe = normCut.slice(cutCursor, cutCursor + len);
-          const idx = normRaw.indexOf(probe, rawCursor);
-          if (idx >= 0 && idx < bestPos) {
-            bestPos = idx;
-            bestAnchor = probe;
+          foundAt = rawCursor;
+        } else if (cutCursor > 0 && gapMatchIdx < expectedGaps.length && normRaw.startsWith(expectedGaps[gapMatchIdx], rawCursor)) {
+          const skipLen = expectedGaps[gapMatchIdx].length;
+          if (normRaw[rawCursor + skipLen] === normCut[cutCursor]) {
+            anchor = normCut[cutCursor];
+            foundAt = rawCursor + skipLen;
           }
         }
-        if (Number.isFinite(bestPos)) {
-          foundAt = bestPos;
-          anchor = bestAnchor;
-        }
-      }
-      if (foundAt < 0) return { valid: false, reason: 'QUOTE_MISMATCH' };
-      if (cutCursor > 0 && foundAt > rawCursor) {
-        const gap = normRaw.slice(rawCursor, foundAt);
-        if (!expectedGaps.length) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
-        let remainingGap = gap;
-        while (remainingGap.length > 0 && gapMatchIdx < expectedGaps.length) {
-          if (remainingGap.startsWith(expectedGaps[gapMatchIdx])) {
-            remainingGap = remainingGap.slice(expectedGaps[gapMatchIdx].length);
+        if (foundAt < 0) {
+          // Find earliest match starting at or after rawCursor (longest prefix among earliest positions)
+          const maxAnchorLen = Math.min(4, normCut.length - cutCursor);
+          let bestPos = Infinity;
+          let bestAnchor = '';
+          for (let len = maxAnchorLen; len >= 1; len--) {
+            const probe = normCut.slice(cutCursor, cutCursor + len);
+            const idx = normRaw.indexOf(probe, rawCursor);
+            if (idx >= 0 && idx < bestPos) {
+              bestPos = idx;
+              bestAnchor = probe;
+            }
           }
-          gapMatchIdx += 1;
+          if (Number.isFinite(bestPos)) {
+            foundAt = bestPos;
+            anchor = bestAnchor;
+          }
         }
-        if (remainingGap.length > 0) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+        if (foundAt < 0) return { valid: false, reason: 'QUOTE_MISMATCH' };
+        if (cutCursor > 0 && foundAt > rawCursor) {
+          const gap = normRaw.slice(rawCursor, foundAt);
+          if (!expectedGaps.length) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+          let remainingGap = gap;
+          while (remainingGap.length > 0 && gapMatchIdx < expectedGaps.length) {
+            if (remainingGap.startsWith(expectedGaps[gapMatchIdx])) {
+              remainingGap = remainingGap.slice(expectedGaps[gapMatchIdx].length);
+            }
+            gapMatchIdx += 1;
+          }
+          if (remainingGap.length > 0) return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
+        }
+        let matchedLen = anchor.length;
+        while (
+          cutCursor + matchedLen < normCut.length
+          && foundAt + matchedLen < normRaw.length
+          && normCut[cutCursor + matchedLen] === normRaw[foundAt + matchedLen]
+        ) {
+          matchedLen += 1;
+        }
+        rawCursor = foundAt + matchedLen;
+        cutCursor += matchedLen;
       }
-      let matchedLen = anchor.length;
-      while (
-        cutCursor + matchedLen < normCut.length
-        && foundAt + matchedLen < normRaw.length
-        && normCut[cutCursor + matchedLen] === normRaw[foundAt + matchedLen]
-      ) {
-        matchedLen += 1;
-      }
-      rawCursor = foundAt + matchedLen;
-      cutCursor += matchedLen;
     }
   }
   const coveringWords = Array.isArray(words)
@@ -1373,13 +1378,16 @@ export function isVerifiedPhysicalCut(candidate, lines, words = undefined, optio
     : [];
   if (coveringWords.length > 0) {
     const isShortAction = detectVisualActionCue(rawText).actionProtected;
+    const matchesSegment = (/** @type {any} */ seg) => seg.startMs === candidate.startMs
+      && seg.endMs === candidate.endMs
+      && seg.text === candidate.text
+      && (seg.mode === pc.mode || (isContiguousSlice && pc.mode === 'split-and-excised' && seg.mode === 'split-long-sentence'));
     const authoritative = refineCandidateWithWords(lines, coveringWords, { isActionProtected: isShortAction });
-    const matchedAuth = authoritative.some((seg) => seg.startMs === candidate.startMs && seg.endMs === candidate.endMs && seg.text === candidate.text && seg.mode === pc.mode);
-    if (!matchedAuth) {
+    if (!authoritative.some(matchesSegment)) {
       const legacyAuth = Array.isArray(pc.strippedInternal) && pc.strippedInternal.length
         ? refineCandidateWithWords(lines, coveringWords, { isActionProtected: isShortAction, preservePriceMicroFiller: false })
         : [];
-      if (!legacyAuth.some((seg) => seg.startMs === candidate.startMs && seg.endMs === candidate.endMs && seg.text === candidate.text && seg.mode === pc.mode)) {
+      if (!legacyAuth.some(matchesSegment)) {
         return { valid: false, reason: 'BOUNDARY_UNVERIFIED' };
       }
     }
@@ -1628,8 +1636,9 @@ export function isNonSellingPointCareOrSchedule(text) {
 const OFFSCREEN_EXCLUSION_RE = /(?:先不上|恢复到|改好了吗|改好了没|老板|扣个?[1一]|打个?[1一]|换好?电池|拿个?样板|拿一?下(?:样品|链接)|杂音|找我们啊|好了[，,]?过款了|多少米[？?]?$)/u;
 const OFFSCREEN_REVIEW_NOTE_RE = /助播\/场控插话|offscreen_assistant/u;
 const ADVISORY_NOTE_SELF_RE = /(?:仅依据\s*ASR|未检查原音及画面|库存还是名额|现场操作指令|数量关系不明确|依存前文|对比基准|拍照.{0,8}依赖前文|单眼试用语境)/u;
-const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|只收你|直接给你(?:干|做|拍|上)\s*(?:\d|[零一二两三四五六七八九十百])|(?:今天)?刷新去拍|谈到了.{0,12}(?:\d+|[零一二两三四五六七八九十百]+)(?:块钱?|元)|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍)|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*(?:上|清)(?:$|[\s，,。！？!?])|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$)))/u;
-const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍|直接给你(?:干|做|拍|上)\s*(?:\d|[零一二两三四五六七八九十百])|(?:今天)?刷新去拍|谈到了.{0,12}(?:\d+|[零一二两三四五六七八九十百]+)(?:块钱?|元)|改价\s*(?:\d|[零一二两三四五六七八九十百])|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:六双|五十九|五十八|十九块九|一块(?:[，,。！？!\s]|$))|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
+const HOST_HIGH_ENERGY_CLAIM_RE = /(?:我卖|我给你|改价|改了?\s*(?:\d|[零一二两三四五六七八九十百幺])|清货|清仓|只收你|直接给你(?:干|做|拍|上)\s*(?:\d|[零一二两三四五六七八九十百幺])|(?:今天)?刷新去拍|谈到了.{0,12}(?:\d+|[零一二两三四五六七八九十百幺]+)(?:块钱?|元)|合共.*上|一号链接.*(?:老铁|家人们?|姐妹们?|去拍|直接拍)|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:[零一二两三四五六七八九十百幺\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*(?:上|清)(?:$|[\s，,。！？!?]))/u;
+const HOST_HIGH_ENERGY_SIGNAL_TEXT_RE = /(?:我卖\d|一号链接.*去拍|直接给你(?:干|做|拍|上)\s*(?:\d|[零一二两三四五六七八九十百幺])|(?:今天)?刷新去拍|谈到了.{0,12}(?:\d+|[零一二两三四五六七八九十百幺]+)(?:块钱?|元)|改价\s*(?:\d|[零一二两三四五六七八九十百幺])|(?:上链接|拼手速).*(?:三|二|一|一号链接)|(?:[零一二两三四五六七八九十百幺\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
+const ANCHOR_ONLY_HIGH_ENERGY_BLOCK_RE = /(?:专柜|线下|商场|平时|一直卖|原价|日常价|市场价|别人|外面|外边|同行|夜市|恢复到?|恢复原价|还没想好|报错|改好了吗|先不上)/u;
 export const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但是|但|不过|而是|要不然|否则|然后|同时|另外|还有|以及|它这个|这也是为什么|正因为|那这样的话)/u;
 
 /**
@@ -1638,28 +1647,49 @@ export const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但
  * @param {any} candidate
  * @param {any} review
  * @param {any} [vt]
+ * @param {{ lines?: any[], speakerStats?: ReturnType<typeof analyzeSpeakers> | null } | null} [speakerContext]
  * @returns {boolean}
  */
-export function isHostHighEnergyClaim(candidate, review, vt) {
+export function isHostHighEnergyClaim(candidate, review, vt, speakerContext = null) {
   if (!review || review.speakerRole !== 'offscreen_assistant') return false;
   if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
   if (review.subject?.kind === 'other') return false;
   if (!Array.isArray(review.roles) || !review.roles.length) return false;
   if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
+  if (speakerContext?.speakerStats?.enabled) {
+    const stats = speakerContext.speakerStats;
+    const contextLines = Array.isArray(speakerContext.lines) ? speakerContext.lines : [];
+    const labeled = contextLines.length
+      ? contextLines.map((/** @type {any} */ c) => ({ cue: c, sp: String(c?.speaker ?? c?.additions?.speaker ?? '').trim() })).filter((/** @type {{ sp: string }} */ x) => x.sp)
+      : (typeof review.speaker === 'string' && review.speaker.trim() && !review.speaker.endsWith('_acoustic_mismatch')
+        ? [{ cue: candidate, sp: review.speaker.trim() }]
+        : []);
+    if (labeled.length > 0 && labeled.some((/** @type {{ cue: any, sp: string }} */ { cue, sp }) => !isPrimarySpeakerForCue(cue, stats, sp))) {
+      return false;
+    }
+  }
   const text = String(candidate?.text ?? '').trim();
   if (!text || OFFSCREEN_EXCLUSION_RE.test(text)) return false;
-  const isStandaloneCurrentQuote = review.price?.kind === 'current'
-    && /(?:^\s*\d+(?:\.\d{1,2})?(?:块钱?|元)?[。！! ]*$|(?:\d+(?:\.\d{1,2})?)\s*就是.{0,8}(?:价格|价))/u.test(text)
-    && (review.emotionHook === true || review.emotion === 'angry' || review.emotion === 'excited' || review.roles.includes('price'));
-  if (isStandaloneCurrentQuote) return true;
-  if (!HOST_HIGH_ENERGY_CLAIM_RE.test(text)) return false;
-  return review.emotionHook === true
+  if (/(?:^(?:可能|也许|大概|好像)|(?:可能|也许|大概|好像).{0,8}(?:\d|[零一二两三四五六七八九十百千幺]|吧[。！!？?\s]*$))/u.test(text)) return false;
+  const isDecisiveBarePriceShout = hasSpokenNumericPrice(text)
+    && !ANCHOR_ONLY_HIGH_ENERGY_BLOCK_RE.test(text)
+    && review.price?.kind !== 'reference'
+    && /^(?:(?:[一两三四五六七八九十]+[双件盒瓶袋条套][，,！!]*\s*)?(?:[零〇一二两三四五六七八九十百千幺\d]+(?:块[零一二三四五六七八九\d]?|块钱?|元|米)?[。！!、\s]*)+)$/u.test(text);
+  const hasGenuineEnergy = review.emotionHook === true
     || review.highVolume === true
     || review.fastSpeechRate === true
     || (Number.isFinite(review.acousticBoost) && review.acousticBoost >= 8)
     || review.emotion === 'angry'
     || review.emotion === 'excited'
-    || HOST_HIGH_ENERGY_SIGNAL_TEXT_RE.test(text);
+    || HOST_HIGH_ENERGY_SIGNAL_TEXT_RE.test(text)
+    || isDecisiveBarePriceShout;
+  if (!hasGenuineEnergy) return false;
+  const isStandaloneCurrentQuote = review.price?.kind === 'current'
+    && (/(?:^\s*\d+(?:\.\d{1,2})?(?:块钱?|元)?[。！! ]*$|(?:\d+(?:\.\d{1,2})?)\s*就是.{0,8}(?:价格|价))/u.test(text)
+      || (hasSpokenNumericPrice(text) && !ANCHOR_ONLY_HIGH_ENERGY_BLOCK_RE.test(text)));
+  if (isStandaloneCurrentQuote) return true;
+  const hasSpokenDeal = hasSpokenNumericPrice(text) && !ANCHOR_ONLY_HIGH_ENERGY_BLOCK_RE.test(text) && review.price?.kind !== 'reference';
+  return HOST_HIGH_ENERGY_CLAIM_RE.test(text) || hasSpokenDeal;
 }
 
 /**
@@ -1766,10 +1796,11 @@ export function isRescuableEmotionOpeningHook(candidate, review, vt) {
  * @param {any} candidate
  * @param {any} review
  * @param {any} [vt]
+ * @param {{ lines?: any[], speakerStats?: ReturnType<typeof analyzeSpeakers> | null } | null} [speakerContext]
  * @returns {boolean}
  */
-export function isHostConfirmedSpeech(candidate, review, vt) {
-  return isHostHighEnergyClaim(candidate, review, vt)
+export function isHostConfirmedSpeech(candidate, review, vt, speakerContext = null) {
+  return isHostHighEnergyClaim(candidate, review, vt, speakerContext)
     || isVisuallyVerifiedHostSpeech(candidate, review, vt)
     || isRescuableEmotionOpeningHook(candidate, review, vt);
 }
@@ -1896,6 +1927,7 @@ export function healSemanticBreathingBlocks(entries, { engine, byId, reviews, el
   }
 
   // 2) Auto-complete trailing "因为..." half-sentences from immediate non-reject followup within <=1500ms.
+  // Never append an unrelated non-purchase next-topic cut after an already closing CTA.
   for (let i = 0; i < work.length; i++) {
     const cur = work[i];
     if (!hasTrailingBecauseClause(cur.text)) continue;
@@ -1903,6 +1935,7 @@ export function healSemanticBreathingBlocks(entries, { engine, byId, reviews, el
     const next = work[i + 1];
     const nextSrc = next?.candidate?.sourceId ?? engine?.scope?.sourceId;
     if (next && nextSrc === src && next.startMs >= cur.endMs && (next.startMs - cur.endMs) <= 1500) continue;
+    const isFinalClosingPurchase = i === work.length - 1 && Boolean(cur.item?.review?.roles?.includes('purchase'));
     const candidatesAfter = eligible
       .filter((/** @type {any} */ item) => item.candidateId !== cur.id
         && (byIdMap.get(item.candidateId)?.sourceId ?? engine?.scope?.sourceId) === src
@@ -1910,11 +1943,18 @@ export function healSemanticBreathingBlocks(entries, { engine, byId, reviews, el
       .sort((/** @type {any} */ a, /** @type {any} */ b) => a.startMs - b.startMs || a.endMs - b.endMs);
     const follow = candidatesAfter[0];
     const followCand = follow && byIdMap.get(follow.candidateId);
-    if (follow && followCand && vtOk(followCand)
+    const followOkForFinalCta = !isFinalClosingPurchase
+      || Boolean(follow?.review?.roles?.includes('purchase'))
+      || /^(?:所以|因此|才|就|只卖|里面都有|99%|好评)/u.test(String(followCand?.text ?? '').trim());
+    if (follow && followCand && followOkForFinalCta && vtOk(followCand)
       && !work.some((/** @type {any} */ entry) => entry.id === follow.candidateId)
       && !overlapsAny(work, followCand)
       && totalMs(work) + (followCand.endMs - followCand.startMs) <= maxTotalMs) {
-      work.splice(i + 1, 0, { ...makeEntry(follow, cur.origPart ?? i), breathingBound: true });
+      work.splice(i + 1, 0, {
+        ...makeEntry(follow, cur.origPart ?? i),
+        breathingBound: true,
+        ...(isFinalClosingPurchase ? { closingMicroBoundWithPrevPurchase: true } : {}),
+      });
     }
   }
 

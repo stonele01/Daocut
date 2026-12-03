@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { inspectAiRequiredInput, createAiRequiredRequest } from './ai-structure-required.mjs';
 import { AI_STRUCTURE_VARIANTS_VERSION, validateAiStructureVariants, getAiVariantsCoverage } from './ai-structure-variants.mjs';
 import { isStandaloneIsolatedMicroPatch, isSuspenseOrAnchorContrastHook } from './ai-structure-order.mjs';
+import { extractCurrentPriceAmount } from './product-final-price.mjs';
 import {
   buildGlobalMaterialRotation,
   buildSiblingExclusionPool,
@@ -46,7 +47,7 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
 const invalid = message => { throw Object.assign(Error(message), { code: 'AI_STRUCTURE_INVALID_RESPONSE' }); };
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isCurrent = item => item?.review?.price?.kind === 'current' && item.review.price.evidence?.length > 0;
-const PROMOTE_LAUNCH_RE = /(?:上链接|改价|改成|改了?\s*(?:\d|[零一二两三四五六七八九十百])|清货|清仓|破价|只收你?|我卖|到手|(?:[零一二两三四五六七八九十百\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
+const PROMOTE_LAUNCH_RE = /(?:上链接|改价|改成|改了?\s*(?:\d|[零一二两三四五六七八九十百幺])|清货|清仓|破价|只收你?|我卖|到手|(?:[零一二两三四五六七八九十百幺\d]+(?:块[零一二三四五六七八九\d]?|块钱|元)?)\s*上(?:$|[\s，,。！？!?]))/u;
 const PROMOTE_ANCHOR_RE = /(?:专柜|线下|商场|平时|一直卖|原价|日常价|市场价|别人|外面|外边|同行|夜市|两三百|三四百|新品首发|卖过|老款|旧款|升级前|上一代|老版本)/u;
 const PROMOTE_FUTURE_RE = /(?:还没想好|恢复正常价格|恢复原价|等会没券)/u;
 
@@ -348,8 +349,49 @@ export function canAdmitUnmarkedCurrentQuote(cand, item, decision, indexSet, ref
   return Boolean(
     referencedAsReplacement?.has(decision.id)
     || PROMOTE_LAUNCH_RE.test(text)
-    || /(?:[一二两三四五六七八九]?十[一二三四五六七八九]?|\d+(?:\.\d{1,2})?)(?:块钱?|元|块[零一二三四五六七八九\d]?)?[。！!]?$/u.test(text),
+    || /(?:[零〇一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九幺]百[零〇一二两三四五六七八九十]{0,4}|[一二两三四五六七八九幺][零〇一二三四五六七八九]{1,2}|[一二两三四五六七八九]块[零一二三四五六七八九\d]|\d+(?:\.\d{1,2})?)(?:块钱?|元|块[零一二三四五六七八九\d]?)?[。！!]?$/u.test(text),
   );
+}
+
+/**
+ * Deterministic pre-flight satisfiability gate for editor-grade priced composition.
+ * Aborts with 0 paid calls when price candidates exist in the interval yet none of the eligible
+ * pool units can legally satisfy `current` price and pure-seeding fallback does not apply.
+ */
+export function checkAiPricedPreflight(engineInput, inspected = null) {
+  if (!engineInput?.editorGradeRules || !engineInput.flexibleClosing) return { satisfiable: true };
+  const resolved = inspected ?? inspectAiPricedInput(engineInput);
+  if (!resolved?.ready) return { satisfiable: true };
+  const eligible = resolved.reviewItems.filter(item => !item.issues.length);
+  const eligibleCores = eligible.filter(item => item.review.roles.includes('core'));
+  const hasRawCurrent = (engineInput.candidates ?? []).some(c => c?.details?.composition?.price?.kind === 'current')
+    || (engineInput.semanticReview?.entries ?? []).some(e => e?.price?.kind === 'current');
+  const eligiblePriceItems = eligible.filter(item => item.review.roles.includes('price') || item.tags?.includes('价格机制'));
+  if (!hasRawCurrent && !eligiblePriceItems.length) return { satisfiable: true };
+  const candidatesById = new Map((engineInput.candidates ?? []).map(c => [c.id, c]));
+  const indices = engineInput.cueIndices ?? (engineInput.cues ?? []).map((_, index) => index);
+  const indexSet = new Set(indices);
+  const hasPossibleCurrentInPool = eligible.some((item) => {
+    if (isCurrent(item)) return true;
+    const cand = candidatesById.get(item.candidateId);
+    const ev = Array.isArray(cand?.cueRange) && indexSet.has(cand.cueRange[0]) ? [cand.cueRange[0]] : (indices.length ? [indices[0]] : [0]);
+    if (item.review.roles.includes('price') || item.tags?.includes('价格机制')) {
+      if (!item.review.price?.kind) return hasNumericPriceDigit(cand?.text) && !PROMOTE_ANCHOR_RE.test(String(cand?.text ?? '')) && !PROMOTE_FUTURE_RE.test(String(cand?.text ?? ''));
+      if (canPromoteReferenceToCurrent(cand, { evidence: ev }, cand?.cueRange)) return true;
+    }
+    return canAdmitUnmarkedCurrentQuote(cand, item, { id: item.candidateId, kind: 'current', evidence: ev }, indexSet, new Set());
+  });
+  if (hasPossibleCurrentInPool) return { satisfiable: true };
+  if (isEligibleNoPriceSeedingLecture(engineInput, new Map(), eligibleCores)) return { satisfiable: true };
+  const blockedCandidateIds = (engineInput.candidates ?? [])
+    .filter(c => c?.details?.composition?.price?.kind === 'current' || c?.details?.composition?.roles?.includes('price'))
+    .map(c => c.id);
+  return {
+    satisfiable: false,
+    code: 'AI_PREFLIGHT_NO_CURRENT_PRICE_IN_POOL',
+    message: '本段存在价格话术，但过滤后的可用候选池缺少可核对为当前成交价的完整话术（可能因助播/待复核/过短被剔除），已阻断空跑，未发起付费请求。',
+    blockedCandidateIds,
+  };
 }
 
 function checkedPrices(input, prices, inspected) {
@@ -590,6 +632,38 @@ export function validateAiPricedResponse(input, value, options = {}) {
       siblingsByOpening.get(seq[0]).push(seq);
     }
   }
+  const staleCurrentToNewer = new Map();
+  if (editorGrade) {
+    const MULTI_SPEC_TIER_RE = /(?:[SMLXL\d]+码|最大码|最小码|大号|小号|单买|拍[两2三3]|两件|三件|组合|套装|升级款|普通款|基础款|经典款|加绒款|薄款|厚款|长款|短款)/u;
+    const PRICE_BREAK_CORRECTION_RE = /(?:破到了?|补贴到手|改价|改成|改了?\s*(?:\d|[零〇一二两三四五六七八九十百千幺])|直降|直接干到|最终)/u;
+    const currentWithAmount = [];
+    for (const [id, dec] of prices.entries()) {
+      if (dec.kind !== 'current') continue;
+      const u = units.get(id);
+      if (!u) continue;
+      const amt = extractCurrentPriceAmount(u.text);
+      if (!(amt > 0)) continue;
+      currentWithAmount.push({
+        id,
+        amt,
+        startMs: u.startMs,
+        endMs: u.endMs,
+        text: String(u.text ?? ''),
+        condKey: JSON.stringify(offerConditions(u)),
+      });
+    }
+    for (const a of currentWithAmount) {
+      if (MULTI_SPEC_TIER_RE.test(a.text)) continue;
+      let bestNewer = null;
+      for (const b of currentWithAmount) {
+        if (b.id === a.id || b.condKey !== a.condKey) continue;
+        if (b.startMs > a.endMs && b.amt < a.amt && PRICE_BREAK_CORRECTION_RE.test(b.text) && !MULTI_SPEC_TIER_RE.test(b.text)) {
+          if (!bestNewer || b.startMs > bestNewer.startMs) bestNewer = b;
+        }
+      }
+      if (bestNewer) staleCurrentToNewer.set(a.id, bestNewer);
+    }
+  }
   for (const [index, sequence] of checked.sequences.entries()) {
     const reject = (code, message) => issues.push({ code, openingId: sequence[0], message });
     const selected = sequence.filter(id => prices.has(id));
@@ -600,6 +674,23 @@ export function validateAiPricedResponse(input, value, options = {}) {
       continue;
     }
     if (selected.some(id => ['future', 'uncertain'].includes(prices.get(id).kind))) { reject('AI_PRICE_UNRESOLVED', '方案包含尚未确定或尚未生效的报价。'); continue; }
+    if (editorGrade && staleCurrentToNewer.size > 0) {
+      let staleHit = null;
+      for (let i = 0; i < sequence.length; i++) {
+        const newer = staleCurrentToNewer.get(sequence[i]);
+        if (!newer) continue;
+        const later = sequence.slice(i + 1);
+        const followedByNewer = later.some(nextId => nextId === newer.id
+          || (prices.get(nextId)?.kind === 'current'
+            && extractCurrentPriceAmount(units.get(nextId)?.text) === newer.amt
+            && JSON.stringify(offerConditions(units.get(nextId))) === newer.condKey));
+        if (!followedByNewer) { staleHit = { id: sequence[i], newer }; break; }
+      }
+      if (staleHit) {
+        reject('AI_PRICE_STALE_SUPERSEDED', `报价“${units.get(staleHit.id)?.text ?? staleHit.id}”后续已在同条件下破价/更正为 ¥${staleHit.newer.amt}（${staleHit.newer.id}），请将旧价标为 superseded 并改选最终成交价。`);
+        continue;
+      }
+    }
     const evidence = new Map();
     const missingFinal = selected.some((id, i) => {
       const old = prices.get(id);

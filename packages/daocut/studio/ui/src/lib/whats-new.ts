@@ -17,6 +17,39 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.105', date: '2026-12-03', notes: {
+      en: [
+        { kind: 'improved', text: 'Unified Chinese spoken-price parsing across discovery, final pricing, and editing (支持九块九, 幺五九, 一千零九十九, and subtraction offers like 再减十块).' },
+        { kind: 'fixed', text: 'Fixed false offscreen_assistant blocks on long primary-speaker deals while keeping non-primary speaker chatter strictly isolated.' },
+        { kind: 'fixed', text: 'Resolved cut-verification and validator mismatches on contiguous split quotes, >=650ms current-price lines, inverted causal closings, and dangling sentence fragments.' },
+        { kind: 'new', text: 'Added zero-cost pre-flight checks, stale misspoken-price guards (replacing earlier quotes when a final break is spoken), and 2-round early stopping.' },
+      ],
+      'zh-CN': [
+        { kind: 'improved', text: '统一拆品、核价与剪辑的口播价格解析（支持“九块九”“幺五九”“一千零九十九”及“直接干到 159 再减十块”等减价表达）。' },
+        { kind: 'fixed', text: '修复主讲人长段高能喊价被误判为场控的问题，同时严格拦截真实非主讲助播报价。' },
+        { kind: 'fixed', text: '打通连贯分句物理切片校验、>=650ms 单独当前现价放行、倒装因果收尾误拼与半截残句/旧价误剪拦截。' },
+        { kind: 'new', text: '新增拼结构零成本预检与同类错误两轮早停机制，并在核出更晚破价/改价时强制拦下旧价防串台。' },
+      ],
+      ja: [
+        { kind: 'improved', text: '商品検出・価格確定・構成の口頭価格解析を統合し、「九块九」「幺五九」「一千零九十九」や割引表現に統一対応しました。' },
+        { kind: 'fixed', text: '主話者の長時間高エネルギー価格発言の誤除外を修正しつつ、非主話者の割り込みは厳格に遮断します。' },
+        { kind: 'fixed', text: '連続分割カット検証、650ms以上の単独現価、倒置因果クロージング、不完全断片と古い価格の混入を修正しました。' },
+        { kind: 'new', text: '構成前のゼロコスト事前検証と2ラウンド連続同一エラーでの早期停止を追加しました。' },
+      ],
+      ko: [
+        { kind: 'improved', text: '상품 분리·가격 확정·편집의 구두 가격 파서를 통합해 중국어 소수/생략 호가와 할인 표현 인식 정확도를 높였습니다.' },
+        { kind: 'fixed', text: '주 진행자의 긴 특가 멘트가 보조 화자로 오분류되던 문제를 수정하고 실제 비주화자 끼어들기는 계속 차단합니다.' },
+        { kind: 'fixed', text: '연속 분할 컷 검증, 650ms 이상 단독 현재가 허용, 도치 인과 클로징 보호 및 미완성 문장·구가격 혼입을 수정했습니다.' },
+        { kind: 'new', text: '편집 전 무비용 사전 가능성 검사와 2라운드 연속 동일 실패 조기 중단 기능을 추가했습니다.' },
+      ],
+      es: [
+        { kind: 'improved', text: 'Se unificó el análisis de precios hablados (decimales, miles y descuentos) en descubrimiento, fijación de precio final y montaje.' },
+        { kind: 'fixed', text: 'Se corrigió el bloqueo erróneo de ofertas largas del presentador principal manteniendo aisladas las voces secundarias.' },
+        { kind: 'fixed', text: 'Se resolvieron conflictos de verificación de cortes continuos, precios actuales >=650ms, cierres causales invertidos, fragmentos incompletos y precios antiguos.' },
+        { kind: 'new', text: 'Se añaden comprobación previa sin coste y parada temprana tras 2 rondas consecutivas sin planes por el mismo error.' },
+      ],
+    } },
+  {
     version: '0.2.104', date: '2026-12-03', notes: {
       en: [
         { kind: 'fixed', text: 'Fixed Space playback resetting to 00:00 after scrubbing the source preview timeline out of a preview clip range or while metadata loads.' },

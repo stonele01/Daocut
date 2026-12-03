@@ -11,7 +11,7 @@ import { AI_STRUCTURE_ORDER_VERSION, inspectAiOrderInput, getAiOrderCoverage, va
 import { AI_STRUCTURE_VARIANTS_VERSION, inspectAiVariantsInput, getAiVariantsCoverage, planAiVariantBatches } from './ai-structure-variants.mjs';
 import { AI_STRUCTURE_CURATED_VERSION, inspectAiCuratedInput, getAiCuratedCoverage } from './ai-structure-curated.mjs';
 import { AI_STRUCTURE_REQUIRED_VERSION, inspectAiRequiredInput, getAiRequiredCoverage } from './ai-structure-required.mjs';
-import { EDITOR_GRADE_VERSION, FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
+import { checkAiPricedPreflight, EDITOR_GRADE_VERSION, FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
 import { isPartialRecovery, recoverDeepSeekTextResponse, runWithRateLimitBackoff } from './text-structure.mjs';
 import { AI_STRUCTURE_VERSION, AI_STRUCTURE_VERSIONS, PREVIOUS_AI_STRUCTURE_VERSION, aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 import { readScopedLiveCache } from './scoped-live-cache.mjs';
@@ -646,6 +646,14 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     if (m.blocked) return view(m, 'unavailable');
     if (isOrdered(m) && jobs.has(lockKey(root, request))) return view(m, 'running');
     const last = m.saved?.rounds.at(-1);
+    if (!m.saved?.rounds?.length && isPriced(m.version)) {
+      const preflight = checkAiPricedPreflight(m.input.engineInput, m.inspected);
+      if (!preflight.satisfiable) {
+        return view(m, 'unavailable', {
+          issues: [...m.issues, { code: preflight.code, message: preflight.message, candidateIds: preflight.blockedCandidateIds }],
+        });
+      }
+    }
     if (m.saved && (!last || last.status === 'complete' && !last.result)) return view(m, 'failed', { issues: [...m.issues, errorIssue('已有方案记录缺少完整请求或结果，状态不明；请恢复或核对原记录，不会重新发送')] });
     if (last && last.status !== 'complete') return view(m, last.status === 'running' && !jobs.has(lockKey(root, request)) || !['running', 'failed', 'publish-pending'].includes(last.status) ? 'failed' : last.status,
       last.status === 'running' && !jobs.has(lockKey(root, request)) ? { issues: [...m.issues, errorIssue(storageErrors.get(lockKey(root, request)) ?? '上次拼结构中断，结果或费用尚不明确；请恢复保存的返回，不会自动重发')] } : {});
@@ -694,6 +702,14 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   async function generateOne(root, request) {
     const m = await material(root, request);
     if (m.blocked) return view(m, 'unavailable');
+    if (!m.saved?.rounds?.length && isPriced(m.version)) {
+      const preflight = checkAiPricedPreflight(m.input.engineInput, m.inspected);
+      if (!preflight.satisfiable) {
+        return view(m, 'unavailable', {
+          issues: [...m.issues, { code: preflight.code, message: preflight.message, candidateIds: preflight.blockedCandidateIds }],
+        });
+      }
+    }
     const key = lockKey(root, request);
     if (jobs.has(key)) return view(m, 'busy', { issues: [...m.issues, errorIssue('当前这次讲解已有拼结构请求执行中，请等待已有任务完成，未启动另一个版本')] });
     const last = m.saved?.rounds.at(-1);
@@ -829,6 +845,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     await persistClaimedRound(m, firstRound, initialPrepared.descriptor, firstClaim?.attemptId);
     const job = Promise.resolve().then(async () => {
       let requestCount = 0;
+      let consecutiveZeroCode = null;
+      let consecutiveZeroCount = 0;
       while (orderCoverage(m).remainingIds.length) {
         // Re-estimate from the latest actual usage after each completed group.
         // Never exceed the maximum request count the user already confirmed.
@@ -874,6 +892,25 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
             const response = await runWithRateLimitBackoff(() => modelClient({ ...round.request, ...purposeFor(m), expectedIdentity: model,
               onReceipt: async receipt => { round.receipt = receipt; await persist(root, m.key, m.saved); } }));
             await finish(m, round, response);
+            if ((round.result?.plans?.length ?? 0) > 0) {
+              consecutiveZeroCode = null;
+              consecutiveZeroCount = 0;
+            } else {
+              const codes = new Set((round.result?.issues ?? []).map(item => item?.code).filter(c => c && c !== 'AI_NON_QUOTE_ROW_IGNORED'));
+              if (codes.size === 1) {
+                const [onlyCode] = codes;
+                consecutiveZeroCount = onlyCode === consecutiveZeroCode ? consecutiveZeroCount + 1 : 1;
+                consecutiveZeroCode = onlyCode;
+                if (consecutiveZeroCount >= 2) {
+                  m.saved.operationError = `连续两批方案均被同一规则（${onlyCode}）全部拦截且无产出，已提前止损；请核对候选池或规则反馈后重试`;
+                  await persist(root, m.key, m.saved);
+                  return;
+                }
+              } else {
+                consecutiveZeroCode = null;
+                consecutiveZeroCount = 0;
+              }
+            }
           } catch (error) {
             if (round.status !== 'publish-pending') {
               round.status = 'failed';
