@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { createDeepSeekTextClient, TEXT_STRUCTURE_PROMPT } from './text-structure.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { createDeepSeekTextClient, LEGACY_TEXT_CUE_ENCODING, TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, textStructureRequest } from './text-structure.mjs';
 import { deepSeekConfigFromV10 } from './deepseek-v10-config.mjs';
 
 // Source identity is established by getAuthorizedInput, not by this module or the input IDs.
@@ -15,10 +16,9 @@ export function createOneShotTextClient({ enabled, getAuthorizedInput, paths, un
       const actual = JSON.parse(input);
       let expected;
       try { expected = await getAuthorizedInput(); } catch { throw Object.assign(new Error('本地授权输入已变化或不可读取'), { code: 'MODEL_INPUT_CHANGED' }); }
-      const fields = ['sourceId', 'productId', 'intervalId', 'rangeStartMs', 'rangeEndMs'];
-      if (!expected || !actual || fields.some(k => actual[k] !== expected[k]) || !Array.isArray(actual.cues) || !Array.isArray(expected.cues) || actual.cues.length !== expected.cues.length) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
-      if (actual.cues.some((cue, i) => !cue || !expected.cues[i] || cue.text !== expected.cues[i].text || cue.startMs !== expected.cues[i].startMs || cue.endMs !== expected.cues[i].endMs || Object.keys(cue).sort().join() !== Object.keys(expected.cues[i]).sort().join() || Object.keys(cue).some(k => !['text', 'startMs', 'endMs'].includes(k)))) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
-      if (Object.keys(actual).sort().join() !== [...fields, 'cues'].sort().join()) throw Error();
+      if (!expected || !Array.isArray(expected.cues) || expected.cues.some(cue => !cue || Object.keys(cue).some(k => !['text', 'startMs', 'endMs'].includes(k)))) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
+      const encoded = [TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING].map(cueEncoding => JSON.parse(textStructureRequest({ ...expected, prompt: TEXT_STRUCTURE_PROMPT, cueEncoding }).input));
+      if (!encoded.some(candidate => isDeepStrictEqual(actual, candidate))) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
       const client = createDeepSeekTextClient({ fetch: fetchImpl, getConfig: async () => {
         const [localState, agents, sealedKeys] = await Promise.all([read(paths.localState, 'utf8'), read(paths.agents, 'utf8'), read(paths.sealedKeys)]);
         return deepSeekConfigFromV10({ localState, agents, sealedKeys, unprotect });

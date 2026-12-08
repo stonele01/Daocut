@@ -20,10 +20,47 @@ export const FROM_SOURCE = existsSync(new URL('./ui/src', import.meta.url));
 
 /** @typedef {{ pid?: number, supervisor?: number, origin: string, filmOrigin: string, key: string, version?: string, app?: boolean }} Running */
 
+/** Local Studio HTTP JSON call using `node:http` with `agent: false` so short-lived CLI processes never hit Node 24 Windows undici teardown aborts. */
+/** @param {string} url @param {{ method?: string, headers?: Record<string, string>, body?: unknown, timeoutMs?: number }} [opts] @returns {Promise<{ ok: boolean, status: number, body: any }>} */
+function localJson(url, { method = 'GET', headers = {}, body, timeoutMs = 0 } = {}) {
+  const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+  return new Promise((done, fail) => {
+    const req = request(url, {
+      method,
+      agent: false,
+      ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      headers: {
+        ...headers,
+        connection: 'close',
+        ...(payload ? { 'content-type': 'application/json', 'content-length': String(payload.length) } : {}),
+      },
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.once('error', fail);
+      res.on('data', (chunk) => { text += chunk; });
+      res.on('end', () => {
+        const status = res.statusCode ?? 0;
+        const ok = status >= 200 && status < 300;
+        let parsed = null;
+        if (text) {
+          try { parsed = JSON.parse(text); }
+          catch (err) { if (ok) return fail(err); }
+        } else if (ok) {
+          return fail(new Error(`Studio returned empty response (${status})`));
+        }
+        done({ ok, status, body: parsed });
+      });
+    });
+    req.once('error', fail);
+    req.end(payload ?? undefined);
+  });
+}
+
 /** What a Studio says about itself, or null when nothing (or something else) answers at `origin`. */
 async function health(/** @type {string} */ origin, ms = 1500) {
   try {
-    const said = await (await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(ms) })).json();
+    const said = (await localJson(`${origin}/api/health`, { timeoutMs: ms })).body;
     return ['daocut-studio', 'openfilm-studio'].includes(said?.product) ? said : null;
   } catch { return null; }
 }
@@ -113,13 +150,13 @@ async function gone(/** @type {string} */ origin, /** @type {number} */ ms) {
  * @returns {Promise<{ pages: number } | { stays: string }>}
  */
 async function replace(/** @type {Running} */ old) {
-  const res = await fetch(`${old.origin}/api/quit`, {
+  const res = await localJson(`${old.origin}/api/quit`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-studio-key': old.key },
-    body: JSON.stringify({ whenIdle: true }),
-    signal: AbortSignal.timeout(3000),
+    headers: { 'x-studio-key': old.key },
+    body: { whenIdle: true },
+    timeoutMs: 3000,
   }).catch(() => null);
-  const said = await res?.json().catch(() => null);
+  const said = res?.body ?? null;
   if (res && !res.ok) return { stays: said?.error ?? `it answered ${res.status}` };
   const pages = Number(said?.pages) || 0;
   if (await gone(old.origin, 10_000)) return { pages };
@@ -192,13 +229,13 @@ export async function openInStudio(folder, { fallback = 15, now = false, say } =
   /* the running one when it answers and is this version: starting it afresh would drop every page open on it (and the
      person's own work there) each time an agent opens a project; one that does not answer is started anew */
   const run = await ensureStudio(say);
-  const res = await fetch(`${run.origin}/api/open`, {
+  const res = await localJson(`${run.origin}/api/open`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-studio-key': run.key },
+    headers: { 'x-studio-key': run.key },
     /* the folder as the person means it, from where the command runs (Studio runs elsewhere) */
-    body: JSON.stringify({ ...(folder != null ? { path: resolve(folder) } : {}), fallback, now, pages: run.pages ?? 0 }),
+    body: { ...(folder != null ? { path: resolve(folder) } : {}), fallback, now, pages: run.pages ?? 0 },
   });
-  const body = await res.json();
+  const body = res.body ?? {};
   if (!res.ok) throw new Error(body.error ?? `Studio answered ${res.status}`);
   return /** @type {{ project: { id: string, name: string, path: string } | null, url: string, pages: number }} */ (body);
 }
@@ -208,20 +245,10 @@ export async function openInStudio(folder, { fallback = 15, now = false, say } =
  * answer after five minutes).
  * @param {Running} run @param {string} path @param {unknown} payload @returns {Promise<any>}
  */
-function post(run, path, payload) {
-  const body = Buffer.from(JSON.stringify(payload));
-  return new Promise((done, fail) => {
-    const req = request(`${run.origin}${path}`, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'content-length': body.length, 'x-studio-key': run.key },
-    }, (res) => {
-      let text = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { text += chunk; });
-      res.on('end', () => { try { done(JSON.parse(text)); } catch { fail(new Error(`Studio answered ${res.statusCode}`)); } });
-    });
-    req.on('error', fail);
-    req.end(body);
-  });
+async function post(run, path, payload) {
+  const res = await localJson(`${run.origin}${path}`, { method: 'POST', headers: { 'x-studio-key': run.key }, body: payload });
+  if (res.body === null) throw new Error(`Studio answered ${res.status}`);
+  return res.body;
 }
 
 /** The project around `from`: the nearest folder up with a film.html. @param {string} from */
@@ -279,8 +306,8 @@ export async function getMedia(argv, say) {
   let listed;
   if (run) {
     const query = new URLSearchParams({ ...(one ? { verb: one } : {}), ...(web ? { web: '1' } : {}) }).toString();
-    const res = await fetch(`${run.origin}/api/get${query ? `?${query}` : ''}`, { headers: { 'x-studio-key': run.key } });
-    listed = await res.json();
+    const res = await localJson(`${run.origin}/api/get${query ? `?${query}` : ''}`, { headers: { 'x-studio-key': run.key } });
+    listed = res.body ?? {};
     if (!res.ok) return { code: 2, lines: [`daocut get: ${listed.error ?? `Studio answered ${res.status}`}`] };
   } else {
     const { catalog } = await import('./server/get.mjs');

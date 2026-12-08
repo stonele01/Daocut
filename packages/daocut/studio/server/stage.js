@@ -1123,33 +1123,29 @@
       const cs = win.getComputedStyle(el);
       return Object.fromEntries(SIDES.map((side) => [side, Number.parseFloat(cs[`margin${side}`]) || 0]));
     };
-    const was = marginsNow();
-    const roomW = el.offsetWidth + was.Left + was.Right;
-    const roomH = el.offsetHeight + was.Top + was.Bottom;
-    const cs = win.getComputedStyle(el);
+    const num = (v) => Number.parseFloat(v) || 0;
+    const boxOf = () => { const s = win.getComputedStyle(el), w = Number.parseFloat(s.width), h = Number.parseFloat(s.height), bb = s.boxSizing === 'border-box'; return { w: Number.isFinite(w) ? w + (bb ? 0 : num(s.paddingLeft) + num(s.paddingRight) + num(s.borderLeftWidth) + num(s.borderRightWidth)) : el.offsetWidth, h: Number.isFinite(h) ? h + (bb ? 0 : num(s.paddingTop) + num(s.paddingBottom) + num(s.borderTopWidth) + num(s.borderBottomWidth)) : el.offsetHeight }; };
+    const inv = (() => { let m = new win.DOMMatrix(); for (let n = el.parentElement; n && n.nodeType === 1; n = n.parentElement) { const t = win.getComputedStyle(n).transform; if (t && t !== 'none') m = new win.DOMMatrix(t).multiply(m); } m.e = m.f = 0; return m.inverse(); })();
+    const was = marginsNow(), b0 = boxOf(), roomW = b0.w + was.Left + was.Right, roomH = b0.h + was.Top + was.Bottom;
+    const cs = win.getComputedStyle(el), align = cs.textAlign;
     const fit = Boolean(textOf(el)) && !isGroup(el) && /^(block|flow-root|list-item)$/.test(cs.display) ? { width: 'fit-content' } : {};
-    const align = cs.textAlign;
-    const anchorOf = () => (/center/.test(align) ? el.offsetLeft + el.offsetWidth / 2 : /right|end/.test(align) ? el.offsetLeft + el.offsetWidth : el.offsetLeft);
+    const anchorOf = () => { const w = boxOf().w; return /center/.test(align) ? el.offsetLeft + w / 2 : /right|end/.test(align) ? el.offsetLeft + w : el.offsetLeft; };
     const anchor0 = anchorOf();
-    /* how far the others went, the furthest, and which way up or down */
     const moved = () => {
-      let far = 0;
-      let dy = 0;
+      let far = 0, dx = 0, dy = 0;
       others.forEach((o, i) => {
         const r = o.getBoundingClientRect();
-        const d = Math.max(Math.abs(r.left - before[i].left), Math.abs(r.top - before[i].top));
-        if (d > far) { far = d; dy = r.top - before[i].top; }
+        const vx = r.left - before[i].left, vy = r.top - before[i].top, d = Math.max(Math.abs(vx), Math.abs(vy));
+        if (d > far) { far = d; const p = inv.transformPoint({ x: vx, y: vy }); dx = p.x; dy = p.y; }
       });
-      return { far, dy };
+      return { far, dx, dy };
     };
     return (show) => {
       const base = { ...unheld, ...fit };
       show(base);
-      /* changed, with the page's own margins: the room it would take, more or less than it takes now */
-      const margin = marginsNow();
+      const margin = marginsNow(), b1 = boxOf();
       const shift = fit.width ? anchor0 - anchorOf() : 0;
-      const dw = el.offsetWidth + margin.Left + margin.Right - roomW;
-      const dh = el.offsetHeight + margin.Top + margin.Bottom - roomH;
+      const dw = b1.w + margin.Left + margin.Right - roomW, dh = b1.h + margin.Top + margin.Bottom - roomH;
       const hold = (give) => {
         const side = { ...give, Left: (give.Left ?? 0) - shift, Right: (give.Right ?? 0) + shift };
         return { ...base, ...Object.fromEntries(SIDES.filter((k) => side[k]).map((k) => [`margin${k}`, `${Math.round((margin[k] - side[k]) * 100) / 100}px`])) };
@@ -1166,16 +1162,15 @@
         return m;
       };
       /* laid out from the start, the middle or the end of its row and of its column */
-      const across = [{ Right: dw }, { Left: dw / 2, Right: dw / 2 }, { Left: dw }];
-      const down = [{ Bottom: dh }, { Top: dh / 2, Bottom: dh / 2 }, { Top: dh }];
+      const across = [{}, { Right: dw }, { Left: dw / 2, Right: dw / 2 }, { Left: dw }];
+      const down = [{}, { Bottom: dh }, { Top: dh / 2, Bottom: dh / 2 }, { Top: dh }];
       for (const x of across) {
         for (const y of down) {
           const give = { ...x, ...y };
           let m = tryGive(give);
-          /* lined up by its baseline: the words sit higher or lower in the new box, the room above them gives that back */
-          for (let i = 0; i < 2 && m.far >= 0.5 && Math.abs(m.dy) >= 0.5; i++) {
-            give.Top = (give.Top ?? 0) + m.dy;
-            give.Bottom = (give.Bottom ?? 0) - m.dy;
+          for (let i = 0; i < 2 && m.far >= 0.5 && (Math.abs(m.dx) >= 0.5 || Math.abs(m.dy) >= 0.5); i++) {
+            if (Math.abs(m.dx) >= 0.5) { give.Left = (give.Left ?? 0) + m.dx; give.Right = (give.Right ?? 0) - m.dx; }
+            if (Math.abs(m.dy) >= 0.5) { give.Top = (give.Top ?? 0) + m.dy; give.Bottom = (give.Bottom ?? 0) - m.dy; }
             m = tryGive(give);
           }
           if (best.far < 0.5) return best.hold;

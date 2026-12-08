@@ -59,7 +59,7 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
   const scope = `${projectId}:${sourceId}:${selectedRange?.id ?? ''}:${selectedRange?.startMs ?? ''}:${selectedRange?.endMs ?? ''}`;
   const currentScope = React.useRef(scope);
   currentScope.current = scope;
-  const sourceKey = `${projectId}:${sourceId}`;
+  const sourceKey = `${projectId}:${sourceId}`, rangesKey = ranges.map(r => `${r.id}:${r.productId}:${r.startMs}:${r.endMs}`).join('|');
   const currentSource = React.useRef(sourceKey); currentSource.current = sourceKey;
   React.useEffect(() => {
     setConfirm(null);
@@ -86,7 +86,7 @@ function LiveAnalysis({ wholeVideoAction, refreshKey, projectId, sources, ranges
     };
     void load();
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
-  }, [projectId, sourceId, tick, refreshKey]);
+  }, [projectId, sourceId, tick, refreshKey, rangesKey]);
   const requestFinished = async () => {
     const submittedScope = scope;
     setStarting(true); setError('');

@@ -200,7 +200,7 @@ test('a title with its subtitle written inside it: its own words are a layer, ty
 test('a title with its subtitle inside it: its box hugs its own words, and moved or restyled the subtitle stays as it was', { timeout: 60_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'of-stage-own-box-'));
   writeFileSync(join(dir, 'title.html'), `<!doctype html><body style="margin:0">
-<div id="title" style="position:absolute;left:20px;top:20px;font:700 40px sans-serif;line-height:1.15;color:#fff">Test video<div id="sub" style="font-size:14px;margin-top:10px">picture · motion</div></div>
+<div id="title" style="position:absolute;left:20px;top:20px;font:700 40px Arial,sans-serif;line-height:1.15;color:#fff">Test video<div id="sub" style="font-size:14px;margin-top:10px">picture · motion</div></div>
 <script>window.film={duration:2,frame(){}}</script></body>`);
   writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: 'title', src: 'title.html' }] }] }));
   const stage = await stageOf(dir);
@@ -235,6 +235,37 @@ test('a title with its subtitle inside it: its box hugs its own words, and moved
     assert.ok(riders[0].patch.t && riders[0].patch.style?.color);
   } finally {
     await stage.close();
+  }
+});
+
+test('holdSearch under CSS-scaled and rotated parents keeps a sibling fixed after text and font-size edits', { timeout: 60_000 }, async () => {
+  for (const [label, transform, origin, pos] of [
+    ['scale(2)', 'scale(2)', '0 0', 'left:20px;top:20px'],
+    ['rotate(90deg)', 'rotate(90deg)', '0 0', 'left:160px;top:20px'],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), 'of-stage-transform-hold-'));
+    writeFileSync(join(dir, 'transformed.html'), `<!doctype html><body style="margin:0">
+<div style="position:absolute;${pos};transform:${transform};transform-origin:${origin}">
+  <h1 id="head" style="margin:0;font:700 20px Arial,sans-serif;line-height:1.2;color:#fff">Short</h1>
+  <p id="sib" style="margin:8px 0 0;font:12px Arial,sans-serif;color:#ccc">Sibling stays put</p>
+</div>
+<script>window.film={duration:2,frame(){}}</script></body>`);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: 'tr', src: 'transformed.html' }] }] }));
+    const stage = await stageOf(dir);
+    try {
+      const page = stage.page.frames().find((f) => f.url().endsWith('transformed.html'));
+      const sibRect = () => page.evaluate(() => {
+        const r = document.getElementById('sib').getBoundingClientRect();
+        return { left: Math.round(r.left * 10) / 10, top: Math.round(r.top * 10) / 10 };
+      });
+      const before = await sibRect();
+      const hold = await stage.ask('hold', { clip: 'tr', at: '#head', style: { fontSize: '30px' }, text: 'Much taller title' });
+      assert.equal(await stage.ask('tweak', { clip: 'tr', at: '#head', patch: { text: 'Much taller title', style: { fontSize: '30px', ...hold } } }), true);
+      const after = await sibRect();
+      assert.ok(Math.abs(after.left - before.left) < 0.5 && Math.abs(after.top - before.top) < 0.5, `sibling moved under ${label}: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+    } finally {
+      await stage.close();
+    }
   }
 });
 
