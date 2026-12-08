@@ -1,0 +1,14 @@
+{
+  "pageTemplate": "",
+  "uploaderId": "",
+  "dateOffsetDays": null,
+  "dateField": "release_timestamp",
+  "folderFormat": "YYYY-MM-DD",
+  "downloadRoot": "",
+  "stateRoot": "",
+  "studioHome": "",
+  "cookiesFromBrowser": null,
+  "ytDlp": "yt-dlp",
+  "ffprobe": "ffprobe",
+  "ffmpegLocation": null
+}
