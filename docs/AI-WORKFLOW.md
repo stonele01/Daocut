@@ -32,7 +32,7 @@
 1. **读地图**：先读 [`docs/HANDOFF-CURRENT.md`](../docs/HANDOFF-CURRENT.md)「当前状态」，再读 [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md) 相关章节。
 2. **写任务单**：按第 1 节 4 要素写清目标、文件范围、硬约束和验收命令，再开写。
 3. **隔离实现**：在工作树 `.tmp/` 隔离环境（清空 `OPENFILM_*`、设置 `DAOCUT_*`）改代码并本地自测。
-4. **验证门禁**：运行定向测试 + `npx pnpm@9.15.9 typecheck`（涉及界面/打包加 `build`）+ `node scripts/check-arch.mjs --strict`。
+4. **验证门禁**：运行定向测试 + `npx pnpm@9.15.9 typecheck`（涉及界面/打包加 `build`）+ `npx pnpm@9.15.9 check:arch`（即 `--strict`，若缩小了巨石文件或减少了硬编码生产路径，先跑 `node scripts/check-arch.mjs --update-baseline` 收紧基线）。
 5. **独立审查**：交只读 Codex 审查全部 diff，问题关闭并复核。
 6. **更新交接**：整篇覆盖重写 `docs/HANDOFF-CURRENT.md` 顶部「当前状态」，追加本阶段实测记录（超 300 行则归档旧记录）。
 7. **原子提交**：按主题分批提交（见第 4 节 Git 纪律）。

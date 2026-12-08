@@ -11,7 +11,7 @@
 ## 每阶段收尾 5 步
 
 1. 跑通定向测试、`npx pnpm@9.15.9 typecheck`（涉及 UI/打包加 `build`）。
-2. 运行 `node scripts/check-arch.mjs --strict` 必须通过。
+2. 运行 `node scripts/check-arch.mjs --strict` 必须通过（若缩小了巨石文件，先跑 `--update-baseline` 收紧基线）。
 3. 交只读 Codex 独立审查完整 diff 并关闭发现（含防补丁叠补丁、复制粘贴、契约破坏 3 项）。
 4. 整篇覆盖重写 `docs/HANDOFF-CURRENT.md` 的「当前状态」，追加本阶段实测记录；超 300 行将旧记录移入 `docs/archive/handoff/YYYY-MM.md`。
 5. 按主题分批提交（`git add -- <明确路径>`）；发版时必须先提交并打 `vX.Y.Z` 标签，再构建和推送安装包。
@@ -24,7 +24,7 @@
 ## 绝对红线（违反即停）
 
 1. **禁碰生产数据**：严禁读写 `D:\Daocut\CompanyData\company.sqlite`、`D:\Daocut\App\resources\company-profile.json`、`D:\OpenFilm\`（含 `StudioData`、`Projects`、`Exports`）。
-2. **强制环境隔离**：本机 `OPENFILM_*` 会指向生产目录；运行测试/服务/桌面端前必须按 [`CONTRIBUTING.md`](CONTRIBUTING.md) 清空 `OPENFILM_*`，将 `DAOCUT_*` 与 `TEMP`/`TMP` 指向工作树 `.tmp/<task>/`（公司服务设 `DAOCUT_COMPANY_TEST_ROOT` 与回环空闲端口）。
+2. **强制环境隔离**：本机 `OPENFILM_*` 会指向生产目录；运行测试/服务/桌面端前必须按 [`CONTRIBUTING.md`](CONTRIBUTING.md) 清空 `OPENFILM_*`，将 `DAOCUT_*` 与 `TEMP`/`TMP` 指向工作树 `.tmp/<task>/`（公司服务测试设 `DAOCUT_COMPANY_TEST_ROOT`；启动独立公司服务另设 `DAOCUT_COMPANY_DATA`、`DAOCUT_COMPANY_UPDATES` 为 `.tmp/` 路径并设回环地址与空闲端口）。
 3. **部署配置隔离**：公司服务部署目录 `D:\Daocut\CompanyService` 及其 `DAOCUT_COMPANY_URL`、TLS 证书与私钥须与测试环境隔离。
 4. **先提交再发版**：已经发给同事的版本必须已提交并打 `vX.Y.Z` 标签；严禁提交密钥、账号、客户素材、生产配置与 `.tmp/` 产物；未经授权不 `git push`。
 5. **工具链固定**：用 `npx pnpm@9.15.9`（先查 `--version`，勿用 `pnpm@11` 重写锁文件）；主包 Node `>=22.18`，公司服务 Node `>=24.15.0` 且用独立 `apps/company-service/package-lock.json`；跨机注意 `.npmrc` 的 D 盘缓存。

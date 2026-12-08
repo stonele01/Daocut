@@ -1,6 +1,6 @@
 # Development handoff
 
-Current implementation: **0.2.70**. Read [the current release handoff](archive/handoff/legacy/HANDOFF-0.2.70.md) for shared product layouts, saved-plan recovery, selected-range previews and validation scope. The [0.2.51](archive/handoff/legacy/HANDOFF-0.2.51.md) and [0.2.29](archive/handoff/legacy/HANDOFF-0.2.29.md) handoffs remain historical records.
+Current release & active state: see [HANDOFF-CURRENT.md](HANDOFF-CURRENT.md) (**0.2.107**). Below is the historical **0.2.70** architecture note; read [the 0.2.70 release handoff](archive/handoff/legacy/HANDOFF-0.2.70.md) for shared product layouts, saved-plan recovery, selected-range previews and validation scope. The [0.2.51](archive/handoff/legacy/HANDOFF-0.2.51.md) and [0.2.29](archive/handoff/legacy/HANDOFF-0.2.29.md) handoffs remain historical records.
 
 Composition v8 preserves historical results and independent drafts. Version 0.2.70 was published to the company feed on 2026-11-16 after package, shared-reader, real-preview and updater-download verification. Source synchronization itself does not publish an installer. Existing analysis is not automatically rerun, and model completion is not proof that every valid combination was covered. Offline recovery of a completed window does not authorize requesting missing windows or publishing incomplete analysis.
 

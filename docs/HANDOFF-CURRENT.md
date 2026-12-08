@@ -10,10 +10,10 @@
 - **待拍板 / 未验证项**：
   1. 是否将当前本地分支提交与 `v0.2.107` 推送到 GitHub 远端 / 合入 `main`；
   2. 开源公开审计 [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 因全仓中文文档与注释报数千行 `cjk` 告警，阶段 E 需拍板保留还是调整定位；
-  3. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证。
-- **已知测试债**：`ai-structure-curated.test.mjs` 存在基线既有漂移；全仓失败测试清单待阶段 E 重统计并治理。
+  3. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**。
+- **架构门禁与测试债**：本地已启用 `npx pnpm@9.15.9 check:arch`（`--strict` 阻断门禁，全绿）；`ai-structure-curated.test.mjs` 存在基线既有漂移，接入 GitHub CI 与清零全仓旧失败测试待阶段 E 完成。
 - **下一步路线**：
-  - **阶段 E**：将 `node scripts/check-arch.mjs --strict` 接入 `package.json` 与 CI，拆出 100% 全绿的 `test:fast`，对全仓失败测试逐项分类清零；
+  - **阶段 E**：将 `npx pnpm@9.15.9 check:arch` 接入 GitHub CI，拆出 100% 全绿的 `test:fast`，并对全仓失败测试逐项分类清零；
   - **阶段 F**：为 Top 9 巨石业务文件制定模块拆解蓝图，随业务按童子军法则增量拆分。
 
 ## 最近阶段记录
@@ -25,7 +25,8 @@
   - `ab3f4c2`：`scripts/daily-live/` 7 个每日回放调度脚本与 8/8 单测；
   - `0daffef`：`scripts/check-arch.mjs`、`check-arch-rules.mjs`、`check-arch.test.mjs`（8/8 通过）、`arch-baseline.json` 与 `package.json` `check:arch` 入口（登记基线：`largeFiles: 116`、`versionNamedTests: 20`、`prodPathAllow: 14`、`layerAllow: 27`、`orphanPromptAllow: 0`）；
   - `a82e029`：新增 [`ARCHITECTURE.md`](ARCHITECTURE.md)、[`AI-WORKFLOW.md`](AI-WORKFLOW.md)、月度归档 `docs/archive/handoff/2026-11.md`（35 节）与 `2026-12.md`（14 节，逐字节核对一致），清理 [`QA-1202-ISSUES.md`](QA-1202-ISSUES.md) 本机用户名路径；
-  - **本提交**：将 `docs/HANDOFF-0.2.*.md` 8 份旧交接移入 `docs/archive/handoff/legacy/` 并同步更新 4 处引用，启用精简版 `AGENTS.md` / `GEMINI.md` 与本看板。
+  - `fbea244`：将 `docs/HANDOFF-0.2.*.md` 8 份旧交接移入 `docs/archive/handoff/legacy/` 并同步更新 4 处引用，启用精简版 `AGENTS.md` / `GEMINI.md` 与本看板。
+  - **本轮 Codex 审查闭环**：按只读 Codex 审查关闭 P0/P1：`AGENTS.md` / `GEMINI.md` 补齐独立启动公司服务的隔离环境变量（`DAOCUT_COMPANY_DATA`、`DAOCUT_COMPANY_UPDATES`）及 `--update-baseline` 收紧提示；`check-arch` 升级 `prodPathCounts` 计数防增、修复 `baseline.limits` 合并与缺失治理文档拦截，并将 `package.json` `check:arch` 设为 `--strict`；同步修正 `README.md` / `README.zh-CN.md` / `docs/DEVELOPMENT.md` 版本口径（保留 `daily-live/studio.mjs` `0.2.102` 校验待拍板）。
 
 ### 2026-12-07 `12.1` 零 DeepSeek 补结构、白板实拍 `¥299` 解锁与 NAS 修订发布
 
