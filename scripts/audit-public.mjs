@@ -4,8 +4,8 @@
  * would commit (tracked and untracked, not ignored; every file under the folder when it is not a git checkout), less
  * node_modules, dist, .dev and .release, and reports:
  *
- *   cjk       Chinese, Japanese or Korean prose outside the i18n dictionaries, the release notes (whats-new.ts), translated docs
- *             and a skill's daocut.json (its title and summary in each language)
+ *   cjk       (opt-in via --cjk; this internal repository is Chinese-first) Chinese, Japanese or Korean prose outside the i18n
+ *             dictionaries, the release notes (whats-new.ts), translated docs and a skill's daocut.json
  *             (README.zh-CN.md): comments and text are in English.
  *             A line is prose when its CJK characters outweigh its Latin words (one character for four letters), so
  *             an English comment that quotes 永 or 2026年10月7日 passes. In tests and fixtures, string literals are
@@ -21,7 +21,7 @@
  * Prints the findings by file:line and exits 1 if there are any. A genuine false positive goes in ALLOWED (or, for a
  * secret, in .gitleaks.toml), with the reason.
  *
- *   node scripts/audit-public.mjs [--dir <repository>] [--terms <file>] [--no-secrets]
+ *   node scripts/audit-public.mjs [--dir <repository>] [--terms <file>] [--no-secrets] [--cjk]
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
@@ -34,6 +34,7 @@ const { values: opts } = parseArgs({
     dir: { type: 'string' },
     terms: { type: 'string' },
     'no-secrets': { type: 'boolean', default: false },
+    cjk: { type: 'boolean', default: false },
   },
 });
 const ROOT = resolve(opts.dir ?? join(import.meta.dirname, '..'));
@@ -52,6 +53,7 @@ const HOME = /(?:\/Users\/|\/home\/|[A-Za-z]:\\{1,2}Users\\{1,2})(?!(?:me|you|so
 const ALLOWED = [
   { file: 'apps/desktop/scripts/start.mjs', check: 'path', match: /resolve\(electron, '(\.\.\/){2}\.\.'\)/, why: 'up from the Electron binary to its .app, not from this file' },
   { file: 'packages/daocut/src/render.mjs', check: 'private', match: "C:\\\\Users\\\\O'Brien", why: 'a made-up Windows path with a quote in it' },
+  { file: 'packages/daocut/studio/server/production-0286-fixes.test.mjs', check: 'private', match: "home: '/Users/" + "demo'", why: 'a made-up home path in a test fixture' },
 ];
 
 const matches = (pattern, value) => (pattern instanceof RegExp ? pattern.test(value) : pattern === value);
@@ -139,7 +141,7 @@ function scan(files) {
     if (locale && HAS_CJK.test(text)) locales++;
     text.split('\n').forEach((line, i) => {
       const n = i + 1;
-      if (!locale && isProse(testish ? withoutStrings(line) : line)) report(file, n, 'cjk', line.trim());
+      if (opts.cjk && !locale && isProse(testish ? withoutStrings(line) : line)) report(file, n, 'cjk', line.trim());
       if (HOME.test(line)) report(file, n, 'private', `home folder: ${line.trim()}`);
       for (const term of TERMS) if (term.test(line)) report(file, n, 'private', `${term.source}: ${line.trim()}`);
       if (line.includes('../')) checkPath(file, n, line);

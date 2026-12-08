@@ -39,7 +39,7 @@
 
 ### 发版流程（先提交打标，再打包推送）
 1. **改版本号与发行说明**：同步提升 [`packages/daocut/package.json`](../packages/daocut/package.json)、[`apps/desktop/package.json`](../apps/desktop/package.json)，并在 [`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts) 补齐五语更新说明。
-2. **全量验证**：运行受影响回归测试、`npx pnpm@9.15.9 typecheck`、`npx pnpm@9.15.9 build` 与 `node scripts/check-arch.mjs --strict`。
+2. **全量验证**：运行受影响回归测试、`npx pnpm@9.15.9 typecheck`、`npx pnpm@9.15.9 build`、`npx pnpm@9.15.9 audit:public --no-secrets` 与 `npx pnpm@9.15.9 check:arch`。
 3. **Codex 审查**：完整变动集过只读 Codex 审查并放行。
 4. **先提交打标**：执行 `git commit` 并 `git tag -a vX.Y.Z`（严禁发未提交的代码给同事）。
 5. **构建安装包**：依次运行 `node apps/desktop/scripts/prepare-daocut-runtime.mjs` 与 `node apps/desktop/scripts/build-daocut.mjs --nsis`。
