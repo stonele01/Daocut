@@ -43,17 +43,17 @@ function resolveLayerViolation(fromPath, relTarget) {
   return null;
 }
 
-export function checkArch({ files, baseline = null, limits = DEFAULT_LIMITS }) {
-  const mergedLimits = { ...DEFAULT_LIMITS, ...(baseline?.limits || {}), ...limits };
+export function checkArch({ files, baseline = null, limits = null }) {
+  const mergedLimits = { ...DEFAULT_LIMITS, ...(baseline?.limits || {}), ...(limits || {}) };
   const largeBase = baseline?.largeFiles || {};
   const versionAllow = new Set(baseline?.versionNamedTests || []);
-  const prodAllow = new Set(baseline?.prodPathAllow || []);
+  const prodCountsBase = baseline?.prodPathCounts || Object.fromEntries((baseline?.prodPathAllow || []).map((p) => [p, Infinity]));
   const layerAllow = new Set(baseline?.layerAllow || []);
   const orphanAllow = new Set(baseline?.orphanPromptAllow || []);
 
   const violations = [];
   const infos = [];
-  const candidates = { largeFiles: {}, versionNamedTests: [], prodPathAllow: [], layerAllow: [], orphanPromptAllow: [] };
+  const candidates = { largeFiles: {}, versionNamedTests: [], prodPathCounts: {}, layerAllow: [], orphanPromptAllow: [] };
 
   const serverMjsContents = [];
   const promptFiles = [];
@@ -107,10 +107,15 @@ export function checkArch({ files, baseline = null, limits = DEFAULT_LIMITS }) {
       PROD_PATH_RE.lastIndex = 0;
       const hits = [...text.matchAll(PROD_PATH_RE)].map((m) => m[0]);
       if (hits.length > 0) {
-        candidates.prodPathAllow.push(relPath);
-        if (!prodAllow.has(relPath)) {
+        candidates.prodPathCounts[relPath] = hits.length;
+        const baseCount = prodCountsBase[relPath];
+        if (baseCount === undefined) {
           violations.push({ rule: 'PROD_PATH', file: relPath, detail: `hardcoded prod path (${[...new Set(hits)].join(', ')})`, grandfatherable: true });
+        } else if (hits.length > baseCount) {
+          violations.push({ rule: 'PROD_PATH_GREW', file: relPath, detail: `${hits.length} hardcoded prod path(s) > baseline ${baseCount} (+${hits.length - baseCount})`, grandfatherable: true });
         }
+      } else if (prodCountsBase[relPath] !== undefined) {
+        infos.push({ rule: 'PROD_PATH_CLEARED', file: relPath, detail: 'hardcoded prod paths cleared; can drop from baseline' });
       }
     }
   }
@@ -127,6 +132,15 @@ export function checkArch({ files, baseline = null, limits = DEFAULT_LIMITS }) {
 
   const agentsText = files.get('AGENTS.md');
   const geminiText = files.get('GEMINI.md');
+  const handoffText = files.get('docs/HANDOFF-CURRENT.md');
+  const hasGovernanceRoot = files.has('package.json') || agentsText !== undefined || geminiText !== undefined || handoffText !== undefined;
+  if (hasGovernanceRoot) {
+    for (const reqFile of ['AGENTS.md', 'GEMINI.md', 'docs/HANDOFF-CURRENT.md']) {
+      if (files.get(reqFile) === undefined) {
+        violations.push({ rule: 'MISSING_GOVERNANCE_DOC', file: reqFile, detail: `required governance document ${reqFile} is missing`, grandfatherable: false });
+      }
+    }
+  }
   if (agentsText !== undefined && geminiText !== undefined && normalizeLf(agentsText) !== normalizeLf(geminiText)) {
     violations.push({ rule: 'RULES_DRIFT', file: 'GEMINI.md', detail: 'AGENTS.md and GEMINI.md differ after LF normalization', grandfatherable: false });
   }
@@ -139,7 +153,6 @@ export function checkArch({ files, baseline = null, limits = DEFAULT_LIMITS }) {
     }
   }
 
-  const handoffText = files.get('docs/HANDOFF-CURRENT.md');
   if (handoffText !== undefined) {
     const lines = countLines(handoffText);
     if (lines > mergedLimits.handoffLines) {
@@ -152,13 +165,14 @@ export function checkArch({ files, baseline = null, limits = DEFAULT_LIMITS }) {
 
 export function buildBaselineFromScan(candidates, limits = { source: 400, test: 800 }) {
   const sortedLarge = Object.fromEntries(Object.entries(candidates.largeFiles).sort(([a], [b]) => a.localeCompare(b)));
+  const sortedProd = Object.fromEntries(Object.entries(candidates.prodPathCounts || {}).sort(([a], [b]) => a.localeCompare(b)));
   return {
     version: 1,
     generatedAt: new Date().toISOString(),
     limits,
     largeFiles: sortedLarge,
     versionNamedTests: [...new Set(candidates.versionNamedTests)].sort(),
-    prodPathAllow: [...new Set(candidates.prodPathAllow)].sort(),
+    prodPathCounts: sortedProd,
     layerAllow: [...new Set(candidates.layerAllow)].sort(),
     orphanPromptAllow: [...new Set(candidates.orphanPromptAllow)].sort(),
   };
@@ -174,8 +188,16 @@ export function tightenBaseline(existing, files, candidates) {
       nextLarge[relPath] = Math.min(oldLines, currentLines);
     }
   }
+  const prevProd = existing?.prodPathCounts || Object.fromEntries((existing?.prodPathAllow || []).map((p) => [p, Infinity]));
+  const nextProd = {};
+  for (const [relPath, oldCount] of Object.entries(prevProd)) {
+    if (!files.has(relPath)) continue;
+    const curCount = candidates.prodPathCounts?.[relPath];
+    if (curCount !== undefined) {
+      nextProd[relPath] = Math.min(oldCount, curCount);
+    }
+  }
   const candVersion = new Set(candidates.versionNamedTests);
-  const candProd = new Set(candidates.prodPathAllow);
   const candLayer = new Set(candidates.layerAllow);
   const candOrphan = new Set(candidates.orphanPromptAllow);
 
@@ -185,7 +207,7 @@ export function tightenBaseline(existing, files, candidates) {
     limits,
     largeFiles: Object.fromEntries(Object.entries(nextLarge).sort(([a], [b]) => a.localeCompare(b))),
     versionNamedTests: (existing?.versionNamedTests || []).filter((p) => files.has(p) && candVersion.has(p)).sort(),
-    prodPathAllow: (existing?.prodPathAllow || []).filter((p) => files.has(p) && candProd.has(p)).sort(),
+    prodPathCounts: Object.fromEntries(Object.entries(nextProd).sort(([a], [b]) => a.localeCompare(b))),
     layerAllow: (existing?.layerAllow || []).filter((e) => candLayer.has(e)).sort(),
     orphanPromptAllow: (existing?.orphanPromptAllow || []).filter((p) => files.has(p) && candOrphan.has(p)).sort(),
   };

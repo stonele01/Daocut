@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-08T07:28:24.506Z",
+  "generatedAt": "2026-12-08T07:35:20.004Z",
   "limits": {
     "source": 400,
     "test": 800
@@ -145,22 +145,22 @@
     "packages/daocut/studio/server/upgrade-0293.test.mjs",
     "packages/daocut/studio/server/upgrade-0294.test.mjs"
   ],
-  "prodPathAllow": [
-    "apps/company-service/scripts/Install-Launchers.ps1",
-    "apps/company-service/scripts/company-quota-ui.mjs",
-    "apps/company-service/scripts/company-ui-regressions.mjs",
-    "apps/company-service/scripts/company-ui-smoke.mjs",
-    "apps/company-service/src/service.mjs",
-    "apps/company-service/src/setup-lan.mjs",
-    "apps/company-service/src/start-lan.mjs",
-    "apps/desktop/scripts/publish-lan-update.mjs",
-    "apps/desktop/src/daocut-command.test.mjs",
-    "apps/desktop/src/update-controller.test.mjs",
-    "packages/daocut/scripts/feedback-submit-regression.mjs",
-    "packages/daocut/studio/server/export-audio-cancellation.test.mjs",
-    "packages/daocut/studio/server/logical-media-reference.test.mjs",
-    "packages/daocut/studio/server/source-film-export-browser.test.mjs"
-  ],
+  "prodPathCounts": {
+    "apps/company-service/scripts/company-quota-ui.mjs": 1,
+    "apps/company-service/scripts/company-ui-regressions.mjs": 1,
+    "apps/company-service/scripts/company-ui-smoke.mjs": 1,
+    "apps/company-service/scripts/Install-Launchers.ps1": 1,
+    "apps/company-service/src/service.mjs": 1,
+    "apps/company-service/src/setup-lan.mjs": 1,
+    "apps/company-service/src/start-lan.mjs": 1,
+    "apps/desktop/scripts/publish-lan-update.mjs": 2,
+    "apps/desktop/src/daocut-command.test.mjs": 1,
+    "apps/desktop/src/update-controller.test.mjs": 1,
+    "packages/daocut/scripts/feedback-submit-regression.mjs": 1,
+    "packages/daocut/studio/server/export-audio-cancellation.test.mjs": 1,
+    "packages/daocut/studio/server/logical-media-reference.test.mjs": 1,
+    "packages/daocut/studio/server/source-film-export-browser.test.mjs": 1
+  },
   "layerAllow": [
     "apps/company-service/test/shared-desktop.test.mjs -> packages/daocut/studio/server/desktop-analysis-services.mjs",
     "apps/company-service/test/shared-desktop.test.mjs -> packages/daocut/studio/server/shared-analysis.mjs",

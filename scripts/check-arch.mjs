@@ -63,8 +63,9 @@ function formatReport({ violations, infos, baseline }) {
   }
   lines.push(`Architecture check: ${violations.length} violation(s), ${infos.length} cleared item(s).`);
   if (baseline) {
+    const prodCount = baseline.prodPathCounts ? Object.keys(baseline.prodPathCounts).length : (baseline.prodPathAllow || []).length;
     lines.push(
-      `Baseline counts -> largeFiles: ${Object.keys(baseline.largeFiles || {}).length}, versionNamedTests: ${(baseline.versionNamedTests || []).length}, prodPathAllow: ${(baseline.prodPathAllow || []).length}, layerAllow: ${(baseline.layerAllow || []).length}, orphanPromptAllow: ${(baseline.orphanPromptAllow || []).length}`,
+      `Baseline counts -> largeFiles: ${Object.keys(baseline.largeFiles || {}).length}, versionNamedTests: ${(baseline.versionNamedTests || []).length}, prodPathCounts: ${prodCount}, layerAllow: ${(baseline.layerAllow || []).length}, orphanPromptAllow: ${(baseline.orphanPromptAllow || []).length}`,
     );
   }
   for (const [rule, list] of [...byRule.entries()].sort(([a], [b]) => a.localeCompare(b))) {
@@ -104,8 +105,8 @@ function main() {
     console.log(`Initialized ${BASELINE_REL}:`);
     console.log(`  largeFiles: ${Object.keys(next.largeFiles).length}`);
     console.log(`  versionNamedTests: ${next.versionNamedTests.length}`);
-    console.log(`  prodPathAllow: ${next.prodPathAllow.length}`);
-    for (const p of next.prodPathAllow) console.log(`    * ${p}`);
+    console.log(`  prodPathCounts: ${Object.keys(next.prodPathCounts).length}`);
+    for (const [p, c] of Object.entries(next.prodPathCounts)) console.log(`    * ${p} (${c})`);
     console.log(`  layerAllow: ${next.layerAllow.length}`);
     for (const e of next.layerAllow) console.log(`    * ${e}`);
     console.log(`  orphanPromptAllow: ${next.orphanPromptAllow.length}`);

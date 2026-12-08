@@ -64,7 +64,7 @@ test('flags new version-named tests while allowing baseline entries', () => {
   const base = buildBaselineFromScan({
     largeFiles: {},
     versionNamedTests: ['packages/daocut/studio/server/upgrade-0299.test.mjs'],
-    prodPathAllow: [],
+    prodPathCounts: {},
     layerAllow: [],
     orphanPromptAllow: [],
   });
@@ -99,7 +99,7 @@ test('flags cross-layer imports across ui->server, shared->apps, service->studio
   assert.ok(res.violations.every((v) => v.rule === 'LAYER'));
 });
 
-test('flags AGENTS.md / GEMINI.md drift and doc budgets', () => {
+test('flags AGENTS.md / GEMINI.md drift, missing governance docs, baseline limits, and doc budgets', () => {
   const files = new Map([
     ['AGENTS.md', makeLines(121)],
     ['GEMINI.md', makeLines(10)],
@@ -114,6 +114,33 @@ test('flags AGENTS.md / GEMINI.md drift and doc budgets', () => {
       ['DOC_BUDGET', 'docs/HANDOFF-CURRENT.md'],
     ],
   );
+
+  const missingFiles = new Map([['AGENTS.md', makeLines(5)], ['package.json', '{}']]);
+  const missingRes = checkArch({ files: missingFiles });
+  assert.deepEqual(
+    missingRes.violations.map((v) => [v.rule, v.file]),
+    [
+      ['MISSING_GOVERNANCE_DOC', 'GEMINI.md'],
+      ['MISSING_GOVERNANCE_DOC', 'docs/HANDOFF-CURRENT.md'],
+    ],
+  );
+
+  const customBase = buildBaselineFromScan(
+    { largeFiles: {}, versionNamedTests: [], prodPathCounts: {}, layerAllow: [], orphanPromptAllow: [] },
+    { source: 10, test: 20 },
+  );
+  const limRes = checkArch({ files: new Map([['packages/daocut/studio/server/a.mjs', makeLines(11)]]), baseline: customBase });
+  assert.deepEqual(limRes.violations.map((v) => v.rule), ['NEW_LARGE_FILE']);
+});
+
+test('flags prodPathCounts growth inside already-baselined files and tightens downward', () => {
+  const initFiles = new Map([['apps/company-service/src/service.mjs', "const a = 'D:\\\\OpenFilm\\\\A';\n"]]);
+  const base = buildBaselineFromScan(checkArch({ files: initFiles }).candidates);
+  const grew = new Map([['apps/company-service/src/service.mjs', "const a = 'D:\\\\OpenFilm\\\\A';\nconst b = 'D:\\\\OpenFilm\\\\B';\n"]]);
+  const res = checkArch({ files: grew, baseline: base });
+  assert.deepEqual(res.violations.map((v) => [v.rule, v.file]), [['PROD_PATH_GREW', 'apps/company-service/src/service.mjs']]);
+  const tightened = tightenBaseline(base, grew, checkArch({ files: grew }).candidates);
+  assert.equal(tightened.prodPathCounts['apps/company-service/src/service.mjs'], 1);
 });
 
 test('flags unreferenced prompt txt files in studio/server/prompts', () => {
