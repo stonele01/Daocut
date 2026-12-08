@@ -43,6 +43,7 @@ test('large product lists keep current-range candidates, bounded rows, and editi
     const beforeFilm = await readFile(filmPath, 'utf8'), beforeAnalysis = await readFile(analysisPath, 'utf8');
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     page.setDefaultTimeout(12000);
     const local = new Set([studio.origin, studio.filmOrigin]);
     await page.route('**/*', route => local.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
@@ -64,6 +65,8 @@ test('large product lists keep current-range candidates, bounded rows, and editi
     await cards.locator('[data-product-card="p0"]').waitFor();
     await candidates.locator('[data-candidate-card="c0"]').waitFor();
     step = 'current range and mounted row bound';
+    assert.equal(await visibleRange.getByRole('button', { name: '该商品全部讲解', exact: true }).getAttribute('aria-pressed'), 'true');
+    await visibleRange.getByRole('button', { name: '当前段', exact: true }).click();
     assert.equal(await visibleRange.getByRole('button', { name: '当前段', exact: true }).getAttribute('aria-pressed'), 'true');
     assert.ok(await section.getByText('1000 / 1000', { exact: true }).isVisible());
     assert.equal(await section.getByText('合成返场候选', { exact: true }).count(), 0);

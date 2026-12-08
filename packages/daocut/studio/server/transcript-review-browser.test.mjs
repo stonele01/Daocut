@@ -48,10 +48,11 @@ test('ordinary UI reviews two transcript seams, preserves drafts on save failure
       [{ text: '后段完整因为可以继续', startMs: 700, endMs: 1800 }, { text: '合成中段', startMs: 3000, endMs: 4000 }, { text: '价格是1.2元', startMs: 6800, endMs: 7800 }],
       [{ text: '价格是12元', startMs: 700, endMs: 1800 }, { text: '合成结尾', startMs: 3000, endMs: 4000 }],
     ];
-    await assert.rejects(transcribeProductSource(project.path, source, { audioPolicy: { targetMs: 6000, overlapMs: 2000 }, getKey: async () => 'synthetic-key-never-sent', readAudio: async (_path, _signal, range) => Buffer.from(range.id), runProvider: async (_verb, _args, ctx) => {
+    const initialTranscript = await transcribeProductSource(project.path, source, { audioPolicy: { targetMs: 6000, overlapMs: 2000 }, getKey: async () => 'synthetic-key-never-sent', readAudio: async (_path, _signal, range) => Buffer.from(range.id), runProvider: async (_verb, _args, ctx) => {
       calls.asr++; const id = Number((await ctx.read()).toString().split('-')[1]) - 1, cues = rows[id];
       return { index: [{ text: cues.map(c => c.text).join(''), cues, words: cues.map(c => ({ token: c.text, start: c.startMs / 1000, end: c.endMs / 1000 })) }] };
-    } }), error => error.code === 'ASR_BOUNDARY_REVIEW');
+    } });
+    assert.ok(initialTranscript.cues.length > 0);
     assert.deepEqual(calls, { asr: 3, model: 0 });
     const key = createHash('sha256').update(source.id).digest('hex');
     const manifestPath = join(project.path, '.film', 'product-transcripts', `${key}.json.segments.json`);
@@ -71,7 +72,7 @@ test('ordinary UI reviews two transcript seams, preserves drafts on save failure
       await page.getByRole('button', { name: '商品与结构', exact: true }).click();
       const preparationDetails = page.getByLabel('直播拆品设置', { exact: true });
       if (!await preparationDetails.evaluate(element => element.open)) await preparationDetails.locator(':scope > summary').click();
-      await page.getByRole('button', { name: '核对字幕接缝', exact: true }).click();
+      await page.getByRole('button', { name: '字幕衔接记录', exact: true }).click();
       await page.getByRole('region', { name: '字幕接缝核对', exact: true }).waitFor();
     };
     const panel = () => page.getByRole('region', { name: '字幕接缝核对', exact: true });
@@ -84,11 +85,12 @@ test('ordinary UI reviews two transcript seams, preserves drafts on save failure
       const checkbox = panel().getByRole('checkbox', { name: '已知悉字幕修改影响', exact: true });
       if (await checkbox.count()) await checkbox.check();
     };
-    step = 'ordinary panel exposes two unresolved seams';
+    step = 'ordinary panel exposes two auto-reconciled seams for manual review';
     await open();
     let review = await current();
-    assert.equal(review.pendingCount, 2);
+    assert.equal(review.pendingCount, 0);
     assert.equal(review.seams.length, 2);
+    const initialRevision = review.revision;
     assert.deepEqual(calls, { asr: 3, model: 0 });
     const firstId = review.seams[0].id, secondId = review.seams[1].id;
     await panel().getByLabel('选择接缝', { exact: true }).selectOption(firstId);
@@ -102,15 +104,16 @@ test('ordinary UI reviews two transcript seams, preserves drafts on save failure
     assert.equal(await panel().getByLabel('字幕文字 1', { exact: true }).inputValue(), '后段完整因为可以继续');
     await acknowledge();
     await panel().getByRole('button', { name: '确认并保存接缝', exact: true }).click();
-    review = await waitReview(value => value.pendingCount === 1);
+    review = await waitReview(value => value.revision > initialRevision && value.seams.find(item => item.id === firstId)?.status === 'confirmed');
     assert.equal(review.seams.find(item => item.id === firstId).status, 'confirmed');
-    await assert.rejects(readProductTranscript(project.path, source), 'one unresolved seam is not a complete transcript');
+    assert.ok((await readProductTranscript(project.path, source)).cues.some(cue => cue.text === '后段完整因为可以继续'));
     assert.deepEqual(calls, { asr: 3, model: 0 });
     step = 'fresh browser and isolated server preserve the first confirmation';
     await context.close(); context = null; await studio.close(); studio = await start();
     await open(); review = await current();
-    assert.equal(review.pendingCount, 1);
+    assert.equal(review.pendingCount, 0);
     assert.equal(review.seams.find(item => item.id === firstId).status, 'confirmed');
+    const beforeSecondSave = review.revision;
     await panel().getByLabel('选择接缝', { exact: true }).selectOption(secondId);
     await panel().getByRole('button', { name: '采用前段', exact: true }).click();
     await panel().getByLabel('字幕文字 1', { exact: true }).fill('人工核对后：价格是1.2元');
@@ -125,11 +128,11 @@ test('ordinary UI reviews two transcript seams, preserves drafts on save failure
     await panel().getByRole('button', { name: '确认并保存接缝', exact: true }).click();
     await panel().getByText(/隔离测试：本地保存失败/).waitFor();
     assert.equal(await panel().getByLabel('字幕文字 1', { exact: true }).inputValue(), '人工核对后：价格是1.2元');
-    assert.equal((await current()).pendingCount, 1);
+    assert.equal((await current()).revision, beforeSecondSave);
     assert.deepEqual(calls, { asr: 3, model: 0 });
     blockSave = false;
     await panel().getByRole('button', { name: '确认并保存接缝', exact: true }).click();
-    review = await waitReview(value => value.pendingCount === 0);
+    review = await waitReview(value => value.revision > beforeSecondSave && value.seams.find(item => item.id === secondId)?.status === 'confirmed');
     const transcript = await readProductTranscript(project.path, source);
     assert.ok(transcript.cues.some(cue => cue.text === '人工核对后：价格是1.2元' && cue.startMs === 11800 && cue.endMs === 12800));
     assert.equal(await readFile(join(project.path, '.film', 'product-analysis.json'), 'utf8'), baselineAnalysis, 'subtitle corrections preserve manual products and lecture ranges');

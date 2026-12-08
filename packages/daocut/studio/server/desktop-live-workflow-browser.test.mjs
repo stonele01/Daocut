@@ -89,6 +89,7 @@ test('ordinary existing video uses separately confirmed mock ASR, product discov
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const open = async (projectId = project.id) => {
       context = await browser.newContext({ viewport: { width: 1680, height: 1150 } });
+      await context.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
       const origins = new Set([studio.origin, studio.filmOrigin]);
       await context.route('**/*', route => origins.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
       page = await context.newPage(); page.setDefaultTimeout(12000);
@@ -118,10 +119,10 @@ test('ordinary existing video uses separately confirmed mock ASR, product discov
     step = 'confirm audio only, then wait for separate text approval';
     await preparation.getByRole('button', { name: '转写', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '确认转写', exact: true }).click();
-    await preparation.getByRole('button', { name: '拆商品', exact: true }).waitFor();
+    await preparation.getByRole('button', { name: '继续拆品', exact: true }).waitFor();
     assert.deepEqual(calls, { asr: 1, discovery: 0, structure: 0 }, 'audio approval never authorizes text');
     step = 'separate product discovery confirmation saves A/B/A';
-    await preparation.getByRole('button', { name: '拆商品', exact: true }).click();
+    await preparation.getByRole('button', { name: '继续拆品', exact: true }).click();
     confirm = page.getByRole('dialog');
     await confirm.getByText(/新增请求/).waitFor();
     assert.match(await confirm.innerText(), /文字|字幕|转写/);
@@ -129,7 +130,7 @@ test('ordinary existing video uses separately confirmed mock ASR, product discov
     assert.equal(calls.discovery, 0);
     await confirm.getByRole('button', { name: '取消', exact: true }).click();
     assert.deepEqual(calls, { asr: 1, discovery: 0, structure: 0 });
-    await preparation.getByRole('button', { name: '拆商品', exact: true }).click();
+    await preparation.getByRole('button', { name: '继续拆品', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '确认拆品', exact: true }).click();
     const products = page.getByLabel('商品列表', { exact: true });
     await products.getByRole('button', { name: /^合成商品甲/ }).waitFor();
@@ -171,7 +172,7 @@ test('ordinary existing video uses separately confirmed mock ASR, product discov
     await page.getByLabel('候选片段', { exact: true }).getByText(fullText, { exact: true }).waitFor();
     assert.deepEqual(await readAnalysis(), analysis);
     assert.deepEqual(calls, { asr: 1, discovery: 1, structure: 1 }, 'reopening is read-only for services');
-    await page.locator(`[data-product-card="${a.id}"]`).getByRole('button', { name: /^已分析 / }).waitFor();
+    await page.locator(`[data-product-card="${a.id}"]`).getByRole('button', { name: /^重新分析 / }).waitFor();
     assert.equal(await page.getByRole('dialog').count(), 0, 'cached result needs no new paid confirmation');
     assert.deepEqual(await Promise.all(protectedFiles.map(hash)), before, 'original and existing film remain unchanged');
     await page.screenshot({ path: join(base, 'ordinary-workflow.png') });
@@ -188,10 +189,10 @@ test('ordinary existing video uses separately confirmed mock ASR, product discov
     await open(reuse.id);
     await page.getByRole('button', { name: '准备当前视频', exact: true }).click();
     const reusePreparation = page.getByRole('region', { name: '素材准备', exact: true });
-    await reusePreparation.getByRole('button', { name: '拆商品', exact: true }).waitFor();
+    await reusePreparation.getByRole('button', { name: '继续拆品', exact: true }).waitFor();
     assert.equal(await reusePreparation.getByRole('button', { name: '转写', exact: true }).count(), 0);
     assert.deepEqual(calls, { asr: 1, discovery: 1, structure: 1 });
-    await reusePreparation.getByRole('button', { name: '拆商品', exact: true }).click();
+    await reusePreparation.getByRole('button', { name: '继续拆品', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '确认拆品', exact: true }).click();
     await page.getByLabel('商品列表', { exact: true }).getByRole('button', { name: /^合成商品甲/ }).waitFor();
     assert.deepEqual(calls, { asr: 1, discovery: 2, structure: 1 }, 'saved transcript bypasses unavailable ASR');
@@ -214,17 +215,19 @@ test('ordinary existing video uses separately confirmed mock ASR, product discov
     let sidecarPreparation = page.getByRole('region', { name: '素材准备', exact: true });
     const bind = sidecarPreparation.getByRole('button', { name: '确认这些字幕属于此原片', exact: true });
     await bind.waitFor();
-    assert.equal(await sidecarPreparation.getByRole('button', { name: '拆商品', exact: true }).count(), 0, 'unconfirmed sidecar is not silently reused');
+    assert.equal(await sidecarPreparation.getByRole('button', { name: '继续拆品', exact: true }).count(), 0, 'unconfirmed sidecar is not silently reused');
     assert.deepEqual(calls, { asr: 1, discovery: 2, structure: 1 });
     await bind.click();
-    await sidecarPreparation.getByRole('button', { name: '拆商品', exact: true }).waitFor();
+    await sidecarPreparation.getByRole('button', { name: '继续拆品', exact: true }).waitFor();
     assert.deepEqual(calls, { asr: 1, discovery: 2, structure: 1 }, 'provenance confirmation is local and never uploads audio');
     await context.close(); context = null;
     await open(sidecar.id);
+    const sidecarDetails = page.getByLabel('直播拆品设置', { exact: true });
+    if (!await sidecarDetails.evaluate(element => element.open)) await sidecarDetails.locator(':scope > summary').click();
     sidecarPreparation = page.getByRole('region', { name: '素材准备', exact: true });
-    await sidecarPreparation.getByRole('button', { name: '拆商品', exact: true }).waitFor();
+    await sidecarPreparation.getByRole('button', { name: '继续拆品', exact: true }).waitFor();
     assert.equal(await sidecarPreparation.getByRole('button', { name: '确认这些字幕属于此原片', exact: true }).count(), 0, 'saved provenance survives fresh browser');
-    await sidecarPreparation.getByRole('button', { name: '拆商品', exact: true }).click();
+    await sidecarPreparation.getByRole('button', { name: '继续拆品', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '确认拆品', exact: true }).click();
     await page.getByLabel('商品列表', { exact: true }).getByRole('button', { name: /^合成商品甲/ }).waitFor();
     assert.deepEqual(calls, { asr: 1, discovery: 3, structure: 1 });
@@ -237,9 +240,7 @@ test('ordinary existing video uses separately confirmed mock ASR, product discov
     const existingCuts = { version: 1, sources: [{ id: 's', assetPath, durationMs: 18000 }], products: [{ id: 'p', name: '已保存商品', sourceIds: ['s'] }], intervals: [{ id: 'i', sourceId: 's', productId: 'p', startMs: 100, endMs: 5900 }], candidates: [] };
     await api(`/api/projects/${missingTranscript.id}/product-analysis`, 'PUT', { analysis: existingCuts });
     await open(missingTranscript.id);
-    const missingPanel = page.getByLabel('直播拆品设置', { exact: true });
-    if (!await missingPanel.evaluate(element => element.open)) await missingPanel.locator('summary').first().click();
-    await missingPanel.getByRole('region', { name: '素材准备', exact: true }).getByRole('button', { name: '转写', exact: true }).click();
+    await page.getByRole('region', { name: '原视频转写', exact: true }).getByRole('button', { name: /^转写 / }).click();
     const missingDialog = page.getByRole('dialog', { name: '确认转写', exact: true });
     await missingDialog.getByText(/新增请求/).waitFor();
     await missingDialog.getByRole('button', { name: '取消', exact: true }).click();

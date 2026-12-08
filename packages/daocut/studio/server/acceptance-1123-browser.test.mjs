@@ -128,16 +128,35 @@ test('0.2.91 browser E2E: restored original UI/settings, whole-live existing-dat
       return route.continue();
     });
 
+    let reportExistingOnStatus = true;
+    let statusReadCount = 0;
+    let mockEmptyProductAnalysis = false;
+    await page.route(`**/api/projects/${project.id}/product-analysis`, route => {
+      if (mockEmptyProductAnalysis && route.request().method() === 'GET') {
+        return route.fulfill({ json: { analysis: { version: 1, sources: [{ id: 's1', assetPath: 'assets/live.mp4', durationMs: 12000 }], products: [], intervals: [], candidates: [] } } });
+      }
+      return route.continue();
+    });
     await page.route(`**/api/projects/${project.id}/whole-live/**`, route => {
       const req = route.request();
       const url = new URL(req.url());
       const body = req.method() === 'GET' ? undefined : req.postDataJSON();
       wholeLiveCalls.push({ method: req.method(), path: url.pathname, body });
-      const existing = {
+      if (req.method() === 'GET') statusReadCount++;
+      const hasExisting = reportExistingOnStatus || statusReadCount >= 2;
+      const existing = hasExisting ? {
         hasExisting: true,
         transcriptCount: 1,
         productCount: 1,
         intervalCount: 1,
+        analyzedIntervalCount: 0,
+        candidateCount: 0,
+        planCount: 0,
+      } : {
+        hasExisting: false,
+        transcriptCount: 0,
+        productCount: 0,
+        intervalCount: 0,
         analyzedIntervalCount: 0,
         candidateCount: 0,
         planCount: 0,
@@ -199,13 +218,12 @@ test('0.2.91 browser E2E: restored original UI/settings, whole-live existing-dat
     await settingsDialog.getByRole('button', { name: /完成|关闭|Done|Close/i }).click();
     await settingsDialog.waitFor({ state: 'hidden' });
 
-    // 2) Verify 整场分析 is inside the 公共结构方案 aside (below 重拼 / before 1.3x row) and NOT in topbar
+    // 2) Verify 整场分析 is hidden when existing analysis is already present (0.2.102 safety guard) and NOT in topbar
     const titlebar = page.locator('[data-titlebar]');
     const plansAside = page.getByRole('complementary', { name: '公共结构方案' });
     await plansAside.waitFor();
     assert.equal(await titlebar.getByRole('button', { name: '整场分析', exact: true }).count(), 0, '整场分析 must not stay in top titlebar');
-    const wholeLiveBtn = plansAside.getByRole('button', { name: '整场分析', exact: true });
-    await wholeLiveBtn.waitFor();
+    assert.equal(await plansAside.getByRole('button', { name: '整场分析', exact: true }).count(), 0, '整场分析 must not appear in right aside');
 
     // 2b) Verify ExportTray hides internal batch jobs, shifts left when 公共方案 opens (no overlap), and snaps back when collapsed
     await page.route(`**/api/projects/${project.id}/exports`, route => {
@@ -310,64 +328,63 @@ test('0.2.91 browser E2E: restored original UI/settings, whole-live existing-dat
     await page.unroute(`**/api/projects/${project.id}/exports`);
     await page.unroute(`**/api/projects/${project.id}/structure-exports`);
 
-    // Intercept 1: clicking 整场分析 on project with existing data opens protection modal without POST /start
-    await wholeLiveBtn.waitFor();
-    await wholeLiveBtn.click();
-    const existingDialog = page.getByRole('dialog', { name: '已有分析成果保护' });
-    await existingDialog.waitFor();
-    assert.equal(wholeLiveCalls.filter(c => c.path.endsWith('/start')).length, 0, 'existing data guard must not call /start immediately');
-    await existingDialog.getByRole('button', { name: '从断点续跑 / 补全缺失项', exact: true }).waitFor();
-    await existingDialog.getByRole('button', { name: '全部清空重新分析', exact: true }).waitFor();
-    await existingDialog.getByRole('button', { name: '取消', exact: true }).waitFor();
-
-    // Test double-confirm reset cancellation flow
-    await existingDialog.getByRole('button', { name: '全部清空重新分析', exact: true }).click();
-    const confirmResetDialog = page.getByRole('dialog', { name: '二次确认清空重新分析' });
-    await confirmResetDialog.waitFor();
-    assert.equal(wholeLiveCalls.filter(c => c.path.endsWith('/start')).length, 0, 'clicking 全部清空重新分析 must open double confirmation without calling /start');
-    await confirmResetDialog.getByRole('button', { name: '返回上一步', exact: true }).click();
-    await existingDialog.waitFor();
-    await existingDialog.getByRole('button', { name: '取消', exact: true }).click();
-    await existingDialog.waitFor({ state: 'hidden' });
-    assert.equal(wholeLiveCalls.filter(c => c.path.endsWith('/start')).length, 0);
-
-    // Click 从断点续跑 / 补全缺失项 from existing dialog -> sends mode:'resume'
-    await wholeLiveBtn.click();
-    await existingDialog.waitFor();
-    await existingDialog.getByRole('button', { name: '从断点续跑 / 补全缺失项', exact: true }).click();
-    await existingDialog.waitFor({ state: 'hidden' });
-    // 3) Intercept 2: pause while running -> button becomes 继续分析 -> resume seamlessly
-    const pauseBtn = plansAside.getByRole('button', { name: '暂停分析', exact: true });
+    // 3) Cooperative pause/resume in left 已有分析读取状态 card (0.2.102 layout)
+    wholeLivePhase = 'paused';
+    await page.reload();
+    await page.getByRole('button', { name: '商品与结构', exact: true }).click();
+    const leftStatusCard = page.getByLabel('已有分析读取状态', { exact: true });
+    await leftStatusCard.waitFor();
+    const resumeBtn = leftStatusCard.getByRole('button', { name: '继续分析', exact: true });
+    await resumeBtn.waitFor();
+    await resumeBtn.click();
+    const pauseBtn = leftStatusCard.getByRole('button', { name: '暂停分析', exact: true });
     await pauseBtn.waitFor();
     const firstStartCall = wholeLiveCalls.find(c => c.method === 'POST' && c.path.endsWith('/start'));
     assert.equal(firstStartCall?.body?.mode, 'resume');
 
     await pauseBtn.click();
     assert.ok(wholeLiveCalls.some(c => c.method === 'POST' && c.path.endsWith('/whole-live/pause')));
-    const resumeBtn = plansAside.getByRole('button', { name: '继续分析', exact: true });
     await resumeBtn.waitFor();
     await resumeBtn.click();
     await pauseBtn.waitFor();
     await pauseBtn.click();
     await resumeBtn.waitFor();
-
-    // Also test confirmed reset from fresh/idle check when existing data present (simulate idle status with existing data)
-    wholeLivePhase = 'idle';
-    await page.reload();
-    await wholeLiveBtn.waitFor();
-    await wholeLiveBtn.click();
-    await existingDialog.waitFor();
-    await existingDialog.getByRole('button', { name: '全部清空重新分析', exact: true }).click();
-    await confirmResetDialog.waitFor();
-    await confirmResetDialog.getByRole('button', { name: '确认清空并重新分析', exact: true }).click();
-    await confirmResetDialog.waitFor({ state: 'hidden' });
-    await pauseBtn.waitFor();
     const startCalls = wholeLiveCalls.filter(c => c.method === 'POST' && c.path.endsWith('/start'));
-    assert.equal(startCalls.length, 3);
+    assert.equal(startCalls.length, 2);
     assert.equal(startCalls[0].body.mode, 'resume');
     assert.equal(startCalls[1].body.mode, 'resume');
-    assert.equal(startCalls[2].body.mode, 'reset');
-    assert.equal(startCalls[2].body.confirmReset, true);
+
+    // 4) Visible 整场分析 discovers existing results on status check -> protection dialog -> double confirmation for reset
+    wholeLivePhase = 'idle';
+    reportExistingOnStatus = false;
+    statusReadCount = 0;
+    mockEmptyProductAnalysis = true;
+    await page.reload();
+    await page.getByRole('button', { name: '商品与结构', exact: true }).click();
+    const startBtn = page.getByLabel('已有分析读取状态', { exact: true }).getByRole('button', { name: '整场分析', exact: true });
+    await startBtn.waitFor();
+    await startBtn.click();
+    const protectDialog = page.getByRole('dialog', { name: '已有分析成果保护', exact: true });
+    await protectDialog.waitFor();
+    await protectDialog.getByRole('button', { name: '取消', exact: true }).click();
+    await protectDialog.waitFor({ state: 'hidden' });
+    assert.equal(wholeLiveCalls.filter(c => c.method === 'POST' && c.path.endsWith('/start') && c.body?.mode === 'reset').length, 0, 'canceling protection dialog sends zero reset requests');
+
+    statusReadCount = 0;
+    await page.reload();
+    await page.getByRole('button', { name: '商品与结构', exact: true }).click();
+    await startBtn.waitFor();
+    await startBtn.click();
+    await protectDialog.waitFor();
+    await protectDialog.getByRole('button', { name: '复用转写重新分析', exact: true }).click();
+    const confirmResetDialog = page.getByRole('dialog', { name: '二次确认复用转写重新分析', exact: true });
+    await confirmResetDialog.waitFor();
+    assert.equal(wholeLiveCalls.filter(c => c.method === 'POST' && c.path.endsWith('/start') && c.body?.mode === 'reset').length, 0, 'first click only opens second confirmation');
+    await confirmResetDialog.getByRole('button', { name: '确认复用转写并重跑', exact: true }).click();
+    await confirmResetDialog.waitFor({ state: 'hidden' });
+    const resetCalls = wholeLiveCalls.filter(c => c.method === 'POST' && c.path.endsWith('/start') && c.body?.mode === 'reset');
+    assert.equal(resetCalls.length, 1, 'second confirmation submits exactly one reset request');
+    assert.equal(resetCalls[0].body.confirmReset, true);
 
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(forbiddenExports, []);

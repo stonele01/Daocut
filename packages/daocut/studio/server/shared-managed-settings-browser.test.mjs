@@ -15,7 +15,7 @@ test('managed result paths cannot drift and saving settings retains the company 
   for (const n of names.slice(0, 4)) process.env[n] = join(scratch, n); process.env.DAOCUT_NO_UPDATE_CHECK = '1';
   let studio, browser;
   try {
-    studio = await startStudio({ port: 0, editorDir: resolve(process.env.DAOCUT_TEST_EDITOR_DIR), openBrowser: () => {}, requireAnalysisPlan: true });
+    studio = await startStudio({ port: 0, ...(process.env.DAOCUT_TEST_EDITOR_DIR ? { editorDir: resolve(process.env.DAOCUT_TEST_EDITOR_DIR) } : {}), openBrowser: () => {}, requireAnalysisPlan: true });
     const request = async (path, method = 'GET', body) => {
       const response = await fetch(`${studio.origin}/api/${path}`, { method, headers: { 'x-studio-key': studio.key, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
       const result = await response.json(); assert.equal(response.status, 200, JSON.stringify(result)); return result;
@@ -37,6 +37,8 @@ test('managed result paths cannot drift and saving settings retains the company 
     });
     await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
     await page.getByRole('button', { name: '商品与结构', exact: true }).click();
+    const discoveryDetails = page.getByLabel('直播拆品设置', { exact: true });
+    if (await discoveryDetails.count() && (await discoveryDetails.getAttribute('open')) === null) await discoveryDetails.locator('> summary').click();
     await page.getByLabel('素材与共享设置', { exact: true }).locator('summary').first().click();
     const settings = page.getByLabel('共享分析设置', { exact: true }); await settings.locator('summary').click();
     const input = settings.getByLabel('共享结果目录', { exact: true }); await input.waitFor();

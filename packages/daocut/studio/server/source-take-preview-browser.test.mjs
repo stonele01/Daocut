@@ -41,6 +41,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     const beforeHashA = await hashA();
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1050 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     await page.route('**/*', route => [studio.origin, studio.filmOrigin].includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
     await page.route('**/live-analysis**', route => route.fulfill({ json: { transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } } }));
     step = 'open synthetic project';
@@ -77,7 +78,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     await candidate.click(); const candidateRange=await sourceRange(candidate);
     assert.equal(await candidate.locator('[data-preview-muted="true"]').count(),1,'selection does not override tag filter');
     await atPaused(candidateRange.start/1000);
-    assert.match(await summary.innerText(),/价格锚点/);
+    assert.match(await summary.innerText(),/福利机制/);
     assert.match(await candidate.getAttribute('class'),/z-10/);
     await source.locator('[data-block-kind="video"] img').first().waitFor({timeout:30000});
     await page.waitForFunction(() => [...document.querySelectorAll('[data-timeline-scope="source"] img')].some(i=>i.complete && i.naturalWidth>0),null,{timeout:30000});
@@ -139,7 +140,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     await page.mouse.move(candidateEdgeBox.x+candidateEdgeBox.width/2,candidateEdgeBox.y+candidateEdgeBox.height/2); await page.mouse.down();
     await page.mouse.move(candidateEdgeBox.x+candidateEdgeBox.width/2-40,candidateEdgeBox.y+candidateEdgeBox.height/2,{steps:15}); await page.mouse.up();
     const adjustedCandidate=await sourceRange(candidate); assert.ok(adjustedCandidate.start<candidateRange.start,JSON.stringify(adjustedCandidate));
-    await page.getByRole('button',{name:/^全部\s+\d+$/}).click();
+    await page.getByLabel('候选片段').getByRole('button',{name:/^全部\s+\d+$/}).click();
     const card=page.getByLabel('候选片段').locator('article').filter({hasText:'合成价格锚点'});
     await card.getByRole('button',{name:'预览',exact:true}).click();
     await page.waitForFunction(({start,end}) => [...document.querySelectorAll('video')].some(v=>v.offsetWidth && !v.paused && v.currentTime>=start/1000-0.15 && v.currentTime<start/1000+0.8 && v.currentTime<end/1000),adjustedCandidate,{timeout:10000});
@@ -171,7 +172,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     await source.getByRole('button',{name:/^选择/}).first().click();
     step = 'cross-source preview';
     await page.getByLabel('候选显示范围', { exact: true }).getByRole('button', { name: '该商品全部讲解', exact: true }).click();
-    await page.getByRole('button',{name:/^行动指令\s+\d+$/}).click();
+    await page.getByRole('button',{name:/^逼单\s+\d+$/}).click();
     await page.getByLabel('候选片段').getByText('合成切换来源').click();
     const other=source.locator('[data-source-candidate="other"]').first(); await other.waitFor();
     await page.waitForFunction(() => [...document.querySelectorAll('video')].some(v=>v.offsetWidth && v.currentSrc.includes('synthetic-b.mp4')));

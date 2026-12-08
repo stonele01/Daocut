@@ -39,7 +39,8 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     const hashA = async () => createHash('sha256').update(await readFile(join(project.path, 'assets', 'synthetic-a.mp4'))).digest('hex');
     const beforeHashA = await hashA();
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
-    const page = await browser.newPage({ viewport: { width: 1600, height: 1050 } });
+    const page = await browser.newPage({ viewport: { width: 1600, height: 1400 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     await page.route('**/live-analysis**', route => route.fulfill({ json: { transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } } }));
     step = 'open synthetic project';
     await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
@@ -101,7 +102,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     await page.waitForFunction(() => ['c0','c2','multi','c4'].every(id=>[...document.querySelectorAll(`[data-source-candidate="${id}"] img`)].some(i=>i.complete && i.naturalWidth>0)),null,{timeout:30000});
     await page.evaluate(() => {const label=document.createElement('div');label.textContent='合成测试·标签筛选';Object.assign(label.style,{position:'fixed',top:'4px',right:'8px',zIndex:'99999',background:'#fff',color:'#111',padding:'3px 8px',fontSize:'12px'});document.body.appendChild(label);});
     await page.screenshot({path:resolve('../../.tmp/source-tag-filter-verified.png')});
-    await page.getByRole('button',{name:/^全部\s+\d+$/}).click();
+    await page.getByLabel('候选片段').getByRole('button',{name:/^全部\s+\d+$/}).click();
     for (const item of [hook,selling,multi]) assert.equal(await item.locator('[data-preview-muted="true"]').count(),0,'returning to 全部 restores candidates');
     step = 'matching overlapping candidate is accessible after filter change';
     await page.getByLabel('候选片段').getByText('合成产品演示',{exact:true}).click();
@@ -110,11 +111,13 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     const overlappingHit=await page.evaluate(({x,y})=>document.elementFromPoint(x,y)?.closest('[data-source-candidate]')?.getAttribute('data-source-candidate'),overlapPoint);
     assert.equal(overlappingHit,'multi','matching hook candidate remains accessible over previously selected nonmatch');
     await page.mouse.click(overlapPoint.x,overlapPoint.y); assert.match(await multi.getAttribute('class'),/z-10/);
-    await page.getByRole('button',{name:/^全部\s+\d+$/}).click();
+    await page.getByLabel('候选片段').getByRole('button',{name:/^全部\s+\d+$/}).click();
     assert.equal(await readFile(filmPath,'utf8'),before); assert.equal(await readFile(analysisPath,'utf8'),beforeAnalysis);
     const hitFullBody = async block => block.evaluate(el=>new Promise(resolve=>{const until=performance.now()+2000;const poll=()=>{const r=el.getBoundingClientRect();const hit=[0.1,0.3,0.5,0.7,0.9].every(k=>document.elementFromPoint(r.left+r.width*k,r.top+r.height/2)?.closest('[data-block-id]')===el);if(hit||performance.now()>until)resolve(hit);else requestAnimationFrame(poll);};poll();}));
     step = 'overlap candidates can be selected via existing cards';
+    await page.getByRole('button',{name:/^痛点\s+\d+$/}).click();
     await page.getByLabel('候选片段').getByText('合成多标签',{exact:true}).click(); assert.ok(await hitFullBody(multi));
+    await page.getByLabel('候选片段').getByRole('button',{name:/^全部\s+\d+$/}).click();
     await page.getByLabel('候选片段').getByText('合成产品演示',{exact:true}).click(); assert.ok(await hitFullBody(c3));
     const clickVisible = async (block,modifiers=[]) => {
       const point=await block.evaluate(el=>{const r=el.getBoundingClientRect();for(const k of [0.5,0.8,0.2,0.95,0.05]){const x=r.left+r.width*k,y=r.top+r.height/2;if(document.elementFromPoint(x,y)?.closest('[data-block-id]')===el)return {x,y};}return null;});
@@ -162,7 +165,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     const cutRange = await bounds(cutCandidate), neighborRange = await bounds(neighbor);
     await cutCandidate.click(); await page.keyboard.press('Control+x');
     await page.waitForFunction(() => !document.querySelector('[data-timeline-scope="source"] [data-source-candidate="c2"]'));
-    assert.ok(await source.locator(`[data-source-context][data-source-start="${cutRange.start}"][data-source-end="${cutRange.end}"]`).count(),'removed range becomes gray');
+    assert.equal(await source.locator('[data-block-id]').evaluateAll((els, r) => els.some(el => Number(el.getAttribute('data-source-start')) < r.end && Number(el.getAttribute('data-source-end')) > r.start), cutRange), false, 'removed range leaves an intentional hole');
     assert.deepEqual(await bounds(neighbor),neighborRange,'removal keeps other candidates at original time');
     assert.equal(await readFile(filmPath,'utf8'),afterPaste); assert.equal(await readFile(analysisPath,'utf8'),beforeAnalysis);
     await source.getByRole('button',{name:/^撤销/}).click(); await cutCandidate.waitFor();
@@ -197,6 +200,8 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     step = 'drag adjusted gray to the main timeline';
     const dragSource = async block => {
       await block.scrollIntoViewIfNeeded();
+      await clickVisible(block);
+      await block.scrollIntoViewIfNeeded();
       const a=await block.boundingBox(), b=await main.locator('.tl-scroll').boundingBox(), c=await main.locator('[data-block-kind="video"]').first().boundingBox(); assert.ok(a&&b&&c);
       const point = await block.evaluate(el => { const r=el.getBoundingClientRect(); for (const ratio of [0.75,0.5,0.25]) { const x=r.left+r.width*ratio,y=r.top+r.height/2; if (document.elementFromPoint(x,y)?.closest('[data-block-id]')===el) return {x,y}; } return null; }); assert.ok(point,'block has an uncovered body point');
       await page.mouse.move(point.x,point.y); await page.mouse.down(); await page.mouse.move(b.x+b.width-20,c.y+c.height/2,{steps:30}); await page.waitForTimeout(300); await page.mouse.up(); await page.waitForTimeout(1400);
@@ -214,7 +219,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     const afterMutedDrop=await readFile(filmPath,'utf8');
     assert.ok(afterMutedDrop.includes(`synthetic-a.mp4#t=${sellingRange.start/1000},${sellingRange.end/1000}`),'filtered gray candidate remains draggable');
     afterDrop=afterMutedDrop;
-    await page.getByRole('button',{name:/^全部\s+\d+$/}).click();
+    await page.getByLabel('候选片段').getByRole('button',{name:/^全部\s+\d+$/}).click();
     await trim(gray,'end',-15); assert.equal(await readFile(filmPath,'utf8'),afterDrop);
     const finalRange=await bounds(gray);
     step = 'reload preserves source edits';
@@ -225,7 +230,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     await page.getByRole('button',{name:/^钩子\s+\d+$/}).click();
     assert.equal(await source.locator('[data-source-candidate="c0"]').first().getAttribute('data-source-highlighted'),'true');
     assert.equal(await source.locator('[data-source-candidate="c1"]').first().getAttribute('data-source-highlighted'),'false');
-    await page.getByRole('button',{name:/^行动指令\s+\d+$/}).click();
+    await page.getByRole('button',{name:/^逼单\s+\d+$/}).click();
     await page.getByLabel('候选片段').getByText('合成切换来源').click();
     await page.waitForFunction(() => [...document.querySelectorAll('video')].some(v=>v.currentSrc.includes('synthetic-b.mp4') && v.currentTime>=20 && v.currentTime<21.5));
     await source.locator('[data-source-candidate="other"]').waitFor();
@@ -233,7 +238,7 @@ test('source axis with isolated synthetic media', { timeout: 120000 }, async () 
     step = 'copy to an empty film';
     await writeFile(filmPath,filmHtml({stage:{w:320,h:180},tracks:[]}));
     await page.reload(); await page.getByRole('button',{name:'商品与结构'}).click();
-    await page.getByRole('button',{name:/^行动指令\s+\d+$/}).click();
+    await page.getByRole('button',{name:/^逼单\s+\d+$/}).click();
     await page.getByLabel('候选片段').getByText('合成切换来源').click();
     const bCandidate = source.locator('[data-source-candidate="other"]').first(); await bCandidate.waitFor();
     await page.waitForFunction(() => !document.querySelector('[data-timeline-scope="main"] [data-block-kind]'));

@@ -25,6 +25,7 @@ test('synthetic browser acceptance', { timeout: 90000 }, async () => {
     await api(`/api/projects/${project.id}/product-analysis`, 'PUT', { analysis });
     browser = await chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
     await page.getByRole('button', { name: '商品与结构' }).click();
     await page.getByRole('button', { name: '虚构示例甲' }).first().waitFor();
@@ -45,7 +46,7 @@ test('synthetic browser acceptance', { timeout: 90000 }, async () => {
     const existing = await readFile(filmPath, 'utf8');
     assert.match(existing, /assets\/synthetic-a\.mp4#t=1,3/);
     await page.getByLabel('候选显示范围', { exact: true }).getByRole('button', { name: '该商品全部讲解', exact: true }).click();
-    await page.getByRole('button', { name: /^行动指令\s+\d+$/ }).click();
+    await page.getByRole('button', { name: /^逼单\s+\d+$/ }).click();
     const item = panel.locator('article').filter({ hasText: '虚构样例行动指令' });
     const dock = page.locator('[data-timeline-scope="main"]');
     const magnet = dock.locator('[data-timeline-magnet]');

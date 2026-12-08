@@ -45,13 +45,24 @@ test('shared results UI configures local mappings and separates reuse, wait and 
       const request = route.request(), url = new URL(request.url());
       if (![studio.origin, studio.filmOrigin].includes(url.origin)) return route.abort();
       const reply = value => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(value) });
+      if (url.pathname.endsWith('/live-analysis') && request.method() === 'GET' && transcriptionComplete) {
+        const upstream = await route.fetch();
+        const value = await upstream.json();
+        return reply({ ...value, transcription: { ...value.transcription, status: 'complete' } });
+      }
       if (url.pathname.endsWith('/product-workflow/status')) return reply({ source, ready: false, phase: 'transcription', transcription: { status: transcriptionComplete ? 'complete' : 'idle', segments: [] }, discovery: { sourceId: 's', status: 'idle', canRetry: false, runs: [] }, ...(shared ? { shared } : {}) });
       if (url.pathname.endsWith('/product-workflow/plan')) { plans.push(Object.fromEntries(url.searchParams)); return reply({ sourceId: 's', action: url.searchParams.get('action'), identity: 'plan', source, service: { enabled: false, provider: 'synthetic', model: 'saved-mock-model', endpoint: 'local://mock' }, enabled: ['retry-required', 'local-only'].includes(planMode), cached: planMode === 'reuse', requestCount: planMode === 'retry-required' ? 1 : 0, totalRequests: 1, reusedRequests: planMode === 'reuse' ? 1 : 0, transcriptSegments: 3, cost: { estimate: 0, uncertain: false, basis: '模拟服务，无实际费用' }, retryRequired: planMode === 'retry-required', retry: planMode === 'retry-required', shared: { mode: planMode, taskKey, result: { sha256: 'b'.repeat(64), service: { provider: 'synthetic', model: 'first-shared-model', endpoint: 'local://first-mock' } }, reason: planMode === 'busy' ? '同事正在分析，请稍后复用' : undefined } }); }
       if (url.pathname.endsWith('/product-workflow/execute')) { executions.push(request.postDataJSON()); return reply({}); }
       if (url.pathname.endsWith('/product-workflow/publish-shared')) { publishes.push(request.postDataJSON()); shared = { mode: 'reuse', taskKey }; return reply({}); }
       return route.continue();
     });
-    const open = async () => { await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`); await page.getByRole('button', { name: '商品与结构', exact: true }).click(); };
+    const open = async () => {
+      await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
+      await page.getByRole('button', { name: '商品与结构', exact: true }).click();
+      const details = page.getByLabel('直播拆品设置', { exact: true });
+      if (!await details.evaluate(element => element.open)) await details.locator(':scope > summary').click();
+    };
+    const transcription = page.getByRole('region', { name: '原视频转写', exact: true });
     await open();
 
     await t.test('mapping settings persist locally without analysis', async () => {
@@ -66,20 +77,21 @@ test('shared results UI configures local mappings and separates reuse, wait and 
       assert.deepEqual(prefs.sharedAnalysis, { enabled: true, resultRoots: [{ libraryId: 'library-one', root: join(scratch, 'results-not-created') }] });
       assert.deepEqual([executions.length, publishes.length], [0, 0]);
       await open(); await page.getByLabel('素材与共享设置', { exact: true }).locator('summary').first().click(); await settings.locator('summary').click();
+      await page.waitForFunction(() => document.querySelector('details[aria-label="共享分析设置"] input[type="checkbox"]')?.checked === true);
       assert.equal(await settings.getByLabel('启用共享分析').isChecked(), true);
       assert.equal(await settings.getByLabel('共享结果目录').inputValue(), join(scratch, 'results-not-created'));
     });
     await t.test('first shared result is explicitly reused even without configured provider', async () => {
-      await page.getByRole('button', { name: '拆商品', exact: true }).click();
+      await transcription.getByRole('button', { name: /^转写 / }).click();
       const dialog = page.getByRole('dialog', { name: '确认转写' });
-      await dialog.getByText(/共享版本/).first().waitFor();
+      await dialog.getByText('复用共享结果，不请求模型。', { exact: true }).waitFor();
       await dialog.getByText('服务：synthetic · first-shared-model', { exact: true }).waitFor();
       await dialog.getByRole('button', { name: '使用共享版本', exact: true }).click();
       assert.equal(executions.length, 1); assert.equal(executions[0].plan.shared.mode, 'reuse');
     });
     await t.test('another owner in progress cannot start a duplicate request', async () => {
       planMode = 'busy';
-      await page.getByRole('button', { name: '拆商品', exact: true }).click();
+      await transcription.getByRole('button', { name: /^转写 / }).click();
       const dialog = page.getByRole('dialog', { name: '确认转写' });
       await dialog.getByText('同事正在分析，请稍后复用', { exact: true }).waitFor();
       assert.equal(await dialog.getByRole('button', { name: '等待共享结果', exact: true }).isDisabled(), true);
@@ -88,7 +100,7 @@ test('shared results UI configures local mappings and separates reuse, wait and 
     });
     await t.test('uncertain retry requires explicit checkbox and freezes acknowledged plan', async () => {
       planMode = 'retry-required';
-      await page.getByRole('button', { name: '拆商品', exact: true }).click();
+      await transcription.getByRole('button', { name: /^转写 / }).click();
       const dialog = page.getByRole('dialog', { name: '确认转写' });
       const confirm = dialog.getByRole('button', { name: '确认转写', exact: true });
       await dialog.getByLabel('已核查服务记录，确认显式重试').waitFor();
@@ -156,9 +168,9 @@ test('shared results UI configures local mappings and separates reuse, wait and 
       assert.equal(await preparation.getByRole('button', { name: /^拆商品$|继续拆商品|开始转写|重试转写|重试共享转写/ }).count(), 0);
       shared = undefined; planMode = 'local-review';
       await open();
-      await preparation.getByRole('button', { name: '拆商品', exact: true }).click();
+      await transcription.getByRole('button', { name: /^转写 / }).click();
       const dialog = page.getByRole('dialog', { name: '确认转写' });
-      await dialog.getByText(/分段音频已经处理完成/).waitFor();
+      await dialog.getByText(/分段已完成，待核对字幕接缝/).waitFor();
       assert.equal(await dialog.getByRole('button', { name: '等待接缝核对', exact: true }).isDisabled(), true);
       assert.equal(executions.length, 2);
     });
@@ -167,7 +179,7 @@ test('shared results UI configures local mappings and separates reuse, wait and 
       transcriptionComplete = true; planMode = 'local-only';
       await open();
       const preparation = page.getByRole('region', { name: '素材准备', exact: true });
-      await preparation.getByRole('button', { name: '继续拆商品', exact: true }).click();
+      await transcription.getByRole('button', { name: /^继续拆品 / }).click();
       const dialog = page.getByRole('dialog', { name: '确认拆品' });
       await dialog.getByText(/仅发送转写文字/).waitFor();
       assert.equal(await dialog.getByRole('button', { name: '确认拆品', exact: true }).isEnabled(), true);

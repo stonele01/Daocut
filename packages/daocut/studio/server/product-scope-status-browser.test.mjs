@@ -34,7 +34,9 @@ test('full manual scope submits once, running task survives selecting old parts,
     const fullStatus = () => ({ status: phase, intervalId: 'whole', productId: 'p', ...(phase !== 'idle' ? { currentRunId: 'mock-whole-run', rangeStartMs: 0, rangeEndMs: 10000 } : {}) });
     const plan = { action: 'analysis', sourceId: 's', source, scope: { sourceId: 's', productId: 'p', intervalId: 'whole', startMs: 0, endMs: 10000, lectureOnly: true }, enabled: true, cached: false, requestCount: 1, reusedRequests: 0, service: { name: 'Synthetic only', model: 'stub' }, cost: { uncertain: false } };
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
-    page = await browser.newPage({ viewport: { width: 1680, height: 1050 } }); page.setDefaultTimeout(15000); page.on('pageerror', e => errors.push(e.message));
+    page = await browser.newPage({ viewport: { width: 1680, height: 1050 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
+    page.setDefaultTimeout(15000); page.on('pageerror', e => errors.push(e.message));
     await page.route('**/*', route => { const r = route.request(), u = new URL(r.url()); if (![studio.origin, studio.filmOrigin].includes(u.origin)) return route.abort(); if (r.method() === 'POST' && /\/(live-analysis|product-workflow|turns)\//.test(u.pathname)) { unexpected.push(u.pathname); return route.abort(); } return route.continue(); });
     await page.route('**/product-workflow/shared-open', route => route.fulfill({ json: { sharedRead: null } }));
     await page.route('**/live-analysis?**', route => { reads++; const q = new URL(route.request().url()).searchParams; const selected = q.get('intervalId'); return route.fulfill({ json: { transcription: { status: 'complete', segments: [] }, analysis: selected === 'first' ? oldStatus : fullStatus(), analyses: { first: oldStatus, whole: fullStatus() } } }); });

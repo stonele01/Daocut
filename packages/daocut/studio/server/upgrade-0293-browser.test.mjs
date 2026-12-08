@@ -222,8 +222,10 @@ test('0.2.93 browser E2E: whole-live placement, zero UI overlap across viewports
           return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
         };
         const aside = document.querySelector('aside[aria-label="公共结构方案"]');
+        const leftStatus = document.querySelector('[aria-label="已有分析读取状态"]');
         const btns = [...aside.querySelectorAll('button')];
         const findBtn = text => btns.find(b => b.textContent?.trim() === text);
+        const leftWholeLive = [...(leftStatus?.querySelectorAll('button') ?? [])].find(b => b.textContent?.trim() === '整场分析');
         const spans = [...aside.querySelectorAll('span')];
         const speedSpan = spans.find(s => s.textContent?.includes('倍速'));
         const outerSummary = [...aside.querySelectorAll('summary')].find(s => s.textContent?.includes('剪映批量导出'));
@@ -234,7 +236,7 @@ test('0.2.93 browser E2E: whole-live placement, zero UI overlap across viewports
           titlebarWholeLiveCount: titlebarWholeLive.length,
           aside: box(aside),
           recompose: box(findBtn('按当前规则重拼')),
-          wholeLive: box(findBtn('整场分析')),
+          wholeLive: box(leftWholeLive),
           speedSpan: box(speedSpan),
           refreshBtn: box(findBtn('刷新读取')),
           selectAllBtn: box(findBtn('全选全部方案')),
@@ -245,10 +247,9 @@ test('0.2.93 browser E2E: whole-live placement, zero UI overlap across viewports
       });
 
       assert.equal(geometry.titlebarWholeLiveCount, 0, '整场分析 must not be in topbar');
-      assert.ok(geometry.recompose && geometry.wholeLive, '按当前规则重拼 and 整场分析 must both exist');
-      assert.ok(geometry.wholeLive.top >= geometry.recompose.bottom - 1, `整场分析 must sit below 按当前规则重拼 at ${vp.width}x${vp.height}`);
+      assert.ok(geometry.recompose, '按当前规则重拼 must exist');
+      assert.equal(geometry.wholeLive, null, '整场分析 stays hidden once analysis already exists');
       assert.ok(!rectsOverlap(geometry.speedSpan, geometry.refreshBtn), `1.3x label and 刷新读取 must not overlap at ${vp.width}x${vp.height}`);
-      assert.ok(!rectsOverlap(geometry.wholeLive, geometry.speedSpan), `整场分析 and speed row must not overlap at ${vp.width}x${vp.height}`);
       assert.ok(!rectsOverlap(geometry.speedSpan, geometry.selectAllBtn), `speed row and 全选全部方案 must not overlap at ${vp.width}x${vp.height}`);
       assert.ok(!rectsOverlap(geometry.outerSummary, geometry.innerSummary), `展开批次导出 summary and batch summary must not overlap at ${vp.width}x${vp.height}`);
       assert.ok(!rectsOverlap(geometry.innerSummary, geometry.progress), `batch summary and progress bar must not overlap at ${vp.width}x${vp.height}`);

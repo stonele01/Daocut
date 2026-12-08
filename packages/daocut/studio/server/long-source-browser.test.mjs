@@ -39,6 +39,7 @@ test('four-hour source focuses lectures in absolute time with bounded visible wo
     const beforeFilm = await readFile(filmPath), beforeAnalysis = await readFile(analysisPath);
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     page.setDefaultTimeout(20000);
     const local = new Set([studio.origin, studio.filmOrigin]);
     await page.route('**/*', route => local.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
@@ -68,6 +69,7 @@ test('four-hour source focuses lectures in absolute time with bounded visible wo
     report.coldOpenMs = Math.round(performance.now() - cold);
     report.focusedMarkerCount = await axis.locator('[data-source-product-range]').count();
     assert.ok(report.focusedMarkerCount < 6);
+    await page.getByLabel('候选显示范围', { exact: true }).getByRole('button', { name: '当前段', exact: true }).click();
     assert.ok(await page.getByLabel('候选片段', { exact: true }).getByText('30 / 30', { exact: true }).isVisible());
     step = 'full source overview and far-end return';
     await axis.getByRole('button', { name: '查看全场原片' }).click();
@@ -80,7 +82,8 @@ test('four-hour source focuses lectures in absolute time with bounded visible wo
     await page.waitForFunction(() => [...document.querySelectorAll('video')].some(video => video.currentSrc.includes('four-hours.mp4') && Math.abs(video.currentTime - 14100) < 2));
     report.farEndFocusMs = Math.round(performance.now() - jump);
     assert.ok(await axis.locator('[data-source-product-range]').count() < 6);
-    assert.ok(await page.getByLabel('结构候选列表', { exact: true }).getByText('r47 合成结构 0', { exact: true }).isVisible());
+    await page.getByLabel('候选显示范围', { exact: true }).getByRole('button', { name: '当前段', exact: true }).click();
+    await page.getByLabel('结构候选列表', { exact: true }).getByText('r47 合成结构 0', { exact: true }).waitFor();
     step = 'full source and current lecture controls preserve absolute time';
     await axis.getByRole('button', { name: '查看全场原片' }).click();
     await axis.getByRole('button', { name: '聚焦当前商品段' }).click();

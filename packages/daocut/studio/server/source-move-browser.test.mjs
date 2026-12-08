@@ -47,6 +47,7 @@ test('media-panel rename keeps selected product and personal take usable without
       if (request.method() === 'POST' && /\/(?:live-analysis|product-discovery|product-preparation|transcribe)(?:[/?]|$)/.test(url.pathname)) calls++;
       return route.continue();
     });
+    await context.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     page = await context.newPage(); page.setDefaultTimeout(12000);
     const open = async () => { await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`); await page.getByRole('button', { name: '商品与结构', exact: true }).click(); };
     const adjusted = () => page.locator('[data-timeline-scope="source"] [data-source-candidate="c"][data-source-start="3000"][data-source-end="5000"]');

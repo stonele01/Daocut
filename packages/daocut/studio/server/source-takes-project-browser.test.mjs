@@ -61,6 +61,7 @@ test('personal source takes survive a fresh browser, server restart and new anal
         return route.continue();
       });
       page = await context.newPage();
+      await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
       await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
       await page.getByRole('button', { name: '商品与结构', exact: true }).click();
       await page.locator('[data-source-candidate="trim"]').first().waitFor();
@@ -344,6 +345,7 @@ test('legacy browser takes migrate once into the project and never overwrite an 
     });
     await context.addInitScript(({ key, value }) => { if (!localStorage.getItem(key)) localStorage.setItem(key, value); }, { key: storageKey, value: JSON.stringify({ signature, film: legacyFilm }) });
     page = await context.newPage();
+      await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     step = 'load compatible browser takes and save them into the project';
     await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
     await page.getByRole('button', { name: '商品与结构', exact: true }).click();

@@ -28,7 +28,7 @@ test('batch UI exports only explicit checked plans and flushes private saves bef
   const pageErrors = [], forbidden = [], batchRequests = [], batchReads = [], revealedBatches = [], drafts = new Map();
   const batches = [];
   try {
-    studio = await startStudio({ port: 0, editorDir: resolve(process.env.DAOCUT_STRUCTURE_UI ?? join(base, '../ui')), openBrowser() {},
+    studio = await startStudio({ port: 0, ...(process.env.DAOCUT_STRUCTURE_UI ? { editorDir: resolve(process.env.DAOCUT_STRUCTURE_UI) } : {}), openBrowser() {},
       authorizeTask() { forbidden.push('server-authorize'); throw Error('No external tasks in isolated UI acceptance'); } });
     const api = async (path, method = 'GET', body) => {
       const response = await fetch(`${studio.origin}${path}`, { method, headers: { 'x-studio-key': studio.key,

@@ -13,7 +13,7 @@ test('source edits render correct synthetic MP4', { timeout: 240000 }, async () 
   const scratch = await mkdtemp(join(base, 'source-axis-verified-'));
   const oldEnv = Object.fromEntries(['DAOCUT_STUDIO_HOME', 'DAOCUT_LIBRARY', 'DAOCUT_TRASH_DIR', 'DAOCUT_EXPORTS', 'PLAYWRIGHT_BROWSERS_PATH', 'TEMP', 'TMP'].map(k => [k, process.env[k]]));
   process.env.DAOCUT_STUDIO_HOME = join(scratch, 'home'); process.env.DAOCUT_LIBRARY = join(scratch, 'library'); process.env.DAOCUT_TRASH_DIR = join(scratch, 'trash');
-  process.env.DAOCUT_EXPORTS = join(scratch, 'exports'); process.env.PLAYWRIGHT_BROWSERS_PATH = 'D:/Daocut/App/resources/runtime/ms-playwright'; process.env.TEMP = join(scratch,'temp'); process.env.TMP = process.env.TEMP;
+  process.env.DAOCUT_EXPORTS = join(scratch, 'exports'); process.env.TEMP = join(scratch,'temp'); process.env.TMP = process.env.TEMP;
   await mkdir(process.env.DAOCUT_TRASH_DIR); await mkdir(process.env.DAOCUT_EXPORTS); await mkdir(process.env.TEMP);
   let studio, browser, step = 'setup';
   try {
@@ -44,6 +44,7 @@ test('source edits render correct synthetic MP4', { timeout: 240000 }, async () 
     const beforeHashA = await hashA();
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1050 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     await page.route('**/live-analysis**', route => route.fulfill({ json: { transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } } }));
     step = 'open synthetic project';
     await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
@@ -54,11 +55,11 @@ test('source edits render correct synthetic MP4', { timeout: 240000 }, async () 
     const main = page.locator('[data-timeline-scope="main"]');
     step='add B candidate through the source axis';
     await page.getByLabel('候选显示范围', { exact: true }).getByRole('button', { name: '该商品全部讲解', exact: true }).click();
-    await page.getByRole('button',{name:/^行动指令\s+\d+$/}).click();
+    await page.getByRole('button',{name:/^逼单\s+\d+$/}).click();
     await page.getByLabel('候选片段').getByText('合成切换来源').click();
     const bCandidate=source.locator('[data-source-candidate="other"]').first(); await bCandidate.waitFor();
     const dragToTimeline=async block=>{
-      await block.scrollIntoViewIfNeeded(); const a=await block.boundingBox(), scroll=await main.locator('.tl-scroll').boundingBox(), last=await main.locator('[data-block-kind="video"]').last().boundingBox(); assert.ok(a&&scroll&&last);
+      await block.evaluate(el => el.scrollIntoView({ inline: 'center', block: 'nearest' })); await page.waitForTimeout(100); const a=await block.boundingBox(), scroll=await main.locator('.tl-scroll').boundingBox(), last=await main.locator('[data-block-kind="video"]').last().boundingBox(); assert.ok(a&&scroll&&last);
       const x=Math.min(scroll.x+scroll.width-20,last.x+last.width+80);
       await page.mouse.move(a.x+a.width/2,a.y+a.height/2); await page.mouse.down(); await page.mouse.move(x,last.y+last.height/2,{steps:30}); await page.waitForTimeout(300); await page.mouse.up();
       await page.waitForTimeout(1500);

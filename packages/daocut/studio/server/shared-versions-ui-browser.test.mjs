@@ -51,7 +51,12 @@ test('shared version UI only notifies, adopts explicitly, and separates new anal
       if (url.pathname.endsWith('/product-workflow/execute')) { executed.push(request.postDataJSON()); return reply({}); }
       return route.continue();
     });
-    const open = async () => { await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`); await page.getByRole('button', { name: '商品与结构', exact: true }).click(); };
+    const open = async () => {
+      await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
+      await page.getByRole('button', { name: '商品与结构', exact: true }).click();
+      const details = page.getByLabel('直播拆品设置', { exact: true });
+      if (await details.count() && (await details.getAttribute('open')) === null) await details.locator('> summary').click();
+    };
     await open(); const versions = page.getByLabel('共享分析版本', { exact: true });
     await t.test('opening and checking a newer version leave current results unchanged', async () => {
       await versions.getByText('当前 V1', { exact: true }).waitFor();

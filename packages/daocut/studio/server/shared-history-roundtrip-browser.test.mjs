@@ -34,7 +34,7 @@ test('embedded Studio shows all 40 historical candidates on the left after impor
   const rejectProvider = async () => { requests++; throw Error('No real model or ASR permitted'); };
   try {
     studio = await startStudio({ port: 0, openBrowser() {}, requireAnalysisPlan: true,
-      editorDir: process.env.DAOCUT_TEST_EDITOR_DIR || join(base, 'studio-dist'),
+      ...(process.env.DAOCUT_TEST_EDITOR_DIR ? { editorDir: resolve(process.env.DAOCUT_TEST_EDITOR_DIR) } : {}),
       liveAnalysis: { modelClient: rejectProvider, transcriber: rejectProvider }, productDiscovery: { modelClient: rejectProvider },
       sharedAnalysis: { coordinate, settings: () => ({ enabled: true, resultRoots: [{ libraryId: 'isolated', root: join(scratch, 'shared-results') }] }),
         readManifest: async () => ({ items: { [assetPath]: { libraryId: 'isolated', relativePath: 'same-live.mp4' } } }) } });
@@ -85,6 +85,7 @@ test('embedded Studio shows all 40 historical candidates on the left after impor
         return route.continue();
       });
       page = await context.newPage(); page.setDefaultTimeout(10000);
+      await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
       page.on('pageerror', error => pageErrors.push(error.message));
       await page.goto(`${studio.origin}/projects/${b.id}?key=${studio.key}`);
       await page.locator('[data-product-card="b-product"]').waitFor();

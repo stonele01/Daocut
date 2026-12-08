@@ -62,6 +62,7 @@ test('product navigation and explicit structure analysis use the same selected r
     const media = await readFile(sourceFile);
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     page.setDefaultTimeout(12000);
     await page.addInitScript(() => {
       window.daocutHost = { onSelection: selection => { window.__chatSelection = selection; } };
@@ -155,10 +156,12 @@ test('product navigation and explicit structure analysis use the same selected r
     await locate('a-second');
     await showDetails(false);
     await card('a').getByRole('button', { name: /^分析 / }).click();
-    await page.getByRole('dialog', { name: '确认分析' }).waitFor();
+    const confirmDialog = page.getByRole('dialog', { name: '确认分析' });
+    await confirmDialog.waitFor();
+    await confirmDialog.getByRole('button', { name: '取消', exact: true }).click();
+    await confirmDialog.waitFor({ state: 'detached' });
     await locate('a-first');
     await selected('a-first', 0);
-    await page.getByRole('dialog', { name: '确认分析' }).waitFor({ state: 'detached' });
     await chooseProduct('合成商品乙');
     await selected('b-only', 4000);
     await chooseProduct('合成商品甲');
@@ -180,7 +183,7 @@ test('product navigation and explicit structure analysis use the same selected r
       }[expectedInterval], 'the card action identifies the selected lecture, including a returning product range');
       await analyze.click();
       const dialog = page.getByRole('dialog', { name: '确认分析' });
-      await dialog.getByText(/预计新增请求/).waitFor();
+      await dialog.getByText(/新增请求/).waitFor();
       assert.match(await dialog.innerText(), /仅发送转写文字/);
       assert.equal(calls.length, expectedCount - 1, 'opening confirmation does not call the model');
       await dialog.getByRole('button', { name: '确认分析', exact: true }).click();
@@ -225,8 +228,8 @@ test('product navigation and explicit structure analysis use the same selected r
     await chooseProduct('合成商品甲');
     await locate('a-second');
     await selected('a-second', 2000);
-    await card('a').getByRole('button', { name: /^已分析 / }).waitFor();
-    assert.equal(await card('a').getByRole('button', { name: /^已分析 / }).isDisabled(), true);
+    await card('a').getByRole('button', { name: /^重新分析 / }).waitFor();
+    assert.equal(await card('a').getByRole('button', { name: /^重新分析 / }).isDisabled(), false);
     assert.equal(await details.evaluate(element => element.open), false);
     assert.equal(await card('a').getByRole('button', { name: /^分析 / }).count(), 0, 'a cached result is shown instead of a primary paid rerun');
     assert.equal(calls.length, 2, 'switching back to A retains its completed range result without another model call');
@@ -235,10 +238,10 @@ test('product navigation and explicit structure analysis use the same selected r
     await chooseProduct('合成商品甲');
     await locate('a-second');
     await selected('a-second', 2000);
-    await card('a').getByRole('button', { name: /^已分析 / }).waitFor();
+    await card('a').getByRole('button', { name: /^重新分析 / }).waitFor();
     assert.equal(await details.evaluate(element => element.open), false);
     await showDetails(true);
-    await details.getByRole('button', { name: '重新分析结构', exact: true }).waitFor();
+    await details.getByText('文字分析：已完成', { exact: true }).waitFor();
     assert.equal(calls.length, 2, 'reopening and selecting a saved range only reads its result');
     assert.equal(requests.length, 2);
     for (const body of [

@@ -65,6 +65,7 @@ async function fixture(run, { accelerated = false, openDraft = true } = {}) {
     before = await snapshot(parent.path);
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, args: ['--autoplay-policy=no-user-gesture-required'] });
     page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     page.setDefaultTimeout(8000);
     page.on('pageerror', error => pageErrors.push(error.message));
     await page.route('**/*', route => {
@@ -107,7 +108,7 @@ async function fixture(run, { accelerated = false, openDraft = true } = {}) {
     }
     const preview = async () => {
       await card.getByRole('button', { name: '预览方案 1', exact: true }).click();
-      await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'); return video?.readyState >= 2 && !video.seeking; });
+      await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'); return video?.readyState >= 2 && !video.seeking; });
     };
     await run({ page, api, parent, draft, drafts, scratch, preview, plan });
     assert.deepEqual(pageErrors, [], 'no uncaught UI errors');
@@ -201,13 +202,13 @@ test('Space in public preview controls its own video without advancing the hidde
   const before = await mainRuler(page).getAttribute('aria-valuenow');
   // A noninteractive video receives the click, so this exercises the preview's
   // keyboard ownership rather than a button's native Space activation.
-  await page.locator('[data-structure-preview] video').click();
+  await page.locator('[data-structure-preview] video[aria-hidden="false"]').click();
   await page.keyboard.press('Space');
-  try { await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'); return video && !video.paused && video.currentTime > 0.15; }, null, { timeout: 2500 }); }
-  catch { assert.equal(await page.locator('[data-structure-preview] video').evaluate(video => !video.paused), true, 'Space in plan preview must play the visible plan video'); }
+  try { await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'); return video && !video.paused && video.currentTime > 0.15; }, null, { timeout: 2500 }); }
+  catch { assert.equal(await page.locator('[data-structure-preview] video[aria-hidden="false"]').evaluate(video => !video.paused), true, 'Space in plan preview must play the visible plan video'); }
   assert.equal(await mainRuler(page).getAttribute('aria-valuenow'), before, 'public preview must not advance the hidden private-film clock');
   await page.keyboard.press('Space');
-  await page.waitForFunction(() => document.querySelector('[data-structure-preview] video')?.paused);
+  await page.waitForFunction(() => document.querySelector('[data-structure-preview] video[aria-hidden="false"]')?.paused);
 }));
 
 test('Space retains native activation for focused close buttons and plan checkboxes', { timeout: 60000 }, async () => fixture(async ({ page, preview }) => {
@@ -227,7 +228,7 @@ test('Space retains native activation for focused close buttons and plan checkbo
   await selection.focus();
   await page.keyboard.press('Space');
   if (!await selection.isChecked()) failures.push('Space on the focused plan checkbox must select the plan');
-  if (!await page.locator('[data-structure-preview] video').evaluate(video => video.paused)) failures.push('Space on a checkbox must not start the plan video');
+  if (!await page.locator('[data-structure-preview] video[aria-hidden="false"]').evaluate(video => video.paused)) failures.push('Space on a checkbox must not start the plan video');
   assert.deepEqual(failures, [], 'preview shortcuts must preserve native keyboard activation of other controls');
 }));
 
@@ -239,15 +240,15 @@ test('structure blocks and full quotes seek their own original segment without e
   const card = page.locator('[data-structure-plan="focus-plan"]');
   const block = (number, role) => card.getByRole('button', { name: `预览方案 1 第 ${number} 段 ${role}`, exact: true });
   const assertPosition = async (originalSeconds, planMs, reason) => {
-    await page.locator('[data-structure-preview] video').waitFor();
+    await page.locator('[data-structure-preview] video[aria-hidden="false"]').waitFor();
     try {
       await page.waitForFunction(({ originalSeconds, planMs }) => {
-        const video = document.querySelector('[data-structure-preview] video');
+        const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]');
         const position = document.querySelector('input[aria-label="方案播放位置"]');
         return video?.readyState >= 2 && !video.seeking && video.paused && Math.abs(video.currentTime - originalSeconds) < 0.08 && Number(position?.value) === planMs;
       }, { originalSeconds, planMs }, { timeout: 2500 });
     } catch {
-      const actual = await page.locator('[data-structure-preview] video').evaluate(video => ({ originalSeconds: video.currentTime, paused: video.paused }));
+      const actual = await page.locator('[data-structure-preview] video[aria-hidden="false"]').evaluate(video => ({ originalSeconds: video.currentTime, paused: video.paused }));
       assert.ok(actual.paused && Math.abs(actual.originalSeconds - originalSeconds) < 0.08, `${reason}; expected original ${originalSeconds}s paused, got ${JSON.stringify(actual)}`);
       assert.equal(await page.getByRole('slider', { name: '方案播放位置', exact: true }).inputValue(), String(planMs), `${reason}; plan-relative clock must match the selected segment`);
     }
@@ -269,7 +270,7 @@ test('structure blocks and full quotes seek their own original segment without e
     await core.click();
     await assertPosition(4, 2000, 'returning to the selling point must seek again');
     await page.getByRole('button', { name: '播放方案', exact: true }).click();
-    await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'); return video && !video.paused && video.currentTime > 4.15; });
+    await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'); return video && !video.paused && video.currentTime > 4.15; });
     await core.click();
     await assertPosition(4, 2000, 'repeated clicks on the current segment must reset it and pause');
 
@@ -287,28 +288,28 @@ test('structure blocks and full quotes seek their own original segment without e
 test('1.3x subclip preview keeps source boundaries, sequence clock and repeated card seeks aligned', { timeout: 60000 }, async () => fixture(async ({ page, preview }) => {
   const card = page.locator('[data-structure-plan="focus-plan"]');
   await preview();
-  const video = page.locator('[data-structure-preview] video');
+  const video = page.locator('[data-structure-preview] video[aria-hidden="false"]');
   assert.equal(await video.evaluate(element => element.playbackRate), 1.3, 'v2 preview must play at the declared 1.3x speed');
-  await card.getByText('1.3 倍速', { exact: true }).waitFor();
+  await page.getByText('1.3 倍速 · 30～40 秒', { exact: true }).waitFor();
   await page.getByText('方案预览 · 1.3 倍速 · 不改变下方草稿', { exact: true }).waitFor();
   assert.equal(await video.evaluate(element => element.currentTime), 0.4, 'preview uses the actual ASR subclip start, not its parent candidate start');
   const core = card.getByRole('button', { name: '预览方案 1 第 2 段 卖点', exact: true });
   await core.click();
-  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'), position = document.querySelector('[aria-label="方案播放位置"]'); return video?.paused && !video.seeking && Math.abs(video.currentTime - 4.3) < 0.01 && Math.abs(Number(position?.value) - 1000) < 0.1; });
+  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'), position = document.querySelector('[aria-label="方案播放位置"]'); return video?.paused && !video.seeking && Math.abs(video.currentTime - 4.3) < 0.01 && Math.abs(Number(position?.value) - 1000) < 0.1; });
   await page.getByRole('slider', { name: '方案播放位置', exact: true }).fill('1500');
-  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'); return video && !video.seeking && Math.abs(video.currentTime - 4.95) < 0.01; });
+  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'); return video && !video.seeking && Math.abs(video.currentTime - 4.95) < 0.01; });
   await page.getByRole('button', { name: '播放方案', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('[data-structure-preview] video')?.currentTime > 5.1);
+  await page.waitForFunction(() => document.querySelector('[data-structure-preview] video[aria-hidden="false"]')?.currentTime > 5.1);
   await core.click();
-  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'); return video?.paused && !video.seeking && Math.abs(video.currentTime - 4.3) < 0.01 && video.playbackRate === 1.3; });
+  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'); return video?.paused && !video.seeking && Math.abs(video.currentTime - 4.3) < 0.01 && video.playbackRate === 1.3; });
   await card.locator('summary').filter({ hasText: '完整原话与来源' }).click();
   await card.getByRole('button', { name: '预览原话 1 第 3 段', exact: true }).click();
-  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'), position = document.querySelector('[aria-label="方案播放位置"]'); return video?.paused && !video.seeking && Math.abs(video.currentTime - 8.3) < 0.01 && Number(position?.value) === 3000; });
+  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'), position = document.querySelector('[aria-label="方案播放位置"]'); return video?.paused && !video.seeking && Math.abs(video.currentTime - 8.3) < 0.01 && Number(position?.value) === 3000; });
   await page.getByRole('button', { name: '播放方案', exact: true }).click();
-  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'), position = document.querySelector('[aria-label="方案播放位置"]'); return video?.paused && Number(position?.value) === 4000 && video.currentTime >= 9.58 && video.currentTime < 9.8; });
+  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'), position = document.querySelector('[aria-label="方案播放位置"]'); return video?.paused && Number(position?.value) === 4000 && video.currentTime >= 9.58 && video.currentTime < 9.8; });
   await card.getByRole('button', { name: '预览方案 1 第 1 段 钩子', exact: true }).click();
   await page.getByRole('button', { name: '播放方案', exact: true }).click();
-  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video'), position = document.querySelector('[aria-label="方案播放位置"]'); return video && !video.paused && video.currentTime >= 4.3 && video.currentTime < 6.9 && Number(position?.value) >= 1000 && Number(position?.value) < 3000 && video.playbackRate === 1.3; });
+  await page.waitForFunction(() => { const video = document.querySelector('[data-structure-preview] video[aria-hidden="false"]'), position = document.querySelector('[aria-label="方案播放位置"]'); return video && !video.paused && video.currentTime >= 4.3 && video.currentTime < 6.9 && Number(position?.value) >= 1000 && Number(position?.value) < 3000 && video.playbackRate === 1.3; });
   await page.getByRole('button', { name: '暂停方案', exact: true }).click();
 }, { accelerated: true, openDraft: false }));
 
@@ -324,7 +325,7 @@ test('1.3x private subclip edits, captions and settings survive switching drafts
   const savedFiles = () => Promise.all(['film.html', 'assets/synthetic-red.vtt', '.film/settings.json', '.film/subtitles.json'].map(path => readFile(join(draft.root, path), 'utf8')));
   const savedA = await savedFiles();
   await preview();
-  assert.equal(await page.locator('[data-structure-preview] video').evaluate(video => video.currentTime), 0.4, 'public preview remains the original selected subclip despite private trimming');
+  assert.equal(await page.locator('[data-structure-preview] video[aria-hidden="false"]').evaluate(video => video.currentTime), 0.4, 'public preview remains the original selected subclip despite private trimming');
   await page.locator('[data-structure-plan="focus-alternative"]').getByRole('button', { name: '编辑副本', exact: true }).click();
   await page.waitForFunction(id => document.querySelector('[data-active-structure-draft]')?.getAttribute('data-active-structure-draft') !== id, draft.project.id);
   const second = drafts.get('focus-alternative'); assert.ok(second);

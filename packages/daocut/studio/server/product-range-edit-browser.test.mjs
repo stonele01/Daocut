@@ -22,7 +22,12 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     { startMs: 7100, endMs: 8200, text: '甲商品小白管又回来了' }, { startMs: 8300, endMs: 9800, text: '继续说甲商品' },
     { startMs: 10100, endMs: 11200, text: '顺便提及丙，稍后再讲' },
   ];
-  const options = { port: 0, openBrowser: () => {}, liveAnalysis: {
+  const options = { port: 0, openBrowser: () => {},
+    analysisServices: async () => ({
+      transcription: { enabled: true, provider: 'synthetic', name: '合成转写', endpoint: 'local://mock/asr', model: 'synthetic-asr' },
+      text: { enabled: true, provider: 'synthetic', name: '合成文字', endpoint: 'local://mock/text', model: 'synthetic-text' },
+    }),
+    liveAnalysis: {
     readTranscript: async () => ({ cues }), modelIdentity: 'isolated-structure-v1',
     modelClient: async ({ input }) => { structureCalls++; const data = JSON.parse(input); return { candidates: [{ firstCue: 0, lastCue: data.cues.length - 1, tags: ['卖点'], details: { subtypes: [], reason: '合成结构', evidence: ['ASR'], context: '', repetition: '', review: [] } }], issues: [] }; },
   }, productDiscovery: {
@@ -51,6 +56,7 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     const open = async () => {
       browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
       page = await browser.newPage({ viewport: { width: 1600, height: 1100 } }); page.setDefaultTimeout(15000);
+      await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
       page.on('response', response => { if (response.status() >= 400) { const url = new URL(response.url()); console.log('local response', { status: response.status(), path: url.pathname, what: url.searchParams.get('what'), ms: url.searchParams.get('ms') }); } });
       // Studio serves project media from a second ephemeral local HTTP port.
       await page.route('**/*', route => ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
@@ -85,7 +91,7 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     const discovery = await openDiscovery();
     await discovery.getByRole('button', { name: '识别多商品', exact: true }).click();
     assert.equal(discoveryCalls, 0);
-    await page.getByRole('dialog', { name: '确认文字拆品' }).getByRole('button', { name: '确认文字请求' }).click();
+    await page.getByRole('dialog', { name: '确认拆品' }).getByRole('button', { name: '确认拆品' }).click();
     await page.getByLabel('拆品建议差异').waitFor();
     assert.equal(discoveryCalls, 1);
     assert.deepEqual(await read(), beforeDiscovery, 'a completed proposal must not overwrite an existing manual name');
@@ -124,11 +130,12 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     await page.getByLabel('候选显示范围', { exact: true }).getByRole('button', { name: '该商品全部讲解', exact: true }).click();
     await settings.locator('summary').first().click();
     await page.getByLabel('文字分析范围', { exact: true }).selectOption(a1.id);
-    await page.getByRole('button', { name: '重新分析结构', exact: true }).waitFor();
+    await settings.getByText('文字分析：已完成', { exact: true }).waitFor();
     assert.equal(structureCalls, 3, 'selecting a cached range reads without posting or invoking a model');
     await page.getByRole('button', { name: '编辑商品名称：甲商品', exact: true }).click();
     await page.getByLabel('商品名称', { exact: true }).fill('甲商品手动名');
     await saved(() => page.getByLabel('商品名称', { exact: true }).press('Enter'));
+    await page.getByRole('button', { name: '编辑商品名称：甲商品手动名', exact: true }).waitFor();
     await openCorrections('甲商品手动名');
     await page.locator(`[data-product-interval="${a2.id}"]`).getByRole('button', { name: `调整范围 ${a2.id}` }).click();
     await page.getByLabel('讲解起点', { exact: true }).fill('00:07.200'); await page.getByLabel('讲解终点', { exact: true }).fill('00:09.600');
@@ -164,8 +171,8 @@ test('multi-product proposals, independent cached ranges, manual corrections and
     await saved(() => page.getByRole('button', { name: '保存范围', exact: true }).click());
     const beforeRerun = await read();
     const rerun = await openDiscovery(); await rerun.getByRole('button', { name: '重新识别商品', exact: true }).click();
-    const rerunResponse = page.waitForResponse(r => r.url().endsWith('/product-discovery/discover') && r.request().method() === 'POST');
-    await page.getByRole('dialog', { name: '确认文字拆品' }).getByRole('button', { name: '确认文字请求' }).click();
+    const rerunResponse = page.waitForResponse(r => r.url().endsWith('/product-workflow/execute') && r.request().method() === 'POST');
+    await page.getByRole('dialog', { name: '确认拆品' }).getByRole('button', { name: '确认拆品' }).click();
     assert.equal((await rerunResponse).status(), 200);
     for (let n = 0; n < 300; n++) { const result = await api(`/api/projects/${project.id}/product-discovery?sourceId=s`); if (discoveryCalls === 2 && result.status === 'complete') break; await new Promise(r => setTimeout(r, 10)); }
     await page.getByLabel('拆品建议差异').waitFor();

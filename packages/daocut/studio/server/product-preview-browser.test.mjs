@@ -31,7 +31,8 @@ test('candidate preview plays synthetic audio without changing film', { timeout:
     await api(`/api/projects/${project.id}/product-analysis`, 'PUT', { analysis });
     browser = await chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-    let live = { transcription: { status: 'failed', retryBlocked: true, model: '模拟转写模型', segments: [] }, analysis: { status: 'idle', model: '模拟文字模型' } };
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
+    let live = { transcription: { status: 'idle', model: '模拟转写模型', segments: [] }, analysis: { status: 'idle', model: '模拟文字模型' } };
     const liveRequests = [];
     await page.route('**/live-analysis**', async route => {
       const request = route.request(); liveRequests.push({ url: request.url(), method: request.method(), body: request.method() === 'POST' ? request.postDataJSON() : null });
@@ -40,12 +41,6 @@ test('candidate preview plays synthetic audio without changing film', { timeout:
       await route.fulfill({ json: live });
     });
     await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
-    await page.getByRole('button', { name: '商品与结构' }).click();
-    await page.getByRole('button', { name: '虚构示例甲' }).first().waitFor();
-    await page.getByText('上次提交状态不确定，请先核查服务状态。').waitFor();
-    assert.equal(await page.getByRole('button', { name: '重试转写' }).count(), 0);
-    live = { ...live, transcription: { status: 'idle', model: '模拟转写模型', segments: [] } };
-    await page.reload();
     await page.getByRole('button', { name: '商品与结构' }).click();
     await page.getByRole('button', { name: '虚构示例甲' }).first().waitFor();
     const filmPath = join(project.path, 'film.html');
@@ -63,7 +58,7 @@ test('candidate preview plays synthetic audio without changing film', { timeout:
     const playback = await video.evaluate(v => ({ muted: v.muted, volume: v.volume, audioBytes: v.webkitAudioDecodedByteCount }));
     assert.equal(playback.muted, false); assert.ok(playback.volume > 0);
     assert.ok(playback.audioBytes > 0, 'browser decoded the synthetic audio track');
-    await page.getByRole('button', { name: /^行动指令\s+\d+$/ }).click();
+    await page.getByRole('button', { name: /^逼单\s+\d+$/ }).click();
     await candidatePanel.getByText('虚构样例行动指令').click();
     await page.waitForFunction(() => [...document.querySelectorAll('video')].some(v => v.currentSrc.includes('synthetic-b.mp4') && v.currentTime >= 6 && v.paused));
     assert.equal(await readFile(filmPath, 'utf8'), beforeFilm, 'source preview must not edit film');

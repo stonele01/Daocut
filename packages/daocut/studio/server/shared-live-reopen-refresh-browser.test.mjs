@@ -18,7 +18,7 @@ test('reopening the current empty project refreshes imported results without a r
   process.env.DAOCUT_NO_UPDATE_CHECK = '1';
   let studio, browser;
   try {
-    studio = await startStudio({ port: 0, editorDir: resolve(process.env.DAOCUT_TEST_EDITOR_DIR), openBrowser: () => {} });
+    studio = await startStudio({ port: 0, ...(process.env.DAOCUT_TEST_EDITOR_DIR ? { editorDir: resolve(process.env.DAOCUT_TEST_EDITOR_DIR) } : {}), openBrowser: () => {} });
     const api = async (path, method = 'GET', body) => {
       const response = await fetch(`${studio.origin}/api/${path}`, { method, headers: { 'x-studio-key': studio.key, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
       const result = await response.json(); assert.equal(response.status, 200, JSON.stringify(result)); return result;
@@ -36,6 +36,7 @@ test('reopening the current empty project refreshes imported results without a r
     const folder = join(scratch, 'synthetic-live'), folderCalls = [], projectCalls = [], forbidden = [], errors = [];
     browser = await chromium.launch({ executablePath: process.env.DAOCUT_TEST_BROWSER || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1500, height: 1050 } }); page.setDefaultTimeout(8000);
+    await page.addInitScript(() => localStorage.setItem('daocut.candidatesPanelOpen', '1'));
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url());

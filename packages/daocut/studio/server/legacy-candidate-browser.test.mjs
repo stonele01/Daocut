@@ -61,6 +61,7 @@ test('13 saved legacy AI candidates remain editable without inventing a current 
       });
       page = await context.newPage(); page.setDefaultTimeout(15000);
       await page.addInitScript(() => {
+        localStorage.setItem('daocut.candidatesPanelOpen', '1');
         window.__legacyDragEvents = [];
         for (const type of ['dragstart', 'drop', 'dragend']) document.addEventListener(type, event => {
           setTimeout(() => window.__legacyDragEvents.push({ type, target: event.target?.outerHTML?.slice(0, 300), types: [...(event.dataTransfer?.types ?? [])], prevented: event.defaultPrevented, x: event.clientX, y: event.clientY }), 0);

@@ -28,7 +28,7 @@ test('existing result sharing previews a zero-request publication and keeps hist
   const forbiddenProvider = async () => { providerCalls++; throw Error('Provider execution is forbidden by this test'); };
   try {
     studio = await startStudio({ port: 0, openBrowser() {}, requireAnalysisPlan: true,
-      editorDir: process.env.DAOCUT_TEST_EDITOR_DIR || resolve(base, 'studio-dist'),
+      ...(process.env.DAOCUT_TEST_EDITOR_DIR ? { editorDir: resolve(process.env.DAOCUT_TEST_EDITOR_DIR) } : {}),
       liveAnalysis: { modelClient: forbiddenProvider, transcriber: forbiddenProvider }, productDiscovery: { modelClient: forbiddenProvider } });
     const api = async (path, method = 'GET', body) => {
       const response = await fetch(`${studio.origin}/api/${path}`, { method, headers: { 'x-studio-key': studio.key, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
