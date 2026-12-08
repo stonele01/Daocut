@@ -6,11 +6,10 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：本地分支 `feat/whole-live-pipeline-0.2.91` 领先 `origin`，**尚未推送到远端**。
-- **待拍板 / 未验证项**：
-  1. 是否将当前本地分支提交与 `v0.2.107` 推送到 GitHub 远端 / 合入 `main`；
-  2. 开源公开审计 [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 因全仓中文文档与注释报数千行 `cjk` 告警，阶段 E 需拍板保留还是调整定位；
-  3. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**。
+- **Git 与工作区状态**：已推送到 `origin`：`feat/whole-live-pipeline-0.2.91`、`main` 与标签 `v0.2.107` 均已同步（先合入 `origin/main` 的 PR #13 空合并记录 `f7047b8`，确认代码零差异，再快进至 `be3a85e` 并继续同步本交接提交）。
+- **审计与未验证项**：
+  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 已改为默认不查中文（传 `--cjk` 才启用），保留个人路径、越界路径、工作区依赖与密钥检查（`--no-secrets` 已 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
+  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**。
 - **架构门禁与测试债**：本地已启用 `npx pnpm@9.15.9 check:arch`（`--strict` 阻断门禁，全绿）；`ai-structure-curated.test.mjs` 存在基线既有漂移，接入 GitHub CI 与清零全仓旧失败测试待阶段 E 完成。
 - **下一步路线**：
   - **阶段 E**：将 `npx pnpm@9.15.9 check:arch` 接入 GitHub CI，拆出 100% 全绿的 `test:fast`，并对全仓失败测试逐项分类清零；
@@ -27,6 +26,7 @@
   - `a82e029`：新增 [`ARCHITECTURE.md`](ARCHITECTURE.md)、[`AI-WORKFLOW.md`](AI-WORKFLOW.md)、月度归档 `docs/archive/handoff/2026-11.md`（35 节）与 `2026-12.md`（14 节，逐字节核对一致），清理 [`QA-1202-ISSUES.md`](QA-1202-ISSUES.md) 本机用户名路径；
   - `fbea244`：将 `docs/HANDOFF-0.2.*.md` 8 份旧交接移入 `docs/archive/handoff/legacy/` 并同步更新 4 处引用，启用精简版 `AGENTS.md` / `GEMINI.md` 与本看板。
   - **本轮 Codex 审查闭环**：按只读 Codex 审查关闭 P0/P1：`AGENTS.md` / `GEMINI.md` 补齐独立启动公司服务的隔离环境变量（`DAOCUT_COMPANY_DATA`、`DAOCUT_COMPANY_UPDATES`）及 `--update-baseline` 收紧提示；`check-arch` 升级 `prodPathCounts` 计数防增、修复 `baseline.limits` 合并与缺失治理文档拦截，并将 `package.json` `check:arch` 设为 `--strict`；同步修正 `README.md` / `README.zh-CN.md` / `docs/DEVELOPMENT.md` 版本口径（保留 `daily-live/studio.mjs` `0.2.102` 校验待拍板）。
+  - **审计改造与推送合并 `main`**：提交 `cd78f97` 将 `audit-public.mjs` 改为 `--cjk` 可选并放行 `production-0286-fixes.test.mjs` 假路径，实现 `pnpm audit:public --no-secrets` 0 告警；合入远端 `origin/main` PR #13 空合并记录 `f7047b8`（确认 `git diff` 为空）后，将 `feat/whole-live-pipeline-0.2.91`、`main` 与 `v0.2.107` 同步推送至 `origin`。
 
 ### 2026-12-07 `12.1` 零 DeepSeek 补结构、白板实拍 `¥299` 解锁与 NAS 修订发布
 
