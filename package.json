@@ -11,6 +11,7 @@
     "dev:desktop": "pnpm --filter @daocut/desktop start",
     "build": "pnpm --filter daocut build:ui && pnpm --filter @daocut/desktop build:shell",
     "test": "pnpm -r --workspace-concurrency=1 --if-present test",
+    "test:fast": "node scripts/run-fast-tests.mjs",
     "typecheck": "pnpm -r --if-present typecheck",
     "audit:public": "node scripts/audit-public.mjs",
     "check:arch": "node scripts/check-arch.mjs --strict",

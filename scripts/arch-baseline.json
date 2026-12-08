@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-08T07:35:20.004Z",
+  "generatedAt": "2026-12-08T10:39:22.608Z",
   "limits": {
     "source": 400,
     "test": 800
@@ -57,7 +57,7 @@
     "packages/daocut/studio/server/product-final-price.mjs": 571,
     "packages/daocut/studio/server/product-transcription.mjs": 599,
     "packages/daocut/studio/server/product-workflow.mjs": 683,
-    "packages/daocut/studio/server/production-0286-fixes.test.mjs": 949,
+    "packages/daocut/studio/server/production-0286-fixes.test.mjs": 948,
     "packages/daocut/studio/server/projects.mjs": 502,
     "packages/daocut/studio/server/providers/doubao.mjs": 594,
     "packages/daocut/studio/server/rescue-0296.test.mjs": 1102,
@@ -67,7 +67,7 @@
     "packages/daocut/studio/server/shared-analysis.mjs": 474,
     "packages/daocut/studio/server/shared-media.mjs": 423,
     "packages/daocut/studio/server/speech-granularity.mjs": 2289,
-    "packages/daocut/studio/server/stage.js": 1649,
+    "packages/daocut/studio/server/stage.js": 1644,
     "packages/daocut/studio/server/structure-batch-exports.mjs": 473,
     "packages/daocut/studio/server/structure-composition.mjs": 950,
     "packages/daocut/studio/server/structure-export-media.mjs": 417,
@@ -156,10 +156,7 @@
     "apps/desktop/scripts/publish-lan-update.mjs": 2,
     "apps/desktop/src/daocut-command.test.mjs": 1,
     "apps/desktop/src/update-controller.test.mjs": 1,
-    "packages/daocut/scripts/feedback-submit-regression.mjs": 1,
-    "packages/daocut/studio/server/export-audio-cancellation.test.mjs": 1,
-    "packages/daocut/studio/server/logical-media-reference.test.mjs": 1,
-    "packages/daocut/studio/server/source-film-export-browser.test.mjs": 1
+    "packages/daocut/scripts/feedback-submit-regression.mjs": 1
   },
   "layerAllow": [
     "apps/company-service/test/shared-desktop.test.mjs -> packages/daocut/studio/server/desktop-analysis-services.mjs",

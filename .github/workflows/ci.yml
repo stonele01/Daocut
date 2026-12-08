@@ -41,8 +41,12 @@ jobs:
       - name: Install the locked desktop workspace
         # No prepare/build/download hooks: these checks do not launch Electron or render media.
         run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Check architecture guardrails
+        run: pnpm check:arch
       - name: Check Studio and desktop types
         run: pnpm --filter daocut --filter @daocut/desktop typecheck
+      - name: Run fast zero-browser zero-FFmpeg test suite
+        run: pnpm test:fast
       - name: Check company access, local work, windows and updates
         working-directory: apps/desktop
         run: >-
@@ -96,12 +100,18 @@ jobs:
       - name: Check selected ranges, audio, captions and real Jianying drafts
         run: >-
           node --test --test-concurrency=1
+          scripts/daily-live/run.test.mjs
+          packages/daocut/src/process-cancellation.test.mjs
+          packages/daocut/studio/server/product-analysis-demo.test.mjs
           packages/daocut/studio/server/structure-export-media.test.mjs
           packages/daocut/studio/server/export-snapshot.test.mjs
       - name: Check LAN publisher files and manifests
         # The combined publisher/service route test needs both independent installs.
         # The service job below covers the real HTTP/range/TLS routes; see README.md for the combined local test.
         run: node --test --test-skip-pattern="published win/x64 feed" apps/desktop/scripts/publish-lan-update.test.mjs
+      - name: Check desktop offline company gate in Chrome
+        # windows-latest ships Google Chrome at the standard path; kept outside zero-browser test:fast.
+        run: node --test apps/desktop/src/company-offline-browser.test.mjs
 
   company-service:
     name: Company service checks
@@ -143,6 +153,13 @@ jobs:
         run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
+      - name: Check desktop and Studio company-service integration
+        working-directory: ${{ github.workspace }}
+        run: >-
+          node --test --test-concurrency=1
+          apps/desktop/src/company-quota-http.test.mjs
+          packages/daocut/studio/server/existing-analysis-publication.test.mjs
+          packages/daocut/studio/server/shared-project-open-server.test.mjs
 
   secrets:
     name: Source secret scan
