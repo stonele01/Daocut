@@ -27,6 +27,7 @@
   - `fbea244`：将 `docs/HANDOFF-0.2.*.md` 8 份旧交接移入 `docs/archive/handoff/legacy/` 并同步更新 4 处引用，启用精简版 `AGENTS.md` / `GEMINI.md` 与本看板。
   - **本轮 Codex 审查闭环**：按只读 Codex 审查关闭 P0/P1：`AGENTS.md` / `GEMINI.md` 补齐独立启动公司服务的隔离环境变量（`DAOCUT_COMPANY_DATA`、`DAOCUT_COMPANY_UPDATES`）及 `--update-baseline` 收紧提示；`check-arch` 升级 `prodPathCounts` 计数防增、修复 `baseline.limits` 合并与缺失治理文档拦截，并将 `package.json` `check:arch` 设为 `--strict`；同步修正 `README.md` / `README.zh-CN.md` / `docs/DEVELOPMENT.md` 版本口径（保留 `daily-live/studio.mjs` `0.2.102` 校验待拍板）。
   - **审计改造与推送合并 `main`**：提交 `cd78f97` 将 `audit-public.mjs` 改为 `--cjk` 可选并放行 `production-0286-fixes.test.mjs` 假路径，实现 `pnpm audit:public --no-secrets` 0 告警；合入远端 `origin/main` PR #13 空合并记录 `f7047b8`（确认 `git diff` 为空）后，将 `feat/whole-live-pipeline-0.2.91`、`main` 与 `v0.2.107` 同步推送至 `origin`。
+  - **导师模式写入规则**：在 `AGENTS.md` / `GEMINI.md` 新增「和用户的协作方式（导师模式）」6 条，确保后续任意新对话默认延续大白话讲解、先方案后动手与防踩坑引导。
 
 ### 2026-12-07 `12.1` 零 DeepSeek 补结构、白板实拍 `¥299` 解锁与 NAS 修订发布
 
