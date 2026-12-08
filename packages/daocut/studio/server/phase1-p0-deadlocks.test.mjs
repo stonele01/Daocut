@@ -45,7 +45,7 @@ function makeMaterial(openingCount = 4, visibility = 'local', { curatedOpenings 
     ...(visibility === 'shared' ? { baselineDescriptors: [] } : {}),
     analysisVersion: 'analysis-p1',
     semanticVersion: 'semantic-p1',
-    engineInput: { scope, sourceIdentity: 'synthetic', candidates, cues },
+    engineInput: { scope, sourceIdentity: 'synthetic', candidates, cues, legacyUnboundedSingleCut: true },
     issues: [],
   };
 }

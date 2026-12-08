@@ -29,11 +29,11 @@ async function fixture(t, oldVersion = PREVIOUS_AI_STRUCTURE_VERSION) {
   const texts = ['完整的痛点开头', '完整的卖点和必要上下文', '需要的点击链接购买'];
   const roles = ['pain', 'core', 'purchase'], tags = ['痛点', '卖点', '行动指令'];
   const cues = texts.map((text, i) => ({ text, startMs: i * 15000, endMs: i * 15000 + 13000 }));
-  const candidates = cues.map((cue, i) => ({ ...scope, ...cue, id: `candidate-${i}`, cueRange: [i, i], tags: [tags[i]],
+  const candidates = cues.map((cue, i) => ({ ...scope, ...cue, id: `candidate-${i}`, cueRange: [i, i], tags: [tags[i]], origin: 'ai-text', version: 'text-structure-v2',
     details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', openingPolicy: 'curated-openings-v1', ...(roles[i] !== 'purchase' ? { opening: { group: String(i), followup: texts[i] } } : {}), roles: roles[i] === 'core' ? ['core','intro','price'] : [roles[i]], ...(roles[i] === 'core' ? {price:{kind:'current',evidence:[0]}} : {}), requires: [], excludes: [], conditions: {} } } }));
   const source = { id: 's', assetPath: 'assets/synthetic.mp4', durationMs: scope.endMs };
   const material = { source, context: scope, scope, visibility: 'local', analysisVersion: 'saved-analysis', semanticVersion: 'saved-complete-speech',
-    engineInput: { scope, sourceIdentity: 'synthetic-source', candidates, cues }, issues: [] };
+    engineInput: { scope, sourceIdentity: 'synthetic-source', candidates, cues, legacyUnboundedSingleCut: true }, issues: [] };
   const project = { id: 'version-parent', name: '双版本隔离工程', path: root };
   await writeFile(join(root, '.film/id'), project.id);
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=64x64:r=25', '-f', 'lavfi', '-i', 'anullsrc=r=48000',

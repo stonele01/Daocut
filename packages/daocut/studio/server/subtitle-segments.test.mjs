@@ -156,7 +156,7 @@ test('a translation is cut to follow the original\'s pieces, at its own clause m
   /* too short to cut: the whole translation over every piece */
   const one = alignTranslation('It\'s Daocut.', pieces);
   assert.deepEqual(one.map((p) => p.text), ['It\'s Daocut.', 'It\'s Daocut.', 'It\'s Daocut.']);
-  assert.deepEqual(one[0], { text: 'It\'s Daocut.', from: 0, to: 14 });
+  assert.deepEqual(one[0], { text: 'It\'s Daocut.', from: 0, to: 12 });
   /* the other way: Chinese for English */
   const en = cut('To stop editing videos, I built a general video agent.', 4000);
   assert.deepEqual(alignTranslation('为了不再剪视频，我做了一个通用的视频 agent。', en).map((p) => subtitleEnd(p.text)), ['为了不再剪视频', '我做了一个通用的视频 agent']);

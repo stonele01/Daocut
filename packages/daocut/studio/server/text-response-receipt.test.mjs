@@ -13,7 +13,7 @@ test('incomplete analysis saves returned text, stop reason and reasoning usage b
     calls++;
     const sent = JSON.parse(options.body);
     assert.equal(sent.max_output_tokens, 65536, 'use the declared finite output budget');
-    assert.deepEqual(sent.reasoning, { effort: 'high' }, 'new requests use the explicitly chosen high default');
+    assert.deepEqual(sent.reasoning, { effort: 'medium' }, 'new requests use the explicitly chosen medium default');
     return { ok: true, status: 200, json: async () => ({ id: 'synthetic-limit', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens', private: 'do-not-copy' },
       usage: { input_tokens: 8213, output_tokens: 32768, output_tokens_details: { reasoning_tokens: 32740, private: 'do-not-copy' } },
       output: [{ type: 'reasoning', content: [{ type: 'reasoning_text', text: 'synthetic internal reasoning' }] }, ...output('{"candidates":[')] }) };

@@ -8,12 +8,12 @@ import { join, resolve } from 'node:path';
 const base=resolve('../../.tmp/shared-existing-20261105/media');
 await mkdir(base,{recursive:true});
 const scratch=await mkdtemp(join(base,'logical-'));
-const envNames=['DAOCUT_HOME','DAOCUT_STUDIO_HOME','DAOCUT_SHARED_HOME','DAOCUT_LIBRARY','DAOCUT_TRASH_DIR','DAOCUT_EXPORTS','TEMP','TMP','PLAYWRIGHT_BROWSERS_PATH','DAOCUT_NO_UPDATE_CHECK'];
+const envNames=['DAOCUT_HOME','DAOCUT_STUDIO_HOME','DAOCUT_SHARED_HOME','DAOCUT_LIBRARY','DAOCUT_TRASH_DIR','DAOCUT_EXPORTS','TEMP','TMP','DAOCUT_NO_UPDATE_CHECK'];
 const oldEnv=Object.fromEntries(envNames.map(k=>[k,process.env[k]]));
 const localFetch=globalThis.fetch;
 globalThis.fetch=(input,options)=>{const url=new URL(typeof input==='string'||input instanceof URL?input:input.url);if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname))throw Error('Real service requests are forbidden in this isolated test');return localFetch(input,options);};
-for(const k of envNames.filter(k=>!['PLAYWRIGHT_BROWSERS_PATH','DAOCUT_NO_UPDATE_CHECK'].includes(k))){process.env[k]=join(scratch,k);await mkdir(process.env[k],{recursive:true});}
-process.env.PLAYWRIGHT_BROWSERS_PATH='D:/Daocut/App/resources/runtime/ms-playwright';process.env.DAOCUT_NO_UPDATE_CHECK='1';
+for(const k of envNames.filter(k=>k!=='DAOCUT_NO_UPDATE_CHECK')){process.env[k]=join(scratch,k);await mkdir(process.env[k],{recursive:true});}
+process.env.DAOCUT_NO_UPDATE_CHECK='1';
 const media=await import('./shared-media.mjs'),files=await import('./files.mjs'),derived=await import('./derived.mjs');
 const {filmHtml}=await import('../../src/film-doc.mjs');
 const {createProjectBackup,inspectProjectBackup,restoreProjectBackup}=await import('./project-backup.mjs');

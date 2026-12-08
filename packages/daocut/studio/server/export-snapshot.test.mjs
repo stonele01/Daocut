@@ -10,7 +10,7 @@ import { filmHtml } from '../../src/film-doc.mjs';
 import { captureStructureExport, materializeStructureExport } from './structure-export-snapshot.mjs';
 import { ensureStructureDraft } from './structure-drafts.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
-import { materializeCombinedExport } from './structure-export-combined.mjs';
+import { COMBINED_PLAN_GAP_SECONDS, materializeCombinedExport } from './structure-export-combined.mjs';
 import { probeSource } from './nle.mjs';
 
 const base = fileURLToPath(new URL('../../../../.tmp/batch-export-tests/', import.meta.url));
@@ -68,11 +68,12 @@ test('combined selected plans make one editable Jianying draft in plan order, wi
   const clips = draft.tracks.filter(track => track.type === 'video').flatMap(track => track.segments);
   assert.deepEqual(clips.map(c => c.speed), [1.3, 2]);
   assert.deepEqual(clips.map(c => c.source_timerange.start), [0, 0]);
-  assert.deepEqual(clips.map(c => c.target_timerange), [{ start: 0, duration: 1000000 }, { start: 2000000, duration: 500000 }]);
-  assert.equal(draft.duration, 2500000);
+  const gapUs = COMBINED_PLAN_GAP_SECONDS * 1000000;
+  assert.deepEqual(clips.map(c => c.target_timerange), [{ start: 0, duration: 1000000 }, { start: 1000000 + gapUs, duration: 500000 }]);
+  assert.equal(draft.duration, 1500000 + gapUs);
   assert.deepEqual(draft.materials.texts.map(c => JSON.parse(c.content).text), ['公共第一条', '个人第二条']);
   const captions = draft.tracks.filter(track => track.type === 'text').flatMap(track => track.segments);
-  assert.deepEqual(captions.map(c => c.target_timerange), [{ start: 0, duration: 1000000 }, { start: 2000000, duration: 500000 }]);
+  assert.deepEqual(captions.map(c => c.target_timerange), [{ start: 0, duration: 1000000 }, { start: 1000000 + gapUs, duration: 500000 }]);
   assert.equal((await readdir(join(batch.storageFolder, '_media'))).filter(name => name.endsWith('.mp4')).length, 2);
   const ledger = JSON.parse(await readFile(join(f.root, '.film/structure-export-batches', `${batch.id}.json`), 'utf8'));
   const recovered = await materializeCombinedExport(ledger.items[0].snapshot, { materialize: materializeStructureExport, mediaRoot: join(batch.storageFolder, '_media'), mediaCache: new Map() });
@@ -119,8 +120,9 @@ test('12 saved plans cut between transport-stream keyframes export one draft wit
   assert.equal(done.items.length, 1);
   const draft = JSON.parse(await readFile(join(dirname(done.items[0].outputs[0]), 'draft_content.json'), 'utf8'));
   const clips = draft.tracks.filter(t => t.type === 'video').flatMap(t => t.segments);
-  assert.deepEqual(clips.map(c => c.target_timerange), plans.map((_, i) => ({ start: i * 2000000, duration: 1000000 })));
-  assert.equal(draft.duration, 23000000);
+  const gapUs = COMBINED_PLAN_GAP_SECONDS * 1000000;
+  assert.deepEqual(clips.map(c => c.target_timerange), plans.map((_, i) => ({ start: i * (1000000 + gapUs), duration: 1000000 })));
+  assert.equal(draft.duration, plans.length * 1000000 + (plans.length - 1) * gapUs);
   const media = join(batch.storageFolder, '_media');
   const files = (await readdir(media)).filter(n => n.endsWith('.mp4'));
   assert.equal(files.length, 12);

@@ -406,11 +406,11 @@ test('P0-3: short Chinese/mixed quotes (九十九上！/21块八/59，呃，/89)
   assert.equal(res59.candidates[0].details.composition.price?.kind, 'current');
   assert.ok(res59.candidates[0].tags.includes('价格机制'));
 
-  // price.evidence protected from offscreen assistant excision ("21块八。")
+  // price.evidence protected for colloquial Chinese/mixed quote ("21块八。")
   const cues218 = [
     { startMs: 0, endMs: 1600, text: '我这里便宜，22块9改价。', speaker: '1' },
-    { startMs: 1640, endMs: 2400, text: '21块八。', speaker: '2' },
-    { startMs: 2440, endMs: 3400, text: '21块八。', speaker: '2' },
+    { startMs: 1640, endMs: 2400, text: '21块八。', speaker: '1' },
+    { startMs: 2440, endMs: 3400, text: '21块八。', speaker: '1' },
     { startMs: 3500, endMs: 5000, text: '果肉特别饱满多汁', speaker: '1' },
   ];
   const stats = analyzeSpeakers(cues218);

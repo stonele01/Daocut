@@ -28,7 +28,9 @@ const cues = [
   { startMs: 5000, endMs: 6000, text: '另一次讲解正在介绍另一件商品，不得混入。' },
 ];
 const compact = { schema: 'complete-speech-v1', candidates: [
-  { firstCue: 0, lastCue: 0, tags: ['痛点'] }, { firstCue: 1, lastCue: 1, tags: ['卖点'] }, { firstCue: 2, lastCue: 2, tags: ['逼单'] },
+  { firstCue: 0, lastCue: 0, tags: ['痛点'], subject: { kind: 'self', evidence: [0] } },
+  { firstCue: 1, lastCue: 1, tags: ['卖点'], subject: { kind: 'self', evidence: [1] } },
+  { firstCue: 2, lastCue: 2, tags: ['逼单'], subject: { kind: 'self', evidence: [2] } },
 ], issues: [] };
 const textConfig = { id: 'text-mock', name: 'Mock text', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' };
 const visualConfig = { id: 'visualmock', name: 'Existing mock visual model', api: 'openai-completions', baseUrl: 'https://mock.invalid/v1', model: 'mock-vision', levels: ['auto'], effort: 'auto', context: 32768, maxOutputTokens: 1024 };
@@ -65,7 +67,7 @@ test('normal desktop analysis only submits text and reopens saved results withou
   const live = createLiveAnalysis(services.liveAnalysis);
   const workflow = createProductWorkflow({ liveAnalysis: live, discovery: { view: async () => ({ status: 'idle' }) }, analysisServices: services.analysisServices });
   const plan = await workflow.plan(root, { action: 'analysis', ...scope });
-  assert.equal(plan.enabled, true); assert.equal(plan.requestCount, 1); assert.equal(plan.visual, undefined);
+  assert.equal(plan.enabled, true); assert.equal(plan.requestCount, 1); assert.equal(plan.visual?.enabled ?? false, false); assert.equal(plan.visual?.requestCount ?? 0, 0);
   await workflow.execute(root, { confirmed: true, plan }); await workflow.wait(root, source.id);
   const state = await live.view(root, source.id, scope.intervalId, scope.productId, scope);
   assert.equal(state.analysis.status, 'complete'); assert.equal(state.canReviewVisual, false);
@@ -89,7 +91,7 @@ test('legacy visual evidence remains reusable after separate image requests are 
     const body = JSON.parse(options.body);
     if (String(url) === 'https://api.deepseek.com/responses') {
       textCalls++; const input = JSON.parse(body.input[1].content);
-      assert.deepEqual(input.cues, cues.slice(0, 3).map((cue, index) => ({ ...cue, index }))); assert.equal(input.productId, scope.productId);
+      assert.deepEqual(input.cues.map(({ startMs, endMs, text, index }) => ({ startMs, endMs, text, index })), cues.slice(0, 3).map((cue, index) => ({ ...cue, index }))); assert.equal(input.productId, scope.productId);
       assert.deepEqual([input.rangeStartMs, input.rangeEndMs], [500, 4500]);
       return new Response(JSON.stringify({ id: 'mock-text-receipt', status: 'completed', usage: { input_tokens: 30, output_tokens: 10 }, output: [{ content: [{ type: 'output_text', text: JSON.stringify(compact) }] }] }));
     }

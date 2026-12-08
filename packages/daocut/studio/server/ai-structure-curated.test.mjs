@@ -22,7 +22,7 @@ function fixture(count = 50, selected = count) {
       openingPolicy: OPENING_SELECTION_VERSION, ...(n < selected ? { opening: { group: `诉求${n}`, followup: `回应诉求${n}` } } : {}),
     } } }));
   return { source: { id: 's', assetPath: 'assets/mock.mp4' }, scope, context: scope, visibility: 'local', analysisVersion: 'analysis', semanticVersion: 'semantic',
-    engineInput: { scope, sourceIdentity: 'mock', candidates, cues }, issues: [] };
+    engineInput: { scope, sourceIdentity: 'mock', candidates, cues, legacyUnboundedSingleCut: true }, issues: [] };
 }
 const sequence = (f, id) => [id, id === 'speech-0' ? 'speech-1' : 'speech-0', f.engineInput.candidates.at(-1).id];
 const response = plans => ({ schema: AI_STRUCTURE_VERSION, plans });
@@ -139,14 +139,14 @@ test('analysis retains opening metadata with original cue times and merges overl
   for (const opening of [null, {}, { group: 'x', followup: '' }, { ...candidate.opening, score: 99 }]) await assert.rejects(run([{ ...candidate, opening }]), { code: 'MODEL_CONSTRAINT' });
 });
 
-test('composition uses high/65536 with matching identity and receipt; analysis stays high/65536', async () => {
+test('composition uses medium/65536 with matching identity and receipt; analysis stays medium/65536', async () => {
   for (const purpose of [undefined, 'curated-composition']) {
     const config = { id: 'mock', baseUrl: 'https://api.deepseek.com', model: 'mock', apiKey: 'fake' }, requests = [], receipts = [];
     const client = createDeepSeekTextClient({ purpose, getConfig: async () => config, getPublicConfig: async () => config,
       fetch: async (_url, options) => { requests.push(JSON.parse(options.body)); return { ok: true, status: 200, json: async () => ({ status: 'completed', output: [{ content: [{ type: 'output_text', text: '{}' }] }] }) }; } });
     await client({ system: 'mock', input: '{}', onReceipt: receipt => receipts.push(receipt) });
     const cap = purpose ? 65536 : 65536;
-    assert.equal(requests[0].max_output_tokens, cap); assert.equal(requests[0].reasoning.effort, 'high'); assert.equal(receipts[0].maxOutputTokens, cap);
+    assert.equal(requests[0].max_output_tokens, cap); assert.equal(requests[0].reasoning.effort, 'medium'); assert.equal(receipts[0].maxOutputTokens, cap);
     assert.equal((await client.getCacheIdentity()).maxOutputTokens, cap);
     const bridgeCalls = [], desktop = createDesktopAnalysisServices({ textBridge: async message => { bridgeCalls.push(message); return message.operation === 'public-config' ? config : { value: {} }; } }).liveAnalysis.modelClient;
     const expectedIdentity = await desktop.getCacheIdentity({ purpose }); assert.equal(expectedIdentity.maxOutputTokens, cap);

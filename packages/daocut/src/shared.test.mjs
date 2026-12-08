@@ -97,6 +97,11 @@ test('fadeFilter: the ramps as a per-sample expression, nothing without fades', 
   assert.equal(fadeFilter({ in: 0, out: 1, length: 3, skip: 0.25 }), "aeval='val(ch)*clip(min(1,(3-(t+0.25))/1),0,1)':c=same");
 });
 
+const tryFileSymlink = (target, link) => {
+  try { symlinkSync(target, link); return true; }
+  catch (e) { if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(e?.code)) return false; throw e; }
+};
+
 test('fileOf: a sound stays inside the film\'s folder, however its path is written', () => {
   const root = mkdtempSync(join(tmpdir(), 'daocut-fileof-'));
   try {
@@ -112,12 +117,13 @@ test('fileOf: a sound stays inside the film\'s folder, however its path is writt
     assert.throws(() => fileOf(ws, 'film.html', 'x%2F..%2F..%2Foutside.mp3'), /outside the film's folder/);
     assert.throws(() => fileOf(ws, 'film.html', '%2E%2E%2Foutside.mp3'), /outside the film's folder/);
     /* a link inside the folder that leads out of it */
-    symlinkSync(join(root, 'outside.mp3'), join(ws, 'assets', 'link.mp3'));
-    assert.throws(() => fileOf(ws, 'film.html', 'assets/link.mp3'), /link out of the film's folder/);
+    if (tryFileSymlink(join(root, 'outside.mp3'), join(ws, 'assets', 'link.mp3'))) {
+      assert.throws(() => fileOf(ws, 'film.html', 'assets/link.mp3'), /link out of the film's folder/);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('fileOf: a link to media the person linked is followed; a link a project brought from elsewhere is not', () => {
+test('fileOf: a link to media the person linked is followed; a link a project brought from elsewhere is not', (t) => {
   /* the places the person linked are kept in Studio's home: this test's own */
   const home = process.env.DAOCUT_STUDIO_HOME;
   const root = mkdtempSync(join(tmpdir(), 'daocut-fileof-links-'));
@@ -128,7 +134,10 @@ test('fileOf: a link to media the person linked is followed; a link a project br
     mkdirSync(nas); mkdirSync(away);
     writeFileSync(join(nas, 'bed.mp3'), 'on the nas');
     writeFileSync(join(away, 'secret.mp3'), 'theirs');
-    symlinkSync(join(nas, 'bed.mp3'), join(ws, 'assets', 'bed.mp3'));
+    if (!tryFileSymlink(join(nas, 'bed.mp3'), join(ws, 'assets', 'bed.mp3'))) {
+      t.skip('Windows file-symlink permission unavailable');
+      return;
+    }
     symlinkSync(join(away, 'secret.mp3'), join(ws, 'assets', 'secret.mp3'));
     /* nothing linked yet: neither is followed */
     assert.throws(() => fileOf(ws, 'film.html', 'assets/bed.mp3'), /link out of the film's folder/);

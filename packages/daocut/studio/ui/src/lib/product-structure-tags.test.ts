@@ -23,7 +23,8 @@ test('new tag filters retain legacy price and purchase candidates without rewrit
 test('display aliases are deduplicated while new content roles and unknown historical tags remain readable', () => {
   assert.deepEqual(displayStructureTags(['价格锚点', '福利机制', '行动指令', '逼单', '故事', '信任背书', '自定义标签']), ['福利机制', '逼单', '故事', '信任背书', '自定义标签']);
   assert.equal(displayStructureTag('价格锚点'), '福利机制');
-  for (const tag of ['故事', '痛点', '卖点', '产品演示', '福利机制', '信任背书', '逼单']) assert.ok(productStructureTags.includes(tag));
+  for (const tag of ['故事', '痛点', '卖点', '产品介绍', '价格机制', '福利机制', '信任背书', '逼单']) assert.ok(productStructureTags.includes(tag));
+  assert.ok(!productStructureTags.includes('产品演示'));
   assert.ok(!productStructureTags.includes('价格锚点'));
   assert.ok(!productStructureTags.includes('行动指令'));
   assert.deepEqual(structureColor('价格锚点'), structureColor('福利机制'));

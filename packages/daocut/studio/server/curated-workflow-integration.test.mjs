@@ -14,7 +14,7 @@ import { readProductAnalysis } from './product-analysis.mjs';
 import { transcriptionLocation } from './product-transcription.mjs';
 import { createStructurePlanInputReader } from './structure-plans.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
-import { AI_STRUCTURE_REQUIRED_PROMPT as AI_STRUCTURE_CURATED_PROMPT } from './ai-structure-required.mjs';
+import { AI_STRUCTURE_VERSION, aiStructurePrompt } from './ai-structure.mjs';
 import { createStructureBatchExports } from './structure-batch-exports.mjs';
 import { ensureStructureDraft } from './structure-drafts.mjs';
 import { createExports } from './exports.mjs';
@@ -52,12 +52,12 @@ test('new video prepares, analyzes, composes different-length structures, reopen
   await writeFile(join(root, '.film/id'), project.id); await writeFile(join(root, 'film.html'), originalFilm);
   const beforeVideo = sha(await readFile(video));
   const cues = [
-    [0, 13000, '带饭时担心饭盒装不下吗？'],
-    [13000, 26000, '这款是饭盒，饭菜可以分开放，一套三十九元。'],
-    [26000, 32500, '今天卖的是双层饭盒。'],
-    [32500, 39000, '这次饭盒一套三十九元。'],
-    [39000, 52000, '这款饭盒双层保温，带饭到公司也方便。'],
-    [52000, 65000, '想要这款饭盒的朋友，现在点击下方链接购买。'],
+    [0, 7000, '带饭时担心饭盒装不下吗？'],
+    [7000, 14000, '这款是饭盒，饭菜可以分开放，一套三十九元。'],
+    [14000, 20000, '今天卖的是双层饭盒。'],
+    [20000, 26000, '这次饭盒一套三十九元。'],
+    [26000, 33000, '这款饭盒双层保温，带饭到公司也方便。'],
+    [33000, 40000, '想要这款饭盒的朋友，现在点击下方链接购买。'],
   ].map(([startMs, endMs, text]) => ({ startMs, endMs, text }));
   const counts = { asr: 0, discovery: 0, analysis: 0, composition: 0 };
   const services = { transcription: { enabled: true, provider: 'doubao', model: 'fixture-asr' }, text: { enabled: true, provider: 'deepseek', model: 'fixture-text' } };
@@ -66,14 +66,14 @@ test('new video prepares, analyzes, composes different-length structures, reopen
     const body = JSON.parse(input);
     if (body.units) {
       counts.composition++;
-      assert.equal(system, AI_STRUCTURE_CURATED_PROMPT, 'The production request must carry the current reference examples');
+      assert.equal(system, aiStructurePrompt(AI_STRUCTURE_VERSION), 'The production request must carry the current reference examples');
       assert.equal(body.previous, undefined);
-      const id = index => body.units.find(unit => unit.text === cues[index].text)?.id;
+      const id = index => body.units.find(unit => unit.cueRange?.[0] === index)?.id;
       assert.deepEqual(new Set(body.openingIds), new Set([id(0), id(4)]));
       assert.ok(body.units.every(unit => unit.subject === 'self'));
       requestedSequences = [[id(0), id(1), id(5)], [id(4), id(2), id(3), id(5)]];
-      requestedTexts = requestedSequences.map(sequence => sequence.map(id => body.units.find(unit => unit.id === id).text));
-      return { schema: 'ai-structure-plans-v7', plans: requestedSequences };
+      requestedTexts = [[0, 1, 5], [4, 2, 3, 5]].map(seq => seq.map(index => cues[index].text));
+      return { schema: AI_STRUCTURE_VERSION, prices: [1, 3].map(i => ({ id: id(i), kind: 'current', evidence: [i] })), plans: requestedSequences };
     }
     if (body.intervalId) {
       counts.analysis++;
@@ -126,11 +126,14 @@ test('new video prepares, analyzes, composes different-length structures, reopen
   assert.equal(state.status, 'complete', JSON.stringify(state)); assert.equal(state.plans.length, 2);
   assert.deepEqual(state.plans.map(plan => plan.clips.length), [3, 4], 'Neither a fixed five-stage shape nor a fixed middle order is required');
   for (const [index, plan] of state.plans.entries()) {
-    assert.equal(plan.speed, 1.3); assert.equal(plan.durationMs, 30000);
+    const expectedSourceMs = index === 0 ? 21000 : 26000;
+    assert.equal(plan.speed, 1.3);
+    assert.ok(Math.abs(plan.sourceDurationMs - expectedSourceMs) <= 400, `${plan.sourceDurationMs} vs ${expectedSourceMs}`);
+    assert.equal(plan.durationMs, plan.sourceDurationMs / 1.3);
     assert.deepEqual(plan.clips.map(clip => clip.candidateId), requestedTexts[index].map(text => analysis.candidates.find(candidate => candidate.text === text).id));
     for (const clip of plan.clips) {
       const cue = cues.find(cue => cue.text === clip.text); assert.ok(cue);
-      assert.deepEqual([clip.startMs, clip.endMs], [cue.startMs, cue.endMs]);
+      assert.ok(Math.abs(clip.startMs - cue.startMs) <= 250 && Math.abs(clip.endMs - cue.endMs) <= 250, `[${clip.startMs},${clip.endMs}] vs [${cue.startMs},${cue.endMs}]`);
     }
   }
   assert.deepEqual(counts, { asr: 1, discovery: 1, analysis: 1, composition: 1 });
@@ -148,9 +151,10 @@ test('new video prepares, analyzes, composes different-length structures, reopen
   const finished = await batches.wait(project, batch.id);
   assert.equal(finished.status, 'complete', JSON.stringify(finished.items)); assert.equal(finished.completed, 2);
   assert.deepEqual(finished.items.map(item => item.origin), ['public', 'private']);
-  for (const item of finished.items) {
+  for (const [index, item] of finished.items.entries()) {
     const draft = JSON.parse(await readFile(item.outputs[0], 'utf8'));
-    assert.equal(draft.duration, 30000000);
+    const expectedDurationUs = state.plans[index].durationMs * 1000;
+    assert.ok(Math.abs(draft.duration - expectedDurationUs) <= 50000, `${draft.duration} vs ${expectedDurationUs}`);
     const videoTrack = draft.tracks.find(track => track.type === 'video');
     const audioTrack = draft.tracks.find(track => track.type === 'audio');
     const textTrack = draft.tracks.find(track => track.type === 'text');

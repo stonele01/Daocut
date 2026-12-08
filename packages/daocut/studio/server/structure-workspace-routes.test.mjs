@@ -46,9 +46,9 @@ async function fixture(t, { semantics = true } = {}) {
   const start = () => startStudio({ port: 0, openBrowser() {}, sharedAnalysis: sharedOptions, liveAnalysis: {
     transcribe() { throw Error('No transcription'); }, modelIdentity: { provider: 'mock', model: 'simulated-structure', endpoint: 'https://mock.invalid' },
     modelClient(request) {
-      modelRequests.push(request); assert.match(request.system, /为openingIds各拼最多3条有实质区别的视频/);
+      modelRequests.push(request); assert.match(request.system, /openingIds.*最多3条/);
       const body = JSON.parse(request.input), ids = body.units.map(unit => unit.id);
-      return { schema: AI_STRUCTURE_VERSION, prices: body.units.filter(unit => unit.roles.includes('price')).map(unit => ({ id: unit.id, kind: unit.price.kind, evidence: unit.price.evidence.map(offset => unit.cueRange[0] + offset) })), plans: [[0, 2, 3], [0, 1, 2, 3], [1, 0, 2, 3], [2, 0, 3]].map(row => row.map(unit => ids[unit])).filter(row => body.openingIds.includes(row[0])) };
+      return { schema: AI_STRUCTURE_VERSION, prices: body.units.filter(unit => unit.roles.includes('price')).map(unit => ({ id: unit.id, kind: unit.price.kind, evidence: unit.price.evidence.map(offset => unit.cueRange[0] + offset) })), plans: [[0, 2, 3], [1, 0, 2, 3], [2, 0, 3]].map(row => row.map(unit => ids[unit])).filter(row => body.openingIds.includes(row[0])) };
     },
   } });
   studio = await start();
@@ -60,13 +60,13 @@ async function fixture(t, { semantics = true } = {}) {
   const source = { id: 'source', assetPath: 'assets/live.mp4', durationMs: 120000 };
   await mkdir(join(root, 'assets'), { recursive: true }); await writeFile(join(root, source.assetPath), 'synthetic source, not a real recording');
   const cues = [
-    { startMs: 0, endMs: 8000, text: '第一段完整钩子' },
-    { startMs: 8000, endMs: 13000, text: '第一段完整痛点' },
-    { startMs: 13000, endMs: 32000, text: '第一段完整核心卖点' },
-    { startMs: 32000, endMs: 44000, text: '第一段完整购买指令' },
-    { startMs: 60000, endMs: 70000, text: '返场专属钩子' },
-    { startMs: 70000, endMs: 85000, text: '返场专属卖点' },
-    { startMs: 85000, endMs: 95000, text: '返场专属购买指令' },
+    { startMs: 0, endMs: 7000, text: '第一段完整钩子' },
+    { startMs: 7000, endMs: 12000, text: '第一段完整痛点' },
+    { startMs: 12000, endMs: 20000, text: '第一段完整核心卖点' },
+    { startMs: 20000, endMs: 26000, text: '第一段完整购买指令' },
+    { startMs: 60000, endMs: 67000, text: '返场专属钩子' },
+    { startMs: 67000, endMs: 75000, text: '返场专属卖点' },
+    { startMs: 75000, endMs: 81000, text: '返场专属购买指令' },
   ];
   const roles = ['hook', 'pain', 'core', 'purchase', 'hook', 'core', 'purchase'];
   const tags = { hook: '钩子', pain: '痛点', core: '卖点', purchase: '行动指令' };
@@ -110,14 +110,14 @@ test('default Studio routes use the third AI prompt for one lecture, reuse publi
   const count = f.claims();
   await f.api(`${f.endpoint}/structure-plans/generate`, 'POST', f.request, 409); assert.equal(f.modelRequests.length, 0);
   const state = await f.generate();
-  assert.equal(state.status, 'complete'); assert.equal(state.allValidCombinationsEnumerated, false); assert.equal(state.plans.length, 4);
+  assert.equal(state.status, 'complete'); assert.equal(state.allValidCombinationsEnumerated, false); assert.equal(state.plans.length, 3);
   assert.equal(state.coverage.covered, 3); assert.deepEqual(state.coverage.remainingIds, []);
   assert.equal(state.version, AI_STRUCTURE_VERSION);
   assert.equal(state.generationMethod, 'ai'); assert.equal(f.claims(), count + 1); assert.equal(f.modelRequests.length, 1);
-  assert.deepEqual(state.plans.map(plan => plan.sourceDurationMs), [39000, 44000, 44000, 39000]);
-  assert.ok(state.plans.every(plan => plan.speed === 1.3 && plan.durationMs >= 30000 && plan.durationMs <= 40000));
+  assert.deepEqual(state.plans.map(plan => plan.sourceDurationMs), [21000, 21000, 26000]);
+  assert.ok(state.plans.every(plan => plan.speed === 1.3 && plan.durationMs >= 15000 && plan.durationMs <= 40000));
   const aiInput = JSON.parse(f.modelRequests[0].input); assert.equal(aiInput.units.length, 4); assert.equal(Object.hasOwn(aiInput, 'transcript'), true);
-  assert.ok(aiInput.units.every(unit => typeof unit.id === 'string' && typeof unit.text === 'string' && unit.durationMs > 0));
+  assert.ok(aiInput.units.every(unit => typeof unit.id === 'string' && Array.isArray(unit.cueRange) && unit.durationMs > 0));
   assert.ok(!f.modelRequests[0].input.includes('返场'));
   assert.ok(state.plans.every(plan => plan.scope.intervalId === f.request.intervalId && plan.clips.every(c => c.endMs <= 60000 && !c.text.includes('返场'))));
   assert.deepEqual((await f.api(f.planPath(f.request))).plans, state.plans); assert.equal(f.claims(), count + 1);

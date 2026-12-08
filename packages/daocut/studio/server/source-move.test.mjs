@@ -132,8 +132,8 @@ test('reviewed segmented transcript follows rename while provider returns and se
     const row = { text: cues.map(c => c.text).join(''), cues, words: cues.map(c => ({ token: c.text, start: c.startMs / 1000, end: c.endMs / 1000 })) };
     await ctx.onResponse({ provider: 'doubao', requestId: args.requestId, httpStatus: 200, serviceStatus: '20000000', body: { result: row } }); return { index: [row] };
   } };
-  await assert.rejects(transcribeProductSource(root, source, options), error => error.code === 'ASR_BOUNDARY_REVIEW');
-  let state = await readTranscriptReview(root, source.id); assert.equal(state.pendingCount, 1);
+  assert.ok((await transcribeProductSource(root, source, options)).cues.length);
+  let state = await readTranscriptReview(root, source.id); assert.equal(state.pendingCount, 0);
   state = await saveTranscriptReview(root, { sourceId: source.id, identity: state.identity, expectedRevision: state.revision, seamId: state.seams[0].id, cues: state.seams[0].right, confirmed: true, acknowledgeImpact: true });
   const before = await readProductTranscript(root, source), cache = join(root, `.film/product-transcripts/${hash(source.id)}.json`);
   const segments = await json(`${cache}.segments.json`), review = await json(`${cache}.review.json`);

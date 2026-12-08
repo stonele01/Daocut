@@ -212,8 +212,8 @@ test('0.2.93 exportHistory atomic store, batch/direct recording, and API endpoin
             schema: AI_STRUCTURE_VERSION,
             prices: [],
             plans: [
-              [byCue(0), byCue(2), byCue(3)],
-              [byCue(1), byCue(2), byCue(3)],
+              [byCue(0), byCue(2), byCue(3), byCue(4)],
+              [byCue(1), byCue(2), byCue(3), byCue(4)],
             ].filter(seq => seq.every(Boolean)),
           };
         }
@@ -223,7 +223,8 @@ test('0.2.93 exportHistory atomic store, batch/direct recording, and API endpoin
             { firstCue: 0, lastCue: 0, tags: ['钩子'], subject: { kind: 'self', evidence: [0] }, opening: { group: '开1', followup: '卖点' } },
             { firstCue: 1, lastCue: 1, tags: ['钩子'], subject: { kind: 'self', evidence: [1] }, opening: { group: '开2', followup: '卖点' } },
             { firstCue: 2, lastCue: 2, tags: ['产品介绍', '卖点'], subject: { kind: 'self', evidence: [2] } },
-            { firstCue: 3, lastCue: 3, tags: ['行动指令'], subject: { kind: 'self', evidence: [3] } },
+            { firstCue: 3, lastCue: 3, tags: ['卖点'], subject: { kind: 'self', evidence: [3] } },
+            { firstCue: 4, lastCue: 4, tags: ['行动指令'], subject: { kind: 'self', evidence: [4] } },
           ],
           issues: [],
         };
@@ -258,7 +259,8 @@ test('0.2.93 exportHistory atomic store, batch/direct recording, and API endpoin
         'WEBVTT', '',
         '00:00:00.000 --> 00:00:05.000', '开头一吸引人', '',
         '00:00:05.000 --> 00:00:10.000', '开头二同样精彩', '',
-        '00:00:10.000 --> 00:00:22.000', '核心卖点非常扎实详细说明材质与体验', '',
+        '00:00:10.000 --> 00:00:16.000', '核心卖点非常扎实详细说明材质', '',
+        '00:00:16.000 --> 00:00:22.000', '做工细节与日常穿着体验都在线', '',
         '00:00:22.000 --> 00:00:27.000', '现在下单马上发出', '',
       ].join('\n'));
       await confirmProductTranscript(projPath, { id: 's1', assetPath: 'assets/live.mp4', durationMs: 28000 }, { durationMs: 28000, sourceConfirmed: true });

@@ -32,7 +32,7 @@ test('first analysis of a manually selected range is shared and reused without p
   assert.equal(state.products[0].name, 'private-name-1');
   assert.equal(state.candidates.length, 1);
 });
-async function fixture(t) {
+async function fixture(t, { cueTexts } = {}) {
   const base = resolve('../../.tmp/shared-live-20261104/backend'); await mkdir(base, { recursive: true });
   const dir = await mkdtemp(join(base, 'workflow-')); t.after(() => rm(dir, { recursive: true, force: true }));
   t.mock.method(globalThis, 'fetch', () => { throw Error('real network forbidden'); });
@@ -54,7 +54,7 @@ async function fixture(t) {
     if (op === 'fail') task.status = body.reason === 'needs-review' ? 'needs-review' : 'uncertain';
     return { task: structuredClone(task) };
   };
-  const cues = ['商品A第一句。', '商品A第二句。', '商品B第一句。', '商品B第二句。', '商品A再次回来。', '商品A最后一句。'].map((text, i) => ({ startMs: i * 2000, endMs: i * 2000 + 1500, text }));
+  const cues = (cueTexts ?? ['商品A第一句。', '商品A第二句。', '商品B第一句。', '商品B第二句。', '商品A再次回来。', '商品A最后一句。']).map((text, i) => ({ startMs: i * 2000, endMs: i * 2000 + 1500, text }));
   const service = { transcription: { enabled: true, provider: 'doubao', model: 'mock-asr' }, text: { enabled: true, provider: 'deepseek', model: 'mock-text' } };
   const modelClient = async ({ input }) => {
     text++; if (gate) await gate; if (fail) throw Error('mock uncertain request');
@@ -181,7 +181,7 @@ test('two simulated computers analyze different segments concurrently and reuse 
 });
 
 test('joining lectures preserves completed scope and only analyzes the remaining scope', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { cueTexts: ['商品A第一句。', '商品A第二句。', '商品B今天到手价39元，直接拍。', '商品B第二句。', '商品A再次回来。', '商品A最后一句。'] });
   await f.run(0, 'transcription', { prepare: true });
   const before = (await readProductAnalysis(f.roots[0])).analysis;
   const [first, second] = before.intervals;

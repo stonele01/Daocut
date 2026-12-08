@@ -32,9 +32,11 @@ test('backup restores current and historical AI rule versions, legacy plans and 
   const rows = [
     ['这款是双层饭盒，今天一套三十九元。', ['产品介绍', '价格机制']],
     ['双层保温，带饭到公司也方便。', ['卖点']],
+    ['内胆采用食品级不锈钢，好清洗不串味。', ['卖点']],
+    ['材质通过食品接触检测，用起来更踏实。', ['信任背书']],
     ['想要饭盒的朋友现在点击下方链接购买。', ['行动指令']],
   ];
-  const cues = rows.map(([text], n) => ({ text, startMs: n * 15000, endMs: n * 15000 + 13000 }));
+  const cues = rows.map(([text], n) => ({ text, startMs: n * 10000, endMs: n * 10000 + 8000 }));
   const probeSource = async () => ({ duration: 65 });
   await writeProductAnalysis(root, { version: 1, sources: [source], products: [{ id: 'p', name: '人工命名饭盒', sourceIds: ['s'] }], intervals: [{ ...scope, id: 'i' }], candidates: [] }, probeSource);
   const loc = await transcriptionLocation(root, source); await mkdir(loc.dir, { recursive: true });
@@ -73,7 +75,9 @@ test('backup restores current and historical AI rule versions, legacy plans and 
     const state = await plans.status(root, req); assert.equal(state.plans.length, 1, JSON.stringify(state)); saved.push(state);
   }
   const legacy = createStructurePlans({ readInput });
-  const old = await legacy.generate(root, scope); assert.equal(old.status, 'complete'); assert.ok(old.plans.length > 0);
+  let old = await legacy.generate(root, scope);
+  for (let step = 0; old.status === 'running' && step < 10; step++) old = await legacy.generate(root, scope);
+  assert.equal(old.status, 'complete'); assert.ok(old.plans.length > 0);
   const draft = await ensureStructureDraft(root, { parentProjectId: 'backup-plan-parent', plan: saved[1].plans[0] });
   const film = await readProjectFilm(draft.root), clip = film.value.tracks[0].clips[0];
   await editProjectFilm(draft.root, film.rev, [{ op: 'set', clip: clip.id, field: 'time', value: [1, 12] }, { op: 'set', clip: clip.id, field: 'volume', value: 0.4 }]);

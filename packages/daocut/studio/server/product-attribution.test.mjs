@@ -36,7 +36,7 @@ test('intro needs no visual evidence; full comparison is retained and competitor
   const output = await analyze(), input = material(output), ids = output.candidates.map(c => c.id);
   assert.deepEqual(output.candidates[0].details.composition.roles, ['intro']);
   assert.equal(output.candidates[1].text, cues[1].text + cues[2].text);
-  const body = JSON.parse(createAiStructureRequest(input).input);
+  const body = JSON.parse(createAiStructureRequest(input, { version: AI_STRUCTURE_VERSION }).input);
   assert.equal(body.units.find(c => c.id === ids[1]).subject, 'comparison');
   assert.ok(!body.units.some(c => [ids[3], ids[4]].includes(c.id)));
   assert.ok(!body.openingIds.some(id => [ids[3], ids[4]].includes(id)));

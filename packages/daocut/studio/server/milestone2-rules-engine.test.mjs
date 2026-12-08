@@ -71,6 +71,7 @@ test('2.1 cross-interval soy milk composition allows joining return segments whi
       candidates: [c1, c2, c3, c4],
       cues: productCues,
       cueIndices: productCueIndices,
+      legacyUnboundedSingleCut: true,
     },
   };
 
@@ -125,6 +126,7 @@ test('2.2 jujube two-tier pricing ("一袋15.9" + "三袋39.9") coexists while c
       candidates: [c0, c1, c2, c3, cBad],
       cues,
       cueIndices: [0, 1, 2, 3, 4],
+      legacyUnboundedSingleCut: true,
     },
   };
 
@@ -223,6 +225,7 @@ test('2.4 shearling coat overlapping audio auto-dedups cleanly before audit whil
       candidates: [cOpen, cShort, cLong, cPrice, cClose, cPartial],
       cues,
       cueIndices: [0, 1, 2, 3, 4],
+      legacyUnboundedSingleCut: true,
     },
   };
 

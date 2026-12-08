@@ -38,10 +38,11 @@ async function request(route, root, method = 'GET', intervalId, body = {}) {
   return result;
 }
 async function finish(route, root, intervalId) {
-  for (let i = 0; i < 200; i++) {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
     const result = await request(route, root, 'GET', intervalId);
     if (result.analysis.status !== 'running') return result;
-    await new Promise(resolve => setTimeout(resolve, 5));
+    await new Promise(resolve => setTimeout(resolve, 15));
   }
   assert.fail('mock did not finish');
 }

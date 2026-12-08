@@ -13,11 +13,10 @@ const hash = data => createHash('sha256').update(data).digest('hex');
 for (const kind of ['audio', 'nle-stems']) test(`${kind} export cancellation closes the mixing encoder and leaves no output or partial`, { timeout: 30_000 }, async t => {
   await mkdir(base, { recursive: true });
   const dir = await mkdtemp(join(base, 'export-')), root = join(dir, 'project'), output = join(dir, 'exports');
-  const envKeys = ['DAOCUT_HOME', 'DAOCUT_STUDIO_HOME', 'DAOCUT_LIBRARY', 'DAOCUT_EXPORTS', 'TEMP', 'TMP', 'PLAYWRIGHT_BROWSERS_PATH', 'DAOCUT_NO_UPDATE_CHECK'];
+  const envKeys = ['DAOCUT_HOME', 'DAOCUT_STUDIO_HOME', 'DAOCUT_LIBRARY', 'DAOCUT_EXPORTS', 'TEMP', 'TMP', 'DAOCUT_NO_UPDATE_CHECK'];
   const previous = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
   for (const key of envKeys) {
-    if (key === 'PLAYWRIGHT_BROWSERS_PATH') process.env[key] = 'D:/Daocut/App/resources/runtime/ms-playwright';
-    else if (key === 'DAOCUT_NO_UPDATE_CHECK') process.env[key] = '1';
+    if (key === 'DAOCUT_NO_UPDATE_CHECK') process.env[key] = '1';
     else { process.env[key] = key === 'DAOCUT_EXPORTS' ? output : join(dir, key); await mkdir(process.env[key], { recursive: true }); }
   }
   const fetch = globalThis.fetch;

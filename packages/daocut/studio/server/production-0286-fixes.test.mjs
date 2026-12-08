@@ -30,7 +30,7 @@ async function makeTempDir(t, prefix = 'case-') {
   const dir = await mkdtemp(join(base, prefix));
   t.after(async () => {
     assert.ok(resolve(dir).startsWith(base + sep));
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   return dir;
 }
@@ -240,9 +240,9 @@ async function setupRecoveryFixture(t, { explicitLink = false } = {}) {
   await writeFile(join(root, 'assets/live.mp4'), 'synthetic-video');
   const source = { id: 'source', assetPath: 'assets/live.mp4', durationMs: 120000 };
   const cues = [
-    { startMs: 0, endMs: 10000, text: '开场钩子话术' },
-    { startMs: 10000, endMs: 25000, text: '核心卖点话术' },
-    { startMs: 25000, endMs: 40000, text: '行动购买指令' },
+    { startMs: 0, endMs: 6500, text: '开场钩子话术' },
+    { startMs: 6500, endMs: 14500, text: '核心卖点话术' },
+    { startMs: 14500, endMs: 21000, text: '行动购买指令' },
   ];
   await importSharedProductTranscript(root, source, { cues, words: [] }, { schema: 'synthetic-v1', sha256: sharedHash(cues) });
   const rawCandidates = cues.map((cue, i) => ({
@@ -657,9 +657,7 @@ test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concu
   const candidates = defs.map((d, n) => ({
     ...scope,
     ...cues[n],
-    id: d.id,
-    cueRange: [n, n],
-    tags: d.tags,
+    id: d.id, cueRange: [n, n], tags: d.tags, origin: 'ai-text', version: 'text-structure-v2',
     details: {
       composition: {
         contract: 'complete-speech-v1',
@@ -791,7 +789,8 @@ test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on 
   await mkdir(join(remote, 'reviewed-structures'), { recursive: true });
   const scope = { sourceId: 's', productId: 'p', intervalId: 'i', startMs: 0, endMs: 90000 };
   const defs = [
-    { id: 'c0', roles: ['hook'], tags: ['钩子'], durationMs: 13000, text: '完整开场' },
+    { id: 'c0', roles: ['hook'], tags: ['钩子'], durationMs: 13000, text: '完整开场一', openingGroup: 'c0' },
+    { id: 'c0b', roles: ['hook'], tags: ['钩子'], durationMs: 13000, text: '完整开场二换个切入点', openingGroup: 'c0b' },
     { id: 'c1', roles: ['core'], tags: ['卖点'], coreId: 'core-1', durationMs: 6500, text: '第一个核心卖点' },
     { id: 'c4', roles: ['core'], tags: ['卖点'], coreId: 'core-4', durationMs: 6500, text: '第三个核心卖点补强' },
     { id: 'c2', roles: ['intro', 'core', 'price'], tags: ['产品介绍', '卖点', '价格机制'], coreId: 'core-2', durationMs: 13000, text: '产品介绍现价九十九', price: true },
@@ -801,7 +800,7 @@ test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on 
   const cues = defs.map(d => { const startMs = tCursor; tCursor += d.durationMs; return { text: d.text, startMs, endMs: tCursor }; });
   const candidates = defs.map((d, n) => ({
     ...scope, ...cues[n], id: d.id, cueRange: [n, n], tags: d.tags,
-    details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: d.roles, coreIds: d.coreId ? [d.coreId] : [], openingPolicy: 'curated-openings-v1', ...(d.price ? { price: { kind: 'current', evidence: [n] } } : {}), ...(n === 0 ? { opening: { group: 'c0', followup: d.text } } : {}), requires: [], excludes: [], conditions: {} } },
+    details: { composition: { contract: 'complete-speech-v1', status: 'confirmed', roles: d.roles, coreIds: d.coreId ? [d.coreId] : [], openingPolicy: 'curated-openings-v1', ...(d.price ? { price: { kind: 'current', evidence: [n] } } : {}), ...(d.openingGroup ? { opening: { group: d.openingGroup, followup: d.text } } : {}), requires: [], excludes: [], conditions: {} } },
   }));
   const shared = {
     sourceIdentity: sharedHash('s'),
@@ -816,13 +815,13 @@ test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on 
     context: scope, scope, visibility: 'shared',
     baselineDescriptor: { sourceIdentity: shared.sourceIdentity },
     analysisVersion: 'av1', semanticVersion: 'sv1',
-    engineInput: { scope, sourceIdentity: shared.sourceIdentity, candidates, cues },
+    engineInput: { scope, sourceIdentity: shared.sourceIdentity, candidates, cues, legacyUnboundedSingleCut: true },
     issues: [],
   };
   const v10Reply = {
     schema: AI_STRUCTURE_VERSION,
-    prices: [{ id: 'c2', kind: 'current', evidence: [3] }],
-    plans: [['c0', 'c1', 'c2', 'c3'], ['c0', 'c1', 'c4', 'c2', 'c3']],
+    prices: [{ id: 'c2', kind: 'current', evidence: [4] }],
+    plans: [['c0', 'c1', 'c2', 'c3'], ['c0b', 'c1', 'c4', 'c2', 'c3']],
   };
   const sha = text => createHash('sha256').update(text).digest('hex');
   const service = createAiStructurePlans({

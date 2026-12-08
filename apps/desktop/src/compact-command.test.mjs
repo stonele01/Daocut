@@ -58,7 +58,7 @@ function submitDraft({ text = '/compact', active = false, attachments = [], agen
     followUpFilled: true, followUp: draft.text, agent, active,
     queued: false, queuedProductRange: { current: null }, productRange: null, followUpRefs: [],
     composerFiles: { files: draft.attachments, take: () => { calls.push('take'); return draft.attachments.splice(0); } },
-    compactPromptBlocker, t: translate,
+    compactPromptBlocker, productStructureBlocker: () => null, productStructureIntent: () => null, t: translate,
     setQueued: (value) => calls.push(['queued', value]),
     setFollowUpError: (value) => calls.push(['error', value]),
     asset: { id: 'turn:active' },

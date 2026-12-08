@@ -69,7 +69,7 @@ test('product-only request does not reuse another product cached analysis', asyn
     for (let i = 0; i < 100 && calls < 2; i++) await new Promise(r => setTimeout(r, 10));
     assert.equal(calls, 2);
     await new Promise(r => setTimeout(r, 100));
-  } finally { await new Promise(r => setTimeout(r, 100)); await rm(root, { recursive: true, force: true }); }
+  } finally { await new Promise(r => setTimeout(r, 100)); await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
 });
 
 test('startup view failure releases reservation for an explicit retry', async () => {
@@ -94,5 +94,5 @@ test('startup view failure releases reservation for an explicit retry', async ()
     for (let i = 0; i < 100 && calls === 0; i++) await new Promise(r => setTimeout(r, 10));
     assert.equal(calls, 1);
     await new Promise(r => setTimeout(r, 100));
-  } finally { await new Promise(r => setTimeout(r, 100)); await rm(root, { recursive: true, force: true }); }
+  } finally { await new Promise(r => setTimeout(r, 100)); await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
 });

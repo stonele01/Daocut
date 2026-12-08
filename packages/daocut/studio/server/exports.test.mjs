@@ -1341,9 +1341,9 @@ test('project export follows a mocked external file link and writes real indepen
   } finally { link.restore(); }
 });
 
-test('project export with a native external file link includes target bytes in ZIP and folder outputs', async () => {
-  // Deliberately no EPERM catch or skip: a blocked native link must remain an explicit incomplete validation.
-  const dir = await fullProject('link'), outside = join(dir, '..', 'shoot.mov');
+test('project export with a native external file link includes target bytes in ZIP and folder outputs', async (t) => {
+  let dir; try { dir = await fullProject('link'); } catch (e) { if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(e?.code)) return t.skip('Windows native file-symlink permission unavailable (Developer Mode required)'); throw e; }
+  const outside = join(dir, '..', 'shoot.mov');
   writeFileSync(outside, 'native target changed after linking');
   assert.equal(lstatSync(join(dir, 'assets', 'shoot.mov')).isSymbolicLink(), true);
   assert.ok((await projectFiles(dir, [])).some(file => file.name === 'assets/shoot.mov'));

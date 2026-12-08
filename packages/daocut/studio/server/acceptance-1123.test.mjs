@@ -72,7 +72,9 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
     { text: '开头二模型空返回', startMs: 5000, endMs: 10000 },
     { text: '开头三被规则拒绝', startMs: 10000, endMs: 15000 },
     { text: '开头四尚未提交优先补发', startMs: 15000, endMs: 20000 },
-    { text: '核心卖点足够撑满二十二秒以上完整展示细节与实测质感效果而且越看越喜欢', startMs: 20000, endMs: 42000 },
+    { text: '核心卖点先讲清产品来源与基础配料', startMs: 20000, endMs: 27000 },
+    { text: '第二段完整展示细节与实测质感效果', startMs: 27000, endMs: 35000 },
+    { text: '第三段日常使用体感反馈越看越喜欢', startMs: 35000, endMs: 42000 },
     { text: '现在下单享优惠立刻拍下', startMs: 42000, endMs: 50000 },
   ];
   await writeFile(join(projPath, 'assets/live.vtt'), `WEBVTT\n\n${cues.map((c, i) => `${i + 1}\n${msToVtt(c.startMs)} --> ${msToVtt(c.endMs)}\n${c.text}\n`).join('\n')}`);
@@ -97,7 +99,9 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
         { firstCue: 2, lastCue: 2, tags: ['钩子'], subject: { kind: 'self', evidence: [2] }, opening: { group: '开三', followup: '卖点' } },
         { firstCue: 3, lastCue: 3, tags: ['钩子'], subject: { kind: 'self', evidence: [3] }, opening: { group: '开四', followup: '卖点' } },
         { firstCue: 4, lastCue: 4, tags: ['产品介绍', '卖点'], subject: { kind: 'self', evidence: [4] } },
-        { firstCue: 5, lastCue: 5, tags: ['行动指令'], subject: { kind: 'self', evidence: [5] } },
+        { firstCue: 5, lastCue: 5, tags: ['卖点'], subject: { kind: 'self', evidence: [5] } },
+        { firstCue: 6, lastCue: 6, tags: ['卖点'], subject: { kind: 'self', evidence: [6] } },
+        { firstCue: 7, lastCue: 7, tags: ['行动指令'], subject: { kind: 'self', evidence: [7] } },
       ],
       issues: [],
     }),
@@ -120,19 +124,21 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
       const oRej = byCue(2);
       const oUnsub = byCue(3);
       const uCore = byCue(4);
-      const uBuy = byCue(5);
+      const uCore2 = byCue(5);
+      const uCore3 = byCue(6);
+      const uBuy = byCue(7);
       if (oUnsub && parsed.openingIds.length === 1 && parsed.openingIds[0] === oUnsub) {
         return {
           schema: AI_STRUCTURE_VERSION,
           prices: [],
-          plans: [[oUnsub, uCore, uBuy]],
+          plans: [[oUnsub, uCore, uCore2, uCore3, uBuy]],
         };
       }
       return {
         schema: AI_STRUCTURE_VERSION,
         prices: [],
         plans: [
-          ...(oUsed ? [[oUsed, uCore, uBuy]] : []),
+          ...(oUsed ? [[oUsed, uCore, uCore2, uCore3, uBuy]] : []),
           ...(oRej ? [[oRej, uBuy]] : []), // rule_rejected: missing intro candidate (AI_REQUIRED_CONTENT), does not abort round
         ],
       };
@@ -178,7 +184,9 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
   const r0Input = JSON.parse(r0.request.input);
   const byCueId = idx => r0Input.units.find(u => Array.isArray(u.cueRange) && u.cueRange[0] === idx).id;
   const coreId = byCueId(4);
-  const buyId = byCueId(5);
+  const coreId2 = byCueId(5);
+  const coreId3 = byCueId(6);
+  const buyId = byCueId(7);
   const publicO2Id = byCueId(1);
   const publicO3Id = byCueId(2);
   const publicO4Id = byCueId(3);
@@ -217,14 +225,14 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
     submitted: true,
     openingIds: [publicO3Id],
     request: { ...r0.request, input: JSON.stringify({ ...r0Input, openingIds: [publicO3Id] }) },
-    response: { schema: AI_STRUCTURE_VERSION, prices: [], plans: [[publicO3Id, coreId, buyId]] },
+    response: { schema: AI_STRUCTURE_VERSION, prices: [], plans: [[publicO3Id, coreId, coreId2, coreId3, buyId]] },
   });
   await writeFile(spFile, JSON.stringify(savedDoc, null, 2));
 
   const sixCheck = await plans.status(projPath, req);
   const sixByText = Object.fromEntries(sixCheck.coverage.perOpening.map(o => [o.text, o]));
   assert.equal(sixByText['开头一原话一'].status, 'used');
-  assert.equal(sixByText['开头二模型空返回'].status, 'request_failed');
+  assert.equal(sixByText['开头二模型空返回'].status, 'retry_pending');
   assert.match(sixByText['开头二模型空返回'].reason, /504/);
   assert.equal(sixByText['开头三被规则拒绝'].status, 'submitted_pending');
   assert.equal(sixByText['开头三被规则拒绝'].reason, '已保存模型返回，待恢复校验');
@@ -267,6 +275,8 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
               candidates: [
                 { firstCue: 0, lastCue: 0, tags: ['钩子'], subject: { kind: 'self', evidence: [0] }, opening: { group: '豆浆开', followup: '卖点' } },
                 { firstCue: 1, lastCue: 1, tags: ['产品介绍', '卖点'], subject: { kind: 'self', evidence: [1] } },
+                { firstCue: 2, lastCue: 2, tags: ['卖点'], subject: { kind: 'self', evidence: [2] } },
+                { firstCue: 3, lastCue: 3, tags: ['卖点'], subject: { kind: 'self', evidence: [3] } },
               ],
               issues: [],
             };
@@ -307,22 +317,22 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
           return {
             schema: AI_STRUCTURE_VERSION,
             prices: [],
-            plans: [[byCue(0), byCue(1), byCue(2), byCue(3)]],
+            plans: [[byCue(0), byCue(1), byCue(2), byCue(3), byCue(4), byCue(5)]],
           };
         }
-        if (byCue(4)) {
-          const hookUnit = parsed.units.find(u => Array.isArray(u.cueRange) && u.cueRange[0] === 4);
+        if (byCue(6)) {
+          const hookUnit = parsed.units.find(u => Array.isArray(u.cueRange) && u.cueRange[0] === 6);
           return {
             schema: AI_STRUCTURE_VERSION,
-            prices: [{ id: hookUnit.id, kind: 'current', evidence: [4] }],
-            plans: [[hookUnit.id, byCue(5), byCue(6)]],
+            prices: [{ id: hookUnit.id, kind: 'current', evidence: [6] }],
+            plans: [[hookUnit.id, byCue(7), byCue(8)]],
           };
         }
         coatComposeCalls += 1;
         return {
           schema: AI_STRUCTURE_VERSION,
           prices: [],
-          plans: [[byCue(7), byCue(8), byCue(9)]],
+          plans: [[byCue(9), byCue(10), byCue(11)]],
         };
       },
     },
@@ -403,18 +413,20 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
     const allCues = [
       // 豆浆 (intervals i-soy-1, i-soy-2)
       { text: '豆浆黑豆香气扑鼻', startMs: 0, endMs: 5000 },
-      { text: '豆浆纯黑豆研磨配料干净喝着非常顺滑饱腹感特别强每天早上喝一杯', startMs: 5000, endMs: 25000 },
+      { text: '豆浆纯黑豆研磨配料干净', startMs: 5000, endMs: 12000 },
+      { text: '喝着非常顺滑饱腹感特别强', startMs: 12000, endMs: 19000 },
+      { text: '每天早上喝一杯营养满格', startMs: 19000, endMs: 25000 },
       { text: '今天刚才买到的', startMs: 30000, endMs: 34000 },
       { text: '我送你一袋豆浆正装', startMs: 34000, endMs: 39000 },
-      // 枣 (two-tier + ~24s short)
+      // 枣 (two-tier + ~20s short)
       { text: '新疆大红枣一袋只要15.9元想多囤选三袋组合只要39.9元', startMs: 40000, endMs: 48000 },
       { text: '每一颗红枣都是树上自然风干肉厚核小清甜不腻老人孩子都爱吃', startMs: 48000, endMs: 56000 },
       { text: '拍一袋或者三袋组合装都包邮到家', startMs: 56000, endMs: 60000 },
-      // 皮毛一体外套 (partial overlap on shared middle cue 76-82s: core=[68..82s], buy=[76..96s])
+      // 皮毛一体外套 (partial overlap on shared middle cue 72-76s: core=[68..76s], buy=[72..80s])
       { text: '这件皮毛一体外套版型超显瘦', startMs: 60000, endMs: 68000 },
-      { text: '防风保暖而且不显臃肿', startMs: 68000, endMs: 76000 },
-      { text: '冬季出门穿它一件就够了特别暖和', startMs: 76000, endMs: 82000 },
-      { text: '今天下单立减一百直接拍', startMs: 82000, endMs: 96000 },
+      { text: '防风保暖而且不显臃肿', startMs: 68000, endMs: 72000 },
+      { text: '冬季出门穿它一件就够了特别暖和', startMs: 72000, endMs: 76000 },
+      { text: '今天下单立减一百直接拍', startMs: 76000, endMs: 80000 },
     ];
     await writeFile(join(projPath, 'assets/live1123.vtt'), `WEBVTT\n\n${allCues.map((c, idx) => `${idx + 1}\n${msToVtt(c.startMs)} --> ${msToVtt(c.endMs)}\n${c.text}\n`).join('\n')}`);
     const created = await api('/api/projects', 'POST', { path: projPath, name: '11.23整场验收' });
@@ -451,6 +463,8 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
             candidates: [
               { firstCue: 0, lastCue: 0, tags: ['钩子'], subject: { kind: 'self', evidence: [0] }, opening: { group: '豆浆开', followup: '卖点' } },
               { firstCue: 1, lastCue: 1, tags: ['产品介绍', '卖点'], subject: { kind: 'self', evidence: [1] } },
+              { firstCue: 2, lastCue: 2, tags: ['卖点'], subject: { kind: 'self', evidence: [2] } },
+              { firstCue: 3, lastCue: 3, tags: ['卖点'], subject: { kind: 'self', evidence: [3] } },
             ],
             issues: [],
           };
@@ -543,8 +557,8 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
     const coatDone = await waitStructure(coatQuery);
     assert.equal(coatDone.plans.length, 1, JSON.stringify(coatDone.issues));
     assert.equal(coatDone.plans[0].audioDeduped, true);
-    assert.equal(coatDone.plans[0].clips[1].endMs, 82000);
-    assert.equal(coatDone.plans[0].clips[2].startMs, 82000, 'partial boundary overlap trimmed without touching candidates');
+    assert.equal(coatDone.plans[0].clips[1].endMs, 76000);
+    assert.equal(coatDone.plans[0].clips[2].startMs, 76000, 'partial boundary overlap trimmed without touching candidates');
 
     const ovAfterCompose = await api(`/api/projects/${projectId}/overview-summary`);
     assert.equal(ovAfterCompose.productsWithoutFirstPlan, 0);

@@ -18,8 +18,9 @@ before(() => {
   writeFileSync(join(root, 'Films', 'Launch', 'film.html'), '<!doctype html>');
   writeFileSync(join(root, 'a file.txt'), 'x');
   writeFileSync(join(outside, 'film.html'), '<!doctype html>');
-  symlinkSync(outside, join(root, 'out-link'), 'dir');
-  symlinkSync(join(root, 'Films'), join(root, 'films-link'), 'dir');
+  const dirLink = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(outside, join(root, 'out-link'), dirLink);
+  symlinkSync(join(root, 'Films'), join(root, 'films-link'), dirLink);
 });
 
 const refused = async (path, code) => assert.rejects(browseFolder(path, { root }), (e) => e instanceof BrowseError && e.code === code, path);

@@ -36,7 +36,17 @@ for (const destination of ['folder', 'jianying']) test(`selected public and priv
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) throw Error('Real model or external network forbidden');
     return realFetch(input, options);
   });
-  await run('ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25', '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000', '-t', '2', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', join(root, 'assets/live.mp4')], { windowsHide: true, timeout: 15000 });
+  await run('ffmpeg', [
+    '-v', 'error', '-nostdin',
+    '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=25:d=0.6',
+    '-f', 'lavfi', '-i', 'color=c=green:s=320x180:r=25:d=0.6',
+    '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=25:d=0.8',
+    '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000:duration=2',
+    '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]',
+    '-map', '[v]', '-map', '3:a',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart',
+    join(root, 'assets/live.mp4'),
+  ], { windowsHide: true, timeout: 15000 });
   const project = { id: 'integration-parent', name: '合成结构视频', path: root };
   const scope = { sourceId: 'source', productId: 'product', intervalId: 'lecture', startMs: 0, endMs: 2000 };
   await writeFile(join(root, '.film/id'), `${project.id}\n`);
@@ -95,18 +105,48 @@ for (const destination of ['folder', 'jianying']) test(`selected public and priv
   if (destination === 'jianying') assert.ok(drafts.every(draft => dirname(draft.folder) === chosenFolder), 'draft folders are direct children listed by Jianying');
   assert.equal(await readFile(join(chosenFolder, '其他人已有草稿', 'draft_info.json'), 'utf8'), 'unchanged colleague draft');
   const videos = info => info.tracks.filter(track => track.type === 'video').flatMap(track => track.segments).sort((a, b) => a.target_timerange.start - b.target_timerange.start);
-  assert.deepEqual(videos(drafts[0].info).map(segment => segment.source_timerange), [{ start: 0, duration: 400000 }, { start: 600000, duration: 400000 }, { start: 1400000, duration: 400000 }]);
-  assert.deepEqual(videos(drafts[1].info).map(segment => segment.source_timerange), [{ start: 640000, duration: 360000 }, { start: 40000, duration: 360000 }, { start: 1400000, duration: 360000 }]);
+  const materialById = info => new Map(info.materials.videos.map(item => [item.id, item]));
+  assert.deepEqual(videos(drafts[0].info).map(segment => segment.source_timerange), [{ start: 0, duration: 400000 }, { start: 0, duration: 400000 }, { start: 0, duration: 400000 }]);
+  assert.deepEqual(videos(drafts[1].info).map(segment => segment.source_timerange), [{ start: 0, duration: 360000 }, { start: 0, duration: 360000 }, { start: 0, duration: 360000 }]);
+  const dominantColor = async file => {
+    const { stdout } = await run('ffmpeg', ['-v', 'error', '-nostdin', '-ss', '0.1', '-i', file, '-frames:v', '1', '-vf', 'scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { windowsHide: true, encoding: 'buffer', timeout: 10000 });
+    assert.equal(stdout.length, 3, `expected 1 RGB pixel from ${file}`);
+    const [r, g, b] = stdout;
+    return r > g + 80 && r > b + 80 ? 'red' : g > r + 80 && g > b + 80 ? 'green' : b > r + 80 && b > g + 80 ? 'blue' : `rgb(${r},${g},${b})`;
+  };
+  const expectedOrder = [
+    { snap: '001', ranges: ['0,0.4', '0.6,1', '1.4,1.8'], captions: ['公共钩子', '公共卖点', '公共逼单'], colors: ['red', 'green', 'blue'] },
+    { snap: '002', ranges: ['0.64,1', '0.04,0.4', '1.4,1.76'], captions: ['私人卖点B', '私人钩子B', '私人逼单B'], colors: ['green', 'red', 'blue'] },
+  ];
   const text = info => info.materials.texts.map(item => JSON.parse(item.content).text).join(' ');
   assert.match(text(drafts[0].info), /公共钩子/); assert.doesNotMatch(text(drafts[0].info), /私人|导出后/);
   assert.match(text(drafts[1].info), /私人卖点B/); assert.match(text(drafts[1].info), /私人钩子B/); assert.doesNotMatch(text(drafts[1].info), /公共|导出后/);
-  const snapshotA = join(finished.storageFolder, '_snapshots/001/assets/live.mp4'), snapshotB = join(finished.storageFolder, '_snapshots/002/assets/live.mp4');
   assert.deepEqual((await readdir(join(finished.storageFolder, '_snapshots'))).sort(), ['001', '002']);
-  const mediaNames = await readdir(join(finished.storageFolder, '_media')); assert.equal(mediaNames.length, 1);
-  const media = join(finished.storageFolder, '_media', mediaNames[0]);
-  const [aInfo, bInfo, mediaInfo, originalInfo] = await Promise.all([snapshotA, snapshotB, media, join(root, 'assets/live.mp4')].map(path => stat(path)));
-  assert.equal(aInfo.ino, bInfo.ino); assert.equal(aInfo.ino, mediaInfo.ino); assert.notEqual(aInfo.ino, originalInfo.ino);
-  for (const [index, draft] of drafts.entries()) assert.ok(draft.info.materials.videos.every(material => resolve(material.path) === resolve(index ? snapshotB : snapshotA)));
+  const mediaFiles = (await readdir(join(finished.storageFolder, '_media'))).filter(name => name.endsWith('.mp4'));
+  assert.equal(mediaFiles.length, 6, `all 6 distinct cuts materialize under _media (${mediaFiles.length})`);
+  const mediaInos = new Set(await Promise.all(mediaFiles.map(async name => (await stat(join(finished.storageFolder, '_media', name))).ino)));
+  const originalInfo = await stat(join(root, 'assets/live.mp4'));
+  for (const [index, draft] of drafts.entries()) {
+    const spec = expectedOrder[index];
+    const snapRoot = resolve(finished.storageFolder, '_snapshots', spec.snap);
+    const snapFilm = await readFile(join(snapRoot, 'film.html'), 'utf8');
+    const foundRanges = [...snapFilm.matchAll(/assets\/live\.mp4#t=([0-9.,]+)/g)].map(match => match[1]);
+    assert.deepEqual(foundRanges, spec.ranges, `snapshot ${spec.snap} preserves exact original source ranges in order`);
+    const expectedDir = resolve(snapRoot, 'selected-export', 'assets');
+    const mats = materialById(draft.info);
+    const orderedMats = videos(draft.info).map(segment => mats.get(segment.material_id));
+    assert.deepEqual(orderedMats.map(material => basename(material.path)), ['selected-1.mp4', 'selected-2.mp4', 'selected-3.mp4'], `draft ${spec.snap} segments reference materialized cuts in exact order`);
+    for (let i = 0; i < orderedMats.length; i++) {
+      const material = orderedMats[i];
+      assert.equal(dirname(resolve(material.path)), expectedDir);
+      const info = await stat(material.path);
+      assert.ok(mediaInos.has(info.ino), 'draft video must hard-link to _media cut');
+      assert.notEqual(info.ino, originalInfo.ino);
+      const cutVtt = await readFile(join(expectedDir, `selected-${i + 1}.vtt`), 'utf8');
+      assert.match(cutVtt, new RegExp(spec.captions[i]), `cut ${i + 1} in draft ${spec.snap} carries expected source speech`);
+      assert.equal(await dominantColor(material.path), spec.colors[i], `cut ${i + 1} in draft ${spec.snap} decodes to expected source color`);
+    }
+  }
   assert.deepEqual(await protectedBytes(root, protectedFiles), before); assert.deepEqual(await protectedBytes(draftC.root, cFiles), cBefore);
   assert.equal(await readFile(join(draftB.root, 'film.html'), 'utf8'), laterFilm);
   assert.equal((await listStructureDrafts(root)).length, 2, 'public A export does not create a visible personal draft');

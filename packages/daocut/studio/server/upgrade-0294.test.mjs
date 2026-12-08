@@ -329,7 +329,7 @@ test('speech-granularity trims filler boundaries while protecting emotion hooks,
     { text: '所以呢' },
   ];
   const trimmed = trimFillerBoundaryCues({ firstCue: 0, lastCue: 3 }, cues);
-  assert.deepEqual(trimmed, { firstCue: 1, lastCue: 2, trimmedLeadingCount: 1, trimmedTrailingCount: 1 });
+  assert.deepEqual(trimmed, { firstCue: 1, lastCue: 2, trimmedLeadingCount: 1, trimmedTrailingCount: 1, trimmedAssistantEvidence: false });
 
   // Protect emotion cue at index 0
   const emotionCues = [{ text: '疯了！', emotion: 'excited' }, { text: '只要29块9' }, { text: '就是说' }];

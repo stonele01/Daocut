@@ -16,7 +16,7 @@ import { applyProductEdit } from '../ui/src/lib/product-manual.ts';
 import { updateProductAnalysis } from './product-analysis.mjs';
 const Database = createRequire(new URL('../../../../apps/company-service/package.json', import.meta.url))('better-sqlite3');
 const sha = value => createHash('sha256').update(value).digest('hex');
-const base = resolve('../../.tmp/shared-existing-20261105/publication');
+const base = resolve(import.meta.dirname, '../../../../.tmp/shared-existing-20261105/publication');
 test('structure-plan results never enter legacy discovery or analysis import routes', async t => {
   const f = await fixture(t), service = f.make();
   const descriptor = await service.shared.prepareExisting(f.roots[0], f.source, { action: 'structure-plans', scope: { startMs: 0, endMs: 20000 }, count: 0, provenance: { kind: 'structure-plans-v1' }, payload: { input: 'synthetic' } });
