@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { DISCOVER_PRODUCTS_PROMPT, PREVIOUS_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT } from './approved-prompts.mjs';
+import { DISCOVER_PRODUCTS_PROMPT, PREVIOUS_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V5_DISCOVER_PRODUCTS_PROMPT } from './approved-prompts.mjs';
 import { extractSpokenPrices } from './spoken-price.mjs';
+import { extractCurrentPriceAmount } from './product-final-price.mjs';
 
 export const DISCOVERY_VERSION = 'product-discovery-v1';
 export const PREVIOUS_DISCOVERY_PROMPT = `你只检查直播转写，没有检查原音或画面。识别完整商品讲解，不将简短提及、闲聊、过渡、混讲当作完整讲解。相同商品返场保留独立范围，不包住中间其他商品。不同规格或套装、证据不足的别名不能强行合并。时间由程序按原片 cue 恢复，只输出输入中的全局 cue 索引。跨窗口可以引用上下文，不能臆造窗口外索引。已知商品只供核对：复用 key 必须同名同规格；不同叫法合并必须给 matchKey、matchEvidence 和 matchReason，规格不明则 identityUncertain:true。所有 evidence 是输入中的 cue 索引。输出 JSON {products:[{key,name,variant:"",aliases:[{name,evidence:[0]}],evidence:[0],identityUncertain:false,matchKey?,matchEvidence?:[0],matchReason?:""}],ranges:[{key:"商品key或null",firstCue:0,lastCue:1,kind:"lecture|mixed|mention|uncertain|transition",reason:"依据",evidence:[0]}],issues:["问题"]}。lecture 才可关联商品，其他内容 key 必须 null。每个范围至少有一句证据。名称不明确或身份存疑可保留待确认商品，但必须说明。不得声称看到了画面或确认了画面内容。`;
@@ -8,6 +9,7 @@ export const PREVIOUS_CONTEXT_DISCOVERY_PROMPT = PREVIOUS_DISCOVER_PRODUCTS_PROM
 export const PREVIOUS_CHAT_DISCOVERY_PROMPT = PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT;
 export const PREVIOUS_BOUNDARY_DISCOVERY_PROMPT = PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT;
 export const PREVIOUS_V4_DISCOVERY_PROMPT = PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT;
+export const PREVIOUS_V5_DISCOVERY_PROMPT = PREVIOUS_V5_DISCOVER_PRODUCTS_PROMPT;
 export const DISCOVERY_PROMPT = DISCOVER_PRODUCTS_PROMPT;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const id = (kind, value) => `${kind}-${hash(value).slice(0, 24)}`;
@@ -131,15 +133,15 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
   // explicitly described conversational interruption; other transitions stay separate.
   const chatTransition = range => range.kind === 'transition'
     && (
-      /闲聊|聊天|感谢|互动|寒暄|杂谈|日常|运费|行李箱|快递/u.test(range.reason)
+      /闲聊|聊天|感谢|互动|寒暄|杂谈|日常|运费|行李箱|快递|故事|经历|分享|背景|穿插|插曲/u.test(range.reason)
       || ((range.lastCue - range.firstCue) <= 15
         && Number.isInteger(range.firstCue) && Number.isInteger(range.lastCue)
         && cues[range.firstCue] && cues[range.lastCue]
         && (cues[range.lastCue].endMs - cues[range.firstCue].startMs) <= 25_000
-        && /计数|拿货|衔接|互动|停顿|稍等|未展开/u.test(range.reason)
-        && !cues.slice(range.firstCue, range.lastCue + 1).some(cue => switchProduct.test(cue.text)))
+        && /计数|拿货|衔接|互动|停顿|稍等|未展开/u.test(range.reason))
     )
-    && !/换品|换款|切换|转入|返场|结束.*讲解|讲解.*结束|下一个|下一款/u.test(range.reason);
+    && !cues.slice(range.firstCue, range.lastCue + 1).some(cue => switchProduct.test(cue.text))
+    && !/换品|换款|切换|转入|返场|结束.*讲解|讲解.*结束|下一个|下一款|另一|其他|下[一]?[款个件]/u.test(range.reason);
   const chatGap = (last, first) => {
     const gap = cues.slice(last + 1, first);
     const acknowledgement = /^(?:嗯+|啊+|哦+|呃+|对|对的|是|是的|好的|好|没错)[。！!，,？?\s]*$/u;
@@ -491,6 +493,16 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
     for (const product of [first, second]) if (!product.review.includes(warning)) product.review.push(warning);
     issues.push(warning);
   }
+  const isGapCoveredByStoryOrChat = (lastCue, firstCue) => {
+    if (firstCue <= lastCue + 1) return true;
+    const ackRe = /^(?:嗯+|啊+|哦+|呃+|对|对的|是|是的|好的|好|没错)[。！!，,？?\s]*$/u;
+    for (let idx = lastCue + 1; idx < firstCue; idx++) {
+      if (ackRe.test(String(cues[idx]?.text ?? '').trim())) continue;
+      const covered = chitchat.some(c => c.kind === 'transition' && c.firstCue <= idx && c.lastCue >= idx);
+      if (!covered) return false;
+    }
+    return true;
+  };
   const merged = [];
   for (const range of accepted) {
     const prev = merged.findLast(old => {
@@ -504,16 +516,114 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
         && continuous(old.lastCue, range.firstCue)
         && !switchProduct.test(`${cues[old.lastCue].text} ${cues[range.firstCue].text}`)
         && !accepted.some(other => other.productId !== old.productId && other.firstCue < range.firstCue && other.lastCue > old.lastCue);
+      const shortUncoveredGap = range.firstCue > old.lastCue
+        && (range.firstCue - old.lastCue - 1) <= 5
+        && (cues[range.firstCue].startMs - cues[old.lastCue].endMs) <= 15_000;
+      const gapCovered = isGapCoveredByStoryOrChat(old.lastCue, range.firstCue);
       const throughChat = (adjacent || old.windowIndices.at(-1) === range.windowIndices[0] && old.scopeStatus === 'confirmed' && range.scopeStatus === 'confirmed') && chatGap(old.lastCue, range.firstCue)
+        && (shortUncoveredGap || gapCovered)
         && !accepted.some(other => other.productId !== old.productId && other.firstCue < range.firstCue && other.lastCue > old.lastCue)
         && !unassigned.some(other => !chatTransition(other) && other.firstCue < range.firstCue && other.lastCue > old.lastCue);
-      return throughChat || (range.firstCue <= old.lastCue || sameWindow || adjacent && continuous(old.lastCue, range.firstCue)) && !unassigned.some(u => u.firstCue <= range.firstCue && u.lastCue >= old.lastCue);
+      const throughStoryBridge = old.scopeStatus === 'confirmed' && range.scopeStatus === 'confirmed'
+        && gapCovered
+        && !hasConflictingBoundaryStyleOrPrice(old, range, products.find(p => p.id === old.productId)?.variant, products.find(p => p.id === range.productId)?.variant)
+        && !cues.slice(old.lastCue, range.firstCue + 1).some(cue => switchProduct.test(cue.text))
+        && !accepted.some(other => other.productId !== old.productId && other.firstCue < range.firstCue && other.lastCue > old.lastCue)
+        && !unassigned.some(other => !chatTransition(other) && other.firstCue < range.firstCue && other.lastCue > old.lastCue);
+      return throughChat || throughStoryBridge || (range.firstCue <= old.lastCue || sameWindow || adjacent && continuous(old.lastCue, range.firstCue)) && !unassigned.some(u => u.firstCue <= range.firstCue && u.lastCue >= old.lastCue);
     });
-    if (prev) { prev.lastCue = Math.max(prev.lastCue, range.lastCue); prev.endMs = Math.max(prev.endMs, range.endMs); prev.windowIndices = [...new Set([...prev.windowIndices, ...range.windowIndices])]; prev.evidence.push(...range.evidence); if (prev.scopeStatus === 'uncertain' || range.scopeStatus === 'uncertain') prev.scopeStatus = 'uncertain'; else if (prev.scopeStatus !== range.scopeStatus) delete prev.scopeStatus; }
+    if (prev) {
+      const mergedGapMs = range.firstCue > prev.lastCue ? cues[range.firstCue].startMs - cues[prev.lastCue].endMs : 0;
+      prev.lastCue = Math.max(prev.lastCue, range.lastCue);
+      prev.endMs = Math.max(prev.endMs, range.endMs);
+      prev.windowIndices = [...new Set([...prev.windowIndices, ...range.windowIndices])];
+      prev.evidence.push(...range.evidence);
+      if (mergedGapMs > 180_000) {
+        const note = '同一商品跨较长故事间隔连续合并，请核对中间区间是否全为同品内容';
+        if (!prev.review.includes(note)) prev.review.push(note);
+      }
+      if (prev.scopeStatus === 'uncertain' || range.scopeStatus === 'uncertain') prev.scopeStatus = 'uncertain';
+      else if (prev.scopeStatus !== range.scopeStatus) delete prev.scopeStatus;
+    }
     else merged.push({ ...range });
   }
   const intervalIds = new Set();
-  const intervals = merged.map(range => ({ ...range, id: id('interval', [sourceId, range.productId, range.firstCue, range.lastCue]) })).filter(range => { if (intervalIds.has(range.id)) return false; intervalIds.add(range.id); return true; });
+  const rawIntervals = merged.map(range => ({ ...range, id: id('interval', [sourceId, range.productId, range.firstCue, range.lastCue]) })).filter(range => { if (intervalIds.has(range.id)) return false; intervalIds.add(range.id); return true; });
+  const LIVE_SELL_ACTION_RE = /(?:上链接|(?:去|在|上|看|点)?(?:一号链接|二号链接|小黄车)(?:里|里面|上)?(?:直接|赶紧|去|来)?(?:拍|抢|下单|锁单)|拼手速|321|三二一|改价|改到|改成|直接拍|赶紧抢|下单|锁单|拍下|拍一发|到手价|成交价|破价|(?:喜欢的?|需要的?|想要的?)拍|拍(?:它|这个|这件|这款|一下)|给你们拍)/u;
+  const LECTURE_SUBSTANCE_RE = /(?:面料|材质|成分|版型|尺码|含量|填充|克重|白鸭绒|鹅绒|纯棉|羊毛|羊绒|牛皮|纯牛皮|显瘦|加厚|防风|防泼水|透气|亲肤|弹力|工艺|走线|刺绣|毛巾绣|保质期|送.*赠)/u;
+  const FUTURE_PREVIEW_CLAUSE_RE = /(?:明天|下次|下场|下回|待会|一会|等会|下播前?|预告|剧透)[^，,。！？!?；;]*(?:[，,]\s*(?!现在|马上|今天|赶紧|拼手速)(?:到手价?|破价|改到|改成|上链接|一号链接|二号链接|小黄车)[^，,。！？!?；;]*)?/gu;
+  const hasCurrentLiveSellAction = (txt) => {
+    const nonFuture = String(txt ?? '').replace(FUTURE_PREVIEW_CLAUSE_RE, ' ');
+    if (LIVE_SELL_ACTION_RE.test(nonFuture)) return true;
+    if (LECTURE_SUBSTANCE_RE.test(nonFuture)) return true;
+    return extractCurrentPriceAmount(nonFuture) !== null;
+  };
+  const ENDING_PREVIEW_RE = /(?:明天(?:给你们|再)?(?:上|讲|播|来)|下(?:次|场|回)(?:给你们|再)?(?:上|讲|播)|下播前?(?:预告|剧透)|(?:预告|剧透)一下|留到明天|改天再(?:讲|上|播)|今天不上了|先不上了)/u;
+  const OPENING_WARMUP_RE = /(?:刚开播|先暖场|开场(?:预告|暖场|福利)|今天(?:整场)?预告|待会(?:给你们)?(?:上|讲)|一会(?:给你们)?(?:上|讲)|等会(?:给你们)?(?:上|讲)|先把人数|先等一下人|开播福利预告)/u;
+  const skippedBoundaryProductIds = new Set();
+  const orderedIntervalIndices = rawIntervals
+    .map((iv, idx) => ({ iv, idx }))
+    .sort((a, b) => a.iv.firstCue - b.iv.firstCue || a.iv.lastCue - b.iv.lastCue)
+    .map(entry => entry.idx);
+  const droppedIntervalIndices = new Set();
+  if (orderedIntervalIndices.length >= 1) {
+    const firstIdx = orderedIntervalIndices[0];
+    const firstIv = rawIntervals[firstIdx];
+    const firstText = cues.slice(firstIv.firstCue, firstIv.lastCue + 1).map(c => c.text).join('');
+    if (firstIv.startMs <= 180_000
+      && (firstIv.endMs - firstIv.startMs) <= 60_000
+      && (OPENING_WARMUP_RE.test(firstText) || /暖场|开场预告|整场预告/u.test(firstIv.reason ?? ''))
+      && !hasCurrentLiveSellAction(firstText)) {
+      droppedIntervalIndices.add(firstIdx);
+      skippedBoundaryProductIds.add(firstIv.productId);
+      chitchat.push({
+        sourceId,
+        startMs: firstIv.startMs,
+        endMs: firstIv.endMs,
+        firstCue: firstIv.firstCue,
+        lastCue: firstIv.lastCue,
+        windowIndices: firstIv.windowIndices,
+        evidence: firstIv.evidence,
+        reason: '开场暖场预告，跳过分析与拼结构',
+        review: ['仅依据转写，画面待核实'],
+        origin: 'ai-discovery',
+        discoveryRunId: runId,
+        kind: 'transition',
+      });
+    }
+    const lastIdx = orderedIntervalIndices.at(-1);
+    if (lastIdx !== undefined && !droppedIntervalIndices.has(lastIdx)) {
+      const lastIv = rawIntervals[lastIdx];
+      const lastText = cues.slice(lastIv.firstCue, lastIv.lastCue + 1).map(c => c.text).join('');
+      if ((lastIv.endMs - lastIv.startMs) <= 90_000
+        && (durationMs - lastIv.startMs) <= Math.max(180_000, durationMs * 0.12)
+        && (ENDING_PREVIEW_RE.test(lastText) || /预告|剧透|下播/u.test(lastIv.reason ?? ''))
+        && !hasCurrentLiveSellAction(lastText)) {
+        droppedIntervalIndices.add(lastIdx);
+        skippedBoundaryProductIds.add(lastIv.productId);
+        chitchat.push({
+          sourceId,
+          startMs: lastIv.startMs,
+          endMs: lastIv.endMs,
+          firstCue: lastIv.firstCue,
+          lastCue: lastIv.lastCue,
+          windowIndices: lastIv.windowIndices,
+          evidence: lastIv.evidence,
+          reason: '结尾预告片段，跳过分析与拼结构',
+          review: ['仅依据转写，画面待核实'],
+          origin: 'ai-discovery',
+          discoveryRunId: runId,
+          kind: 'transition',
+        });
+      }
+    }
+  }
+  const intervals = droppedIntervalIndices.size
+    ? rawIntervals.filter((_, idx) => !droppedIntervalIndices.has(idx))
+    : rawIntervals;
+  const finalProducts = skippedBoundaryProductIds.size
+    ? products.filter(p => !skippedBoundaryProductIds.has(p.id) || intervals.some(iv => iv.productId === p.id))
+    : products;
   const seen = new Set();
   const pending = unassigned.filter(range => { const key = JSON.stringify([range.firstCue, range.lastCue, range.kind]); if (seen.has(key)) return false; seen.add(key); return true; }).map(range => ({ ...range, id: id('unassigned', [sourceId, range.firstCue, range.lastCue, range.kind]) }));
   const silentChitchat = chitchat.map(range => ({ ...range, id: id('chitchat', [sourceId, range.firstCue, range.lastCue, range.kind]) }));
@@ -527,7 +637,7 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
       pending.push({ id: id('unassigned', [sourceId, start, n - 1, 'uncovered']), sourceId, startMs: cues[start].startMs, endMs: Math.max(...cues.slice(start, n).map(c => c.endMs)), firstCue: start, lastCue: n - 1, kind: 'uncertain', reason: '模型未归属的转写，待人工确认', evidence: [], review: ['画面待核实'], origin: 'ai-discovery', discoveryRunId: runId }); start = null;
     }
   }
-  return { runId, sourceId, version: DISCOVERY_VERSION, products, intervals, unassigned: pending.sort((a, b) => a.startMs - b.startMs), ...(silentChitchat.length ? { chitchat: silentChitchat.sort((a, b) => a.startMs - b.startMs) } : {}), issues: [...new Set([...issues, '仅检查转写，未检查原音及画面'])], windows: windows.length };
+  return { runId, sourceId, version: DISCOVERY_VERSION, products: finalProducts, intervals, unassigned: pending.sort((a, b) => a.startMs - b.startMs), ...(silentChitchat.length ? { chitchat: silentChitchat.sort((a, b) => a.startMs - b.startMs) } : {}), issues: [...new Set([...issues, '仅检查转写，未检查原音及画面'])], windows: windows.length };
 }
 
 export async function discoverProducts({ sourceId, runId, durationMs, cues: input, client, maxBytes, contextCues, completed = [], onWindow = async () => {} }) {

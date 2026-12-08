@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { extractSpokenPrices, parseSpokenAmountToken } from './spoken-price.mjs';
+import { extractSpokenPrices, isPureRestoreOriginalPriceQuote, isRestoreOriginalPriceClause, parseSpokenAmountToken, stripRestoreOriginalPriceSpans } from './spoken-price.mjs';
 import { healMainLectureSubjectAttribution } from './text-structure.mjs';
 
 const sharedHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -25,11 +25,14 @@ const CROSS_SUBTRACTION_RE = new RegExp(`^(?:立减|直降|再减|减)\\s*(${SUB
 export function extractCurrentPriceAmount(text) {
   const source = String(text ?? '').trim();
   if (!source) return null;
-  const clauses = source.split(/[，,。！？!?；;]+/u).map(s => s.trim()).filter(Boolean);
+  const effectiveSource = stripRestoreOriginalPriceSpans(source);
+  if (!effectiveSource) return null;
+  const clauses = effectiveSource.split(/[，,。！？!?；;]+/u).map(s => s.trim()).filter(Boolean);
   const candidates = [];
   let sawMultiPackOffer = false;
   for (const clause of clauses) {
     if (UNIT_BREAKDOWN_RE.test(clause)) continue;
+    if (isRestoreOriginalPriceClause(clause)) continue;
     if (candidates.length && sawMultiPackOffer && SINGLE_UNIT_HEAD_RE.test(clause)) continue;
     if (CHALLENGE_COMPARE_RE.test(clause) && !/(?:改价|改成|改了|清货|清仓|破价|合共|我卖)/u.test(clause)) continue;
     DEAL_MARKER_RE.lastIndex = 0;

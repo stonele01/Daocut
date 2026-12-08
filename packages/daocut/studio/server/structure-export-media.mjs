@@ -84,17 +84,33 @@ export async function chooseHardwareEncoder(facts, { exclude = [] } = {}) {
   return hardwareEncoder('h264', have);
 }
 
-async function encode(source, range, facts, part, preroll, { signal, encodeTimeoutMs, videoEncoder = null, faststart = true } = {}) {
+function formatCfrRate(rawFps, rFps = undefined) {
+  for (const candidate of [rFps, rawFps]) {
+    const fps = Number(candidate);
+    if (!Number.isFinite(fps) || fps < 1 || fps > 240) continue;
+    for (const base of [24, 30, 60]) {
+      if (Math.abs(fps - (base * 1000) / 1001) < 0.01) return `${base * 1000}/1001`;
+    }
+    const rounded = Math.round(fps);
+    if (Math.abs(fps - rounded) < 0.01) return String(rounded);
+  }
+  const fps = Number(rawFps);
+  if (!Number.isFinite(fps) || fps < 1 || fps > 240) return '30';
+  return String(Math.round(fps * 1000) / 1000);
+}
+
+async function encode(source, range, facts, part, preroll, { signal, encodeTimeoutMs, videoEncoder = null, faststart = true, fpsMode = 'passthrough', tailPad = 0 } = {}) {
   checkAborted(signal);
   const fps = facts.fps || 30;
   const bits = Math.max(6_000_000, Math.min(24_000_000, Math.round((facts.w || 1080) * (facts.h || 1920) * fps * 0.22)));
+  const fpsArgs = fpsMode === 'cfr' ? ['-fps_mode', 'cfr', '-r', formatCfrRate(fps, facts.rFps)] : ['-fps_mode', 'passthrough'];
   const video = facts.hasVideo
     ? [
       '-map', '0:v:0',
       ...(videoEncoder
         ? hardwareOptions(videoEncoder, bits, { gop: Math.max(15, Math.round(fps * 2)), forcedIdr: true })
         : ['-c:v', 'libx264', '-preset', 'superfast', '-crf', '18', '-threads', '2']),
-      '-pix_fmt', videoEncoder ? hardwarePixelFormat(videoEncoder) : 'yuv420p', '-fps_mode', 'passthrough',
+      '-pix_fmt', videoEncoder ? hardwarePixelFormat(videoEncoder) : 'yuv420p', ...fpsArgs,
     ]
     : ['-vn'];
   const audio = facts.hasAudio ? ['-map', '0:a:0', '-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac', '-b:a', '192k'] : ['-an'];
@@ -105,7 +121,7 @@ async function encode(source, range, facts, part, preroll, { signal, encodeTimeo
     const seek = Math.max(0, range.from - preroll);
     const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', '-v', 'error', '-y', ...(seek > 0 ? ['-ss', String(seek)] : []), '-i', source.sourcePath,
       ...(range.from > seek ? ['-ss', String(range.from - seek)] : []),
-      '-t', String(range.to - range.from), ...video, ...audio, '-sn', '-dn', ...(faststart ? ['-movflags', '+faststart'] : []), part], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      '-t', String(range.to - range.from + tailPad), ...video, ...audio, '-sn', '-dn', ...(faststart ? ['-movflags', '+faststart'] : []), part], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     let message = '', settled = false, timedOut = false, aborted = false;
     const finish = (fn, arg) => {
       if (settled) return;
@@ -137,22 +153,38 @@ async function encode(source, range, facts, part, preroll, { signal, encodeTimeo
   });
 }
 
-function coversRange(actual, duration, fps) {
-  const tolerance = Math.max(0.08, 2 / (fps || 30));
-  return Math.abs(actual.duration - duration) <= tolerance && actual.trackTimes?.length > 0 &&
-    actual.trackTimes.every(track => Math.abs(track.start) <= tolerance && Math.abs(track.start + track.duration - duration) <= tolerance);
+function coversRange(actual, duration, fps, tailPad = 0) {
+  const upperTolerance = tailPad + Math.max(0.08, 2 / (fps || 30));
+  const videoStartMax = Math.max(0.02, 0.65 / (fps || 30));
+  const audioStartMax = Math.max(0.04, 1.5 / (fps || 30));
+  return Number.isFinite(actual.duration)
+    && actual.duration >= duration - 0.015
+    && actual.duration <= duration + upperTolerance
+    && actual.trackTimes?.length > 0
+    && actual.trackTimes.every(track => {
+      const startOk = track.kind === 'video'
+        ? track.start >= -0.03 && track.start <= videoStartMax
+        : Math.abs(track.start) <= audioStartMax;
+      return startOk
+        && track.duration >= duration - 0.015
+        && track.start + track.duration >= duration - 0.015
+        && track.start + track.duration <= duration + upperTolerance;
+    });
 }
 
 export async function encodeVerifiedRange(source, range, facts, part, options = {}) {
   const duration = range.to - range.from;
+  const tailPad = Number.isFinite(facts.duration) ? Math.min(0.034, Math.max(0, facts.duration - range.to)) : 0;
   // Transport streams may seek to an inter frame. Decode ahead of the cut to obtain its references.
   const windows = facts.formatName === 'mpegts' ? [4, 15, 60] : [0, 10, 60];
   let hw = options.hardware === false ? null : await chooseHardwareEncoder(facts, { exclude: options.excludeEncoders });
   let actual;
-  const runAndProbe = async (preroll, videoEncoder) => {
+  let swProbed = false;
+  const matchesTracks = probed => probed.hasVideo === facts.hasVideo && probed.hasAudio === facts.hasAudio && coversRange(probed, duration, facts.fps, tailPad);
+  const runAndProbe = async (preroll, videoEncoder, fpsMode = 'passthrough') => {
     __structureExportStats.encodes += 1;
     __structureExportStats.lastEncoder = videoEncoder || 'libx264';
-    await encode(source, range, facts, part, preroll, { ...options, videoEncoder });
+    await encode(source, range, facts, part, preroll, { ...options, videoEncoder, fpsMode, tailPad });
     const probed = await probeSource(part, true, { signal: options.signal });
     checkAborted(options.signal);
     return probed;
@@ -162,10 +194,17 @@ export async function encodeVerifiedRange(source, range, facts, part, options = 
     if (hw) {
       try {
         actual = await runAndProbe(preroll, hw);
-        if (actual.hasVideo === facts.hasVideo && actual.hasAudio === facts.hasAudio && coversRange(actual, duration, facts.fps)) return actual;
-        broken(hw);
-        hw = null;
-        actual = await runAndProbe(preroll, null);
+        if (matchesTracks(actual)) return actual;
+        if (!swProbed) {
+          swProbed = true;
+          const sw = await runAndProbe(preroll, null);
+          actual = sw;
+          if (matchesTracks(sw)) {
+            broken(hw);
+            hw = null;
+            return sw;
+          }
+        }
       } catch (err) {
         if (!err?.isFfmpegFailure || options.signal?.aborted || err?.code === 'ENOSPC') throw err;
         broken(hw);
@@ -175,7 +214,26 @@ export async function encodeVerifiedRange(source, range, facts, part, options = 
     } else {
       actual = await runAndProbe(preroll, null);
     }
-    if (actual.hasVideo === facts.hasVideo && actual.hasAudio === facts.hasAudio && coversRange(actual, duration, facts.fps)) return actual;
+    if (matchesTracks(actual)) return actual;
+  }
+  if (facts.hasVideo) {
+    // VFR frame-drop gaps at cut start leave passthrough starting late even with preroll; fall back to CFR resampling.
+    const cfrWindows = facts.formatName === 'mpegts' ? [15, 60] : [10, 60];
+    for (const preroll of new Set(cfrWindows.map(seconds => Math.min(range.from, seconds)))) {
+      checkAborted(options.signal);
+      if (hw) {
+        try {
+          actual = await runAndProbe(preroll, hw, 'cfr');
+          if (matchesTracks(actual)) return actual;
+        } catch (err) {
+          if (!err?.isFfmpegFailure || options.signal?.aborted || err?.code === 'ENOSPC') throw err;
+          broken(hw);
+          hw = null;
+        }
+      }
+      actual = await runAndProbe(preroll, null, 'cfr');
+      if (matchesTracks(actual)) return actual;
+    }
   }
   const tracks = actual?.trackTimes?.map(t => `${t.kind === 'video' ? '视频' : '音频'} ${t.start.toFixed(3)}–${(t.start + t.duration).toFixed(3)} 秒`).join('，') || '未读到音视频轨';
   throw error(`${source.assetPath}（${range.from}–${range.to} 秒）选段时长或音画轨道不符：预期 ${duration.toFixed(3)} 秒，实际${tracks}`);

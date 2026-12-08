@@ -33,7 +33,7 @@ function input() {
     candidate.details.composition.openingPolicy = 'curated-openings-v1';
     if (!candidate.details.composition.roles.includes('purchase')) candidate.details.composition.opening = { group: candidate.id, followup: `回应${candidate.text}` };
   }
-  return { source: { id: 's', assetPath: 'assets/synthetic.mp4' }, context: scope, scope, visibility: 'local', analysisVersion: 'saved-original', semanticVersion: 'saved-semantics', engineInput: { scope, sourceIdentity: 'synthetic-only', candidates, cues }, issues: [] };
+  return { source: { id: 's', assetPath: 'assets/synthetic.mp4' }, context: scope, scope, visibility: 'local', analysisVersion: 'saved-original', semanticVersion: 'saved-semantics', engineInput: { scope, sourceIdentity: 'synthetic-only', candidates, cues, legacyUnboundedSingleCut: true }, issues: [] };
 }
 const response = (plans = [[0, 2, 4]], complete = true) => ({ schema: 'ai-structure-plans-v1', plans, complete, issues: [] });
 const rangeResponse = (plans = [[0, 2, 4]], complete = true) => ({ schema: 'ai-structure-plans-v3', plans: plans.map(row => row.map(unit => ({ unit, firstCue: unit, lastCue: unit,

@@ -223,10 +223,69 @@ export function jianyingDraft(timeline, opts) {
   /** frame → microseconds, on the plan's rate */
   const us = (/** @type {number} */ frame) => Math.round((frame * 1e6) / fps);
   const span = (/** @type {number} */ from, /** @type {number} */ to) => ({ start: us(from), duration: us(to) - us(from) });
+  const fileDurationUs = (/** @type {NleFile} */ file) => file.durationUs ?? us(file.durationFrames);
   const sourceSpan = (/** @type {NleClip} */ clip) => clip.sourceRange
     ? { start: Math.round(clip.sourceRange.from * 1e6), duration: Math.round(clip.sourceRange.to * 1e6) - Math.round(clip.sourceRange.from * 1e6) }
     : span(clip.in, clip.out);
   const files = new Map(timeline.files.map((f) => [f.id, f]));
+  /** Align speed-aware segment source/target timeranges to exact frame & material bounds, compacting touching segments if a clip shortens. */
+  const alignTrackClips = (/** @type {NleClip[]} */ clips, /** @type {(c: NleClip, file: NleFile) => Record<string, any>} */ build) => {
+    /** @type {Record<string, any>[]} */
+    const segments = [];
+    let prevRawEnd = 0;
+    let prevTargetEnd = 0;
+    let shifted = false;
+    for (let i = 0; i < clips.length; i++) {
+      const c = clips[i];
+      const file = /** @type {NleFile} */ (files.get(c.fileId));
+      const seg = build(c, file);
+      const rawStart = us(c.start);
+      const rawEnd = us(c.end);
+      const touching = i > 0 && rawStart === prevRawEnd;
+      if (!touching) shifted = false;
+      if (touching && shifted) {
+        seg.target_timerange = { start: prevTargetEnd, duration: seg.target_timerange.duration };
+      }
+      if (c.sourceRange && !file.video?.still) {
+        const spd = c.speed ?? 1;
+        const sourceStart = Math.round(c.sourceRange.from * 1e6);
+        const matDur = fileDurationUs(file);
+        const maxSourceDur = Math.max(0, matDur - sourceStart);
+        const targetDur = seg.target_timerange.duration;
+        const desiredSourceDur = Math.round(targetDur * spd);
+        if (desiredSourceDur <= maxSourceDur) {
+          seg.source_timerange = { start: sourceStart, duration: desiredSourceDur };
+        } else if (maxSourceDur > 0) {
+          const maxTargetFrames = Math.floor(((maxSourceDur / spd) * fps) / 1e6 + 1e-6);
+          let clampedTargetDur = maxTargetFrames >= 1
+            ? Math.min(targetDur, us(maxTargetFrames))
+            : Math.min(targetDur, Math.floor(maxSourceDur / spd));
+          while (clampedTargetDur > 0 && Math.round(clampedTargetDur * spd) > maxSourceDur) {
+            clampedTargetDur -= 1;
+          }
+          const clampedSourceDur = Math.round(clampedTargetDur * spd);
+          if (clampedTargetDur <= 0 || clampedSourceDur <= 0) {
+            shifted = true;
+            prevRawEnd = rawEnd;
+            continue;
+          }
+          if (clampedTargetDur < targetDur) {
+            seg.target_timerange = { start: seg.target_timerange.start, duration: clampedTargetDur };
+            shifted = true;
+          }
+          seg.source_timerange = { start: sourceStart, duration: clampedSourceDur };
+        } else {
+          shifted = true;
+          prevRawEnd = rawEnd;
+          continue;
+        }
+      }
+      prevRawEnd = rawEnd;
+      prevTargetEnd = seg.target_timerange.start + seg.target_timerange.duration;
+      segments.push(seg);
+    }
+    return segments;
+  };
   /** @type {Record<string, any[]>} */
   const materials = Object.fromEntries(MATERIAL_KINDS.map((k) => [k, []]));
   /** @type {Map<string, string>} one material a file, however many clips use it */
@@ -240,7 +299,7 @@ export function jianyingDraft(timeline, opts) {
     if (known) return known;
     const id = randomUUID().toUpperCase();
     library.push({
-      ai_group_type: '', create_time: -1, duration: kind === 'photo' ? 5_000_000 : us(file.durationFrames), enter_from: 0,
+      ai_group_type: '', create_time: -1, duration: kind === 'photo' ? 5_000_000 : fileDurationUs(file), enter_from: 0,
       extra_info: name, file_Path: file.path, height: file.video?.h ?? 0, id, import_time: -1, import_time_ms: -1, item_source: 1,
       material_color_tag: '', md5: '', metetype: kind, roughcut_time_range: { duration: -1, start: -1 },
       sub_time_range: { duration: -1, start: -1 }, type: 0, width: file.video?.w ?? 0,
@@ -260,7 +319,7 @@ export function jianyingDraft(timeline, opts) {
       materials.videos.push({
         audio_fade: null, category_id: '', category_name: 'local', check_flag: 63487,
         crop: { upper_left_x: 0, upper_left_y: 0, upper_right_x: 1, upper_right_y: 0, lower_left_x: 0, lower_left_y: 1, lower_right_x: 1, lower_right_y: 1 },
-        crop_ratio: 'free', crop_scale: 1, duration: still ? PHOTO_US : us(file.durationFrames),
+        crop_ratio: 'free', crop_scale: 1, duration: still ? PHOTO_US : fileDurationUs(file),
         height: file.video?.h ?? timeline.height, width: file.video?.w ?? timeline.width,
         id, local_material_id: register(file, still ? 'photo' : 'video', name), material_id: id, material_name: name, media_path: '',
         path: file.path, type: still ? 'photo' : 'video',
@@ -268,7 +327,7 @@ export function jianyingDraft(timeline, opts) {
     } else {
       materials.audios.push({
         app_id: 0, category_id: '', category_name: 'local', check_flag: 3, copyright_limit_type: 'none',
-        duration: us(file.durationFrames), effect_id: '', formula_id: '', id, local_material_id: register(file, 'music', name), music_id: id,
+        duration: fileDurationUs(file), effect_id: '', formula_id: '', id, local_material_id: register(file, 'music', name), music_id: id,
         name, path: file.path,
         source_platform: 0, type: 'extract_music', wave_points: [],
       });
@@ -304,8 +363,7 @@ export function jianyingDraft(timeline, opts) {
     const index = renderIndex++;
     tracks.push({
       attribute: 0, flag: 0, id: hex(), is_default_name: false, name: t.name, type: 'video',
-      segments: t.clips.map((c) => {
-        const file = /** @type {NleFile} */ (files.get(c.fileId));
+      segments: alignTrackClips(t.clips, (c, file) => {
         const w = file.video?.w ?? timeline.width, h = file.video?.h ?? timeline.height;
         /* 剪映 first fits it whole in the canvas; the plan's scale is of its own pixels, 100 when none */
         const fit = Math.min(timeline.width / w, timeline.height / h);
@@ -330,8 +388,7 @@ export function jianyingDraft(timeline, opts) {
     const index = renderIndex++;
     tracks.push({
       attribute: t.enabled ? 0 : 1, flag: 0, id: hex(), is_default_name: false, name: t.name, type: 'audio',
-      segments: clips.map((c) => {
-        const file = /** @type {NleFile} */ (files.get(c.fileId));
+      segments: alignTrackClips(clips, (c, file) => {
         const level = c.levels ? Math.max(...c.levels.map((k) => k.value)) : c.gain ?? 1;
         const refs = [speed(c.speed)];
         /* a fade: the plan's level keyframes (silent at an end) as 剪映's fade in and out */
@@ -355,6 +412,24 @@ export function jianyingDraft(timeline, opts) {
     });
   }
 
+  /** @type {Record<string, any>[]} */
+  const mainSegs = tracks.find((t) => t.type === 'video')?.segments ?? [];
+  const mainTrackContiguous = mainSegs.length > 0
+    && mainSegs[0].target_timerange.start === 0
+    && mainSegs.every((/** @type {Record<string, any>} */ s, /** @type {number} */ i) => i === 0 || s.target_timerange.start === mainSegs[i - 1].target_timerange.start + mainSegs[i - 1].target_timerange.duration);
+  const mainEndUs = mainTrackContiguous
+    ? mainSegs[mainSegs.length - 1].target_timerange.start + mainSegs[mainSegs.length - 1].target_timerange.duration
+    : us(timeline.durationFrames);
+  const maxSubtitleEndUs = mainTrackContiguous && mainEndUs < us(timeline.durationFrames)
+    ? mainEndUs
+    : Infinity;
+  let maxSubtitleFrame = maxSubtitleEndUs < Infinity
+    ? Math.max(0, Math.floor((maxSubtitleEndUs * fps) / 1e6) + 1)
+    : Infinity;
+  while (maxSubtitleFrame < Infinity && maxSubtitleFrame > 0 && us(maxSubtitleFrame) > maxSubtitleEndUs) {
+    maxSubtitleFrame -= 1;
+  }
+
   /* subtitles: a text track over everything */
   const rawCues = (opts.cues ?? []).filter((c) => c.text.trim()
     && (Number.isFinite(c.startSec) && Number.isFinite(c.endSec) ? /** @type {number} */ (c.endSec) > /** @type {number} */ (c.startSec) : c.durMs > 0));
@@ -369,15 +444,16 @@ export function jianyingDraft(timeline, opts) {
         && Number.isFinite(cue.boundsSec[0]) && Number.isFinite(cue.boundsSec[1])
         ? cue.boundsSec : null;
       const minFrame = bounds ? Math.max(0, Math.ceil(bounds[0] * fps - 1e-9)) : 0;
-      const maxFrame = bounds
-        ? Math.min(timeline.durationFrames, Math.floor(bounds[1] * fps + 1e-9))
-        : Infinity;
-      if (bounds && maxFrame <= minFrame) continue;
+      const maxFrame = Math.min(
+        maxSubtitleFrame,
+        bounds ? Math.min(timeline.durationFrames, Math.floor(bounds[1] * fps + 1e-9)) : Infinity,
+      );
+      if (maxFrame <= minFrame) continue;
       const from = Math.max(minFrame, bounds ? prevTo : 0, Math.round(startSec * fps));
       let to = Math.min(maxFrame, Math.round(endSec * fps));
       if (to <= from) {
-        if (bounds && from < maxFrame) to = from + 1;
-        else if (!bounds) to = from + 1;
+        if (maxFrame < Infinity && from < maxFrame) to = from + 1;
+        else if (maxFrame === Infinity) to = from + 1;
         else continue;
       }
       if (bounds) prevTo = to;
@@ -408,7 +484,12 @@ export function jianyingDraft(timeline, opts) {
     }
   }
 
-  const duration = us(timeline.durationFrames);
+  const mediaEndUs = tracks
+    .filter((t) => t.type !== 'text')
+    .reduce((max, t) => Math.max(max, ...t.segments.map((/** @type {Record<string, any>} */ s) => s.target_timerange.start + s.target_timerange.duration)), 0);
+  const duration = mainTrackContiguous && mainEndUs < us(timeline.durationFrames)
+    ? mediaEndUs
+    : us(timeline.durationFrames);
   const draftId = randomUUID().toUpperCase();
   const now = opts.now ?? Date.now();
   const info = {
@@ -416,7 +497,7 @@ export function jianyingDraft(timeline, opts) {
     color_space: 0,
     config: {
       adjust_max_index: 1, attachment_info: [], combination_max_index: 1, export_range: null, extract_audio_last_index: 1,
-      lyrics_recognition_id: '', lyrics_sync: true, lyrics_taskinfo: [], maintrack_adsorb: false, material_save_mode: 0,
+      lyrics_recognition_id: '', lyrics_sync: true, lyrics_taskinfo: [], maintrack_adsorb: mainTrackContiguous, material_save_mode: 0,
       multi_language_current: 'none', multi_language_list: [], multi_language_main: 'none', multi_language_mode: 'none',
       original_sound_last_index: 1, record_audio_last_index: 1, sticker_max_index: 1, subtitle_keywords_config: null,
       subtitle_recognition_id: '', subtitle_sync: true, subtitle_taskinfo: [], system_font_list: [], video_mute: false,

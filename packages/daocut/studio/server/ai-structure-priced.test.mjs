@@ -31,7 +31,7 @@ function fixture() {
       openingPolicy: 'curated-openings-v1', ...(index === 0 ? { opening: { group: '防脱产品介绍', followup: '说明适合谁及价格' } } : {}),
     } } }));
   return { source: { id: 's', assetPath: 'assets/test.mp4' }, scope, context: scope, visibility: 'local',
-    engineInput: { scope, sourceIdentity: 'fixture', cues, cueIndices: cues.map((_, index) => 120 + index), candidates }, issues: [] };
+    engineInput: { scope, sourceIdentity: 'fixture', cues, cueIndices: cues.map((_, index) => 120 + index), candidates, legacyUnboundedSingleCut: true }, issues: [] };
 }
 const prices = [
   { id: 'c2', kind: 'superseded', evidence: [122, 123, 124], replacedBy: ['c3', 'c4'] },

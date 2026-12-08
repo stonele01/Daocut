@@ -677,7 +677,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     try { prepared = await nextRound(m, nextOpts); } catch (e) { return view(m, last || m.seed?.plans?.length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(e.message)] }); }
     if (prepared.descriptor?.mode === 'reuse') return reuse(m, prepared);
     if (m.publicReadError) return view(m, m.saved?.rounds.length || m.seed?.plans?.length ? 'complete' : 'unavailable', { issues: [...m.issues, errorIssue(m.publicReadError)] });
-    if (prepared.descriptor?.mode === 'busy' && prepared.descriptor.retryableRemote) {
+    if (prepared.descriptor?.mode === 'retry-required' || (prepared.descriptor?.mode === 'busy' && prepared.descriptor.retryableRemote)) {
       return view(m, last || m.seed?.plans?.length ? 'complete' : 'idle', {
         confirmation: { ...(await confirmation(m, prepared, undefined, confOpts)), retry: true },
         issues: [...m.issues, errorIssue('上次共享拼结构未完成，核查记录后可明确重试')],
@@ -734,10 +734,12 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
       ...(extraFeedback ? { extraFeedback } : {}),
     };
     let prepared = await nextRound(m, nextOpts);
+    const directRetryRequired = prepared.descriptor?.mode === 'retry-required';
     const retryableRemote = prepared.descriptor?.mode === 'busy' && prepared.descriptor.retryableRemote === true;
+    const isRetryable = directRetryRequired || retryableRemote;
     if (prepared.descriptor?.mode === 'reuse') return withReviewed(m, await reuse(m, prepared));
-    if (prepared.descriptor && prepared.descriptor.mode !== 'publish' && !retryableRemote) return view(m, 'busy');
-    const model = await identity(m), plan = { ...(await confirmation(m, prepared, model, confOpts)), ...(retryableRemote ? { retry: true } : {}) };
+    if (prepared.descriptor && prepared.descriptor.mode !== 'publish' && !isRetryable) return view(m, 'busy');
+    const model = await identity(m), plan = { ...(await confirmation(m, prepared, model, confOpts)), ...(isRetryable ? { retry: true } : {}) };
     if (!plan.enabled || request.confirmed !== true || request.confirmationId !== plan.id) throw new HttpError(409, '请确认本次 AI 拼结构请求；素材、范围或模型可能已变化，未发送');
     if (retryableRemote) {
       prepared = await nextRound(m, { ...nextOpts, retry: true });

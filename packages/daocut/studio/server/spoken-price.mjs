@@ -158,3 +158,41 @@ export function hasSpokenNumericPrice(text) {
   }
   return false;
 }
+
+const RESTORE_PRICE_TOKEN = '(?:(?:\\d+|[零〇一二两三四五六七八九十百千幺]+)\\s*[块元]\\s*[零〇一二三四五六七八九\\d](?:\\s*(?:毛|角))?|\\d+(?:\\.\\d{1,2})?(?:\\s*(?:块钱?|元|米))?|[零〇一二两三四五六七八九十百千幺]+(?:\\s*(?:块钱?|元|米))?)';
+const RESTORE_ORIGINAL_PRICE_RE = /(?:恢复(?:正常价格?|原价|日常价|到\s*(?:原价|正常价|日常价|\d|[零〇一二两三四五六七八九十百千幺]))|(?:改回|调回|涨回|回到|升回)\s*(?:原价|正常价|日常价|\d|[零〇一二两三四五六七八九十百千幺])|(?:福利|活动|补贴|秒杀)(?:结束|做完|过了|停了|完了)(?!\s*(?:前|之前))(?:以后|之后|了)?[，,\s]*(?:我给你|给你们|就|直接|立刻|马上)?\s*(?:恢复|改回|调回|涨回|回到|升回|(?:改到|改成|调到)[^，,。！？!?]{0,12}(?:原价|正常价|日常价)|.{0,18}恢复(?:正常价格?|原价|日常价)))/u;
+const RESTORE_SPAN_RE = new RegExp(
+  `(?:(?:福利|活动|补贴|秒杀)(?:结束|做完|过了|停了|完了)(?!\\s*(?:前|之前))(?:以后|之后|了)?[，,\\s]*(?:我给你|给你们|就|直接|立刻|马上)?\\s*(?:(?:恢复|改回|调回|涨回|回到|升回)\\s*(?:到\\s*)?(?:(?:原价|正常价|日常价)(?:\\s*(?:改到|调到|改成|到|成)?\\s*${RESTORE_PRICE_TOKEN})?|${RESTORE_PRICE_TOKEN})|(?:改到|改成|调到)\\s*${RESTORE_PRICE_TOKEN}(?:[，,\\s]*(?:恢复|改回|调回)(?:正常价格?|原价|日常价))?)|(?:恢复\\s*(?:到\\s*)?(?:(?:原价|正常价|日常价)(?:\\s*(?:改到|调到|改成|到|成)?\\s*${RESTORE_PRICE_TOKEN})?|${RESTORE_PRICE_TOKEN})|(?:改回|调回|涨回|回到|升回)\\s*(?:到\\s*)?(?:(?:原价|正常价|日常价)(?:\\s*(?:改到|调到|改成|到|成)?\\s*${RESTORE_PRICE_TOKEN})?|${RESTORE_PRICE_TOKEN})))`,
+  'gu',
+);
+
+/** Return true when a clause describes restoring original/normal price after a promo ends. */
+export function isRestoreOriginalPriceClause(clause) {
+  return RESTORE_ORIGINAL_PRICE_RE.test(String(clause ?? ''));
+}
+
+/** Strip restore-to-original-price sub-spans while preserving preceding/following live promo clauses in unpunctuated ASR. */
+export function stripRestoreOriginalPriceSpans(text) {
+  const source = String(text ?? '').trim();
+  if (!source || !RESTORE_ORIGINAL_PRICE_RE.test(source)) return source;
+  return source.replace(RESTORE_SPAN_RE, '，').replace(/^[，,\s]+|[，,\s]+$/gu, '');
+}
+
+/**
+ * Return true when an utterance states a post-promo restore-to-original price
+ * without any independent current promo drop clause.
+ */
+export function isPureRestoreOriginalPriceQuote(text) {
+  const source = String(text ?? '').trim();
+  if (!source || !RESTORE_ORIGINAL_PRICE_RE.test(source)) return false;
+  const remaining = stripRestoreOriginalPriceSpans(source);
+  if (!remaining) return true;
+  const clauses = remaining.split(/[，,。！？!?；;]+/u).map(s => s.trim()).filter(Boolean);
+  for (const clause of clauses) {
+    if (!extractSpokenPrices(clause).length) continue;
+    const anchorOnly = /(?:专柜|线下|商场|平时|原价|日常价|市场价)/u.test(clause)
+      && !/(?:今天|现在|本场|直播间|福利价?|破价|清货|清仓|补贴|到手|只要|特价|改价|改成|改到|立减|直降)/u.test(clause);
+    if (!anchorOnly) return false;
+  }
+  return true;
+}

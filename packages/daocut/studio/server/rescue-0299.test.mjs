@@ -52,6 +52,7 @@ function makeEditorInput({ cues, candidates, words, localVisualTags, scopeEndMs 
       candidates,
       ...(editorGradeRules ? { editorGradeRules: true } : {}),
       ...(wholeLiveRules ? { wholeLiveRules: true } : {}),
+      legacyUnboundedSingleCut: true,
       ...(words ? { words } : {}),
       ...(localVisualTags ? { localVisualTags } : {}),
     },

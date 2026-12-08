@@ -1,6 +1,6 @@
 /** Pure composition of verified source ranges. No provider, filesystem or media operations. */
 import { createHash } from 'node:crypto';
-import { analyzeSpeakers, hasNumericPriceDigit, isCrossSegmentRescuedHost, isHostConfirmedSpeech, isVerifiedPhysicalCut } from './speech-granularity.mjs';
+import { analyzeSpeakers, hasNumericPriceDigit, isCrossSegmentRescuedHost, isHostConfirmedSpeech, isVerifiedPhysicalCut, isVisualTagRejected } from './speech-granularity.mjs';
 
 export const STRUCTURE_COMPOSITION_VERSION = 'structure-composition-v1';
 export const STRUCTURE_COMPOSITION_ROLES = Object.freeze(['hook', 'core', 'purchase', 'pain', 'offer', 'price', 'trust', 'story', 'intro', 'display']);
@@ -33,7 +33,7 @@ export function isRescuableAdvisoryPendingPrice(candidate, review, vt, speakerCo
   if (!review || review.status !== 'pending') return false;
   if (review.subject?.kind === 'other' || review.subject?.kind === 'unknown') return false;
   if (review.speakerRole === 'offscreen_assistant' && !isHostConfirmedSpeech(candidate, review, vt, speakerContext)) return false;
-  if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
+  if (isVisualTagRejected(vt)) return false;
   if (!Array.isArray(review.roles) || !review.roles.includes('price')) return false;
   if (!Array.isArray(review.requires) || !review.conditions || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
   const text = String(candidate?.text ?? '').trim();
@@ -371,8 +371,9 @@ export function enumerateStructureCompositions(input, { cursor = null, limit = 5
 export const SIBLING_SUFFICIENT_CANDIDATES = 20;
 export const SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL = 0.75;
 export const SIBLING_MAX_POST_HOOK_OVERLAP_SHORT = 0.75;
-export const CROSS_OPENING_MAX_BODY_OVERLAP_LONG = 0.48;
-export const CROSS_OPENING_MAX_BODY_OVERLAP_SHORT = 0.60;
+export const CROSS_OPENING_MAX_BODY_OVERLAP_LONG = 0.55;
+export const CROSS_OPENING_MAX_BODY_OVERLAP_SHORT = 0.65;
+export const CROSS_OPENING_SHORT_BODY_POOL_MS = 90_000;
 export const SIBLING_EXEMPT_PRICE_ANCHOR_MAX_MS = 3000;
 export const SIBLING_COOLDOWN_ROLES = Object.freeze(['purchase']);
 
@@ -663,6 +664,35 @@ export function extractUnorderedBodyIds(sequence, { eligibleById, prices = null,
 }
 
 /**
+ * Choose cross-opening body overlap limit based on actual available substantive body pool duration.
+ * Short lectures (< 90s substantive body pool) get 65%; longer lectures get 55%.
+ */
+export function computeCrossOpeningBodyOverlapLimit(eligibleItems = [], candidatesById = null, prices = null) {
+  const substantiveIds = [];
+  for (const item of eligibleItems ?? []) {
+    const id = item?.candidateId;
+    if (!id) continue;
+    const roles = item?.review?.roles ?? [];
+    if (!roles.some(r => BODY_CONTENT_ROLES.has(r))) continue;
+    const purePriceOrPurchase = roles.every(r => r === 'price' || r === 'purchase')
+      || (prices instanceof Map && prices.has(id) && !roles.includes('core') && !roles.includes('pain') && !roles.includes('story'));
+    if (!purePriceOrPurchase) substantiveIds.push(id);
+  }
+  const byId = candidatesById instanceof Map
+    ? candidatesById
+    : new Map((eligibleItems ?? []).map(item => [item.candidateId, item]));
+  const bodyPoolMs = mergedSourceIntervals(substantiveIds, byId).totalDurationMs;
+  if (bodyPoolMs > 0) {
+    return bodyPoolMs < CROSS_OPENING_SHORT_BODY_POOL_MS
+      ? CROSS_OPENING_MAX_BODY_OVERLAP_SHORT
+      : CROSS_OPENING_MAX_BODY_OVERLAP_LONG;
+  }
+  return (eligibleItems?.length ?? 0) < SIBLING_SUFFICIENT_CANDIDATES
+    ? CROSS_OPENING_MAX_BODY_OVERLAP_SHORT
+    : CROSS_OPENING_MAX_BODY_OVERLAP_LONG;
+}
+
+/**
  * Compute unordered set & source-timeline duration overlap between two plans' substantive bodies.
  */
 export function computeUnorderedBodyOverlap(seqA, seqB, { eligibleById, candidatesById, prices = null, stripHook = true } = {}) {
@@ -796,9 +826,7 @@ export function buildGlobalMaterialRotation({
     .sort((a, b) => (counts.get(a.candidateId) ?? 0) - (counts.get(b.candidateId) ?? 0) || (a.endMs - a.startMs) - (b.endMs - b.startMs))
     .map(item => item.candidateId);
 
-  const crossOpeningMaxBodyOverlap = (eligibleItems?.length ?? 0) >= SIBLING_SUFFICIENT_CANDIDATES
-    ? CROSS_OPENING_MAX_BODY_OVERLAP_LONG
-    : CROSS_OPENING_MAX_BODY_OVERLAP_SHORT;
+  const crossOpeningMaxBodyOverlap = computeCrossOpeningBodyOverlapLimit(eligibleItems, candidatesById, prices);
 
   return {
     totalExistingPlans,
@@ -896,9 +924,7 @@ export function validateSiblingVariantExclusion({
   );
   const bodyPoolCount = (eligibleItems ?? []).filter(item => (item?.review?.roles ?? []).some(r => BODY_CONTENT_ROLES.has(r))).length;
   if (otherOpeningSeqs.length && bodyPoolCount >= 4) {
-    const crossLimit = (eligibleItems?.length ?? 0) >= SIBLING_SUFFICIENT_CANDIDATES
-      ? CROSS_OPENING_MAX_BODY_OVERLAP_LONG
-      : CROSS_OPENING_MAX_BODY_OVERLAP_SHORT;
+    const crossLimit = computeCrossOpeningBodyOverlapLimit(eligibleItems, candidatesById, prices);
     for (const prev of otherOpeningSeqs) {
       const bodyOv = computeUnorderedBodyOverlap(sequence, prev, { eligibleById, candidatesById, prices, stripHook: true });
       if (bodyOv.bodyA.length < 2 || bodyOv.bodyB.length < 2) continue;

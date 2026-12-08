@@ -85,12 +85,29 @@ function fft512(re, im) {
  * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts]
  * @returns {Promise<Int16Array>}
  */
+/**
+ * Extract 16kHz mono s16le PCM samples from a video/audio file via FFmpeg.
+ * @param {string} videoPath
+ * @param {{ timeoutMs?: number, signal?: AbortSignal, startMs?: number, endMs?: number }} [opts]
+ * @returns {Promise<Int16Array>}
+ */
 export function extractAudioPcm16k(videoPath, opts = {}) {
   const { timeoutMs = 45_000, signal } = opts;
+  const rawStart = Number(opts?.startMs);
+  const rawEnd = Number(opts?.endMs);
+  const hasRange = Number.isFinite(rawStart) && rawStart >= 0 && Number.isFinite(rawEnd) && rawEnd > rawStart;
+  const args = [
+    '-nostdin',
+    '-v', 'error',
+    ...(hasRange ? ['-ss', String(rawStart / 1000)] : []),
+    '-i', videoPath,
+    ...(hasRange ? ['-t', String((rawEnd - rawStart) / 1000)] : []),
+    '-vn', '-ac', '1', '-ar', String(SAMPLE_RATE), '-f', 's16le', 'pipe:1',
+  ];
   return new Promise((resolve, reject) => {
     execFile(
       'ffmpeg',
-      ['-nostdin', '-v', 'error', '-i', videoPath, '-vn', '-ac', '1', '-ar', String(SAMPLE_RATE), '-f', 's16le', 'pipe:1'],
+      args,
       { encoding: 'buffer', maxBuffer: 256 << 20, timeout: timeoutMs, signal, windowsHide: true },
       (err, stdout) => {
         if (err || !Buffer.isBuffer(stdout) || stdout.length < 2) {
@@ -402,25 +419,43 @@ export function verifyAcousticSpeakerConsistency(cues = [], profiles = [], speak
 
   /** @type {number[]} */
   const mismatchIndices = [];
+  const segMs = speakerStats?.segmentMs ?? ASR_SPEAKER_SEGMENT_MS;
+  const cueBucket = (/** @type {any} */ cue) => {
+    if (cue?.segmentId !== undefined && cue?.segmentId !== null && String(cue.segmentId).trim()) {
+      return `seg:${String(cue.segmentId).trim()}`;
+    }
+    const s = Number.isFinite(cue?.startMs) ? Number(cue.startMs) : 0;
+    const e = Number.isFinite(cue?.endMs) ? Number(cue.endMs) : s;
+    const mid = e > s ? (s + e) / 2 : s;
+    return String(Math.floor(Math.max(0, mid) / segMs));
+  };
   const out = cues.map((cue, i) => {
     const p = profiles[i];
     if (!p) return cue;
+    const segInfo = speakerStats?.segments?.get(cueBucket(cue));
+    const isDegraded = Boolean(segInfo?.diarizationDegraded || (!segInfo && speakerStats?.diarizationDegraded));
     const f0DeltaSemitones = p.f0Hz && baseF0 > 0 ? 12 * Math.abs(Math.log2(p.f0Hz / baseF0)) : 0;
     const centroidRatio = p.centroidHz && baseCentroid > 0 ? Math.abs(p.centroidHz - baseCentroid) / baseCentroid : 0;
     const isOctaveHarmonic = Math.abs(f0DeltaSemitones - 12) <= 1.8 && p.rmsDb > baseRms - 6.0 && centroidRatio < 0.45;
-    const f0Limit = p.rmsDb > baseRms ? 7.0 : 5.5;
+    // When ASR speaker diarization has collapsed into a single dominant speaker (e.g. >=90% share),
+    // tighten vocal-shift and off-mic thresholds slightly so assistant interjections are caught without blocking normal host shouts.
+    const f0Limit = p.rmsDb > baseRms ? (isDegraded ? 6.0 : 7.0) : (isDegraded ? 4.5 : 5.5);
+    const centroidThresh = isDegraded ? 0.36 : 0.45;
+    const rmsDropVocal = isDegraded ? 7.0 : 9.0;
+    const rmsDropOffmic = isDegraded ? 10.0 : 12.0;
     const condVocalShift = p.voicedFrames >= 4
       && !isOctaveHarmonic
       && f0DeltaSemitones >= f0Limit
-      && (centroidRatio >= 0.45 || p.rmsDb <= baseRms - 9.0);
+      && (centroidRatio >= centroidThresh || p.rmsDb <= baseRms - rmsDropVocal);
     const condMuffledOffmic = p.voicedFrames >= 3
-      && p.rmsDb <= baseRms - 12.0
+      && p.rmsDb <= baseRms - rmsDropOffmic
       && (p.highFreqRatio ?? baseHighFreq) < baseHighFreq * 0.65;
     const mismatch = condVocalShift || condMuffledOffmic;
     if (mismatch) mismatchIndices.push(i);
     return {
       ...cue,
       acoustic: p,
+      ...(isDegraded ? { diarizationDegradedCue: true } : {}),
       ...(mismatch ? { acousticMismatch: true } : {}),
     };
   });

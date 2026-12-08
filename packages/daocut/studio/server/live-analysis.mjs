@@ -11,6 +11,7 @@ import { mediaReviewCandidatesHash, validateProductMediaReview } from './product
 import { validateProductVisualReview, visualReviewCandidatesHash } from './product-visual-review.mjs';
 import { analyzeAudioSpeakers } from './audio-speaker-anchor.mjs';
 import { applyVisualPayoffExtensions, extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
+import { attachWhiteboardEventsToVisualTags, extractWhiteboardOcrEvents, synthesizeWhiteboardGapCandidates } from './whiteboard-ocr.mjs';
 import { analyzeSpeakers, isVerifiedPhysicalCut } from './speech-granularity.mjs';
 import { analyzeTextStructure, combineTextStructureWindows, DEFAULT_TEXT_WINDOW_CONCURRENCY, recoverDeepSeekTextResponse, runTextStructureWindowsConcurrently, runWithRateLimitBackoff, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V6_TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
@@ -69,10 +70,35 @@ export function withSavedVisualPayoff(candidates, savedCandidates) {
     restored.details.granularity.visualPayoff = payoff;
     if (restored.details.composition) Object.assign(restored.details.composition, { actionProtected: true, visualPayoffExtended: true });
     if (restored.details.visualTag) Object.assign(restored.details.visualTag, { actionDemo: true, visualPayoffExtended: true });
+    const stripVisualDetails = (details) => {
+      if (!details || typeof details !== 'object') return details;
+      if (!('visualTag' in details)) return details;
+      const { visualTag: _ignored, ...clean } = details;
+      return clean;
+    };
     const content = value => ({ startMs: value.startMs, endMs: value.endMs, text: value.text, cueRange: value.cueRange,
-      tags: [...(value.tags ?? [])].sort(), details: value.details, composition: value.composition });
+      tags: [...(value.tags ?? [])].sort(), details: stripVisualDetails(value.details), composition: value.composition });
     return hash(canonical(content(restored))) === hash(canonical(content(saved))) ? restored : candidate;
   });
+}
+
+export function withSavedAnalysisSupplements(candidates, visualPayoffCandidates, whiteboardSynthesizedCandidates) {
+  const raw = Array.isArray(candidates) ? candidates : [];
+  const extras = Array.isArray(whiteboardSynthesizedCandidates) ? whiteboardSynthesizedCandidates : [];
+  if (!extras.length) return withSavedVisualPayoff(raw, visualPayoffCandidates);
+  const seenIds = new Set(raw.map(c => c?.id).filter(Boolean));
+  const seenRanges = new Set(raw.map(c => Array.isArray(c?.cueRange) ? `${c.cueRange[0]}:${c.cueRange[1]}` : ''));
+  const appended = [];
+  for (const item of extras) {
+    if (!item?.id || !Array.isArray(item.cueRange) || item.cueRange.length !== 2) continue;
+    const rangeKey = `${item.cueRange[0]}:${item.cueRange[1]}`;
+    if (seenIds.has(item.id) || seenRanges.has(rangeKey)) continue;
+    seenIds.add(item.id);
+    seenRanges.add(rangeKey);
+    appended.push(structuredClone(item));
+  }
+  const merged = appended.length ? [...raw, ...appended].sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0)) : raw;
+  return withSavedVisualPayoff(merged, visualPayoffCandidates);
 }
 
 /** Keep superseded, unchanged AI output in history rather than mixing runs in the active catalogue. */
@@ -81,7 +107,7 @@ export function archivePreviousTextRuns(data, state, { sourceId, productId, inte
   for (const attempt of Object.values(state.attempts ?? {})) {
     if (attempt.id === currentRunId || attempt.status !== 'complete' || !attempt.windows?.every(window => window.output)) continue;
     const merged = combineTextStructureWindows({ outputs: attempt.windows.map(window => window.output), sourceId, intervalId, cues: [] });
-    for (const candidate of withSavedVisualPayoff(merged.candidates, attempt.visualPayoffCandidates)) if (candidate.sourceId === sourceId && candidate.productId === productId && candidate.intervalId === intervalId) {
+    for (const candidate of withSavedAnalysisSupplements(merged.candidates, attempt.visualPayoffCandidates, attempt.whiteboardSynthesizedCandidates)) if (candidate.sourceId === sourceId && candidate.productId === productId && candidate.intervalId === intervalId) {
       originals.set(`${attempt.id}:${candidate.id}`, { ...candidate, runId: attempt.id });
     }
   }
@@ -597,6 +623,30 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             concurrency: 4,
             vlmConcurrency: 4,
           }).catch(() => ({ status: 'unavailable', tags: {} }));
+          const whiteboardOcr = await extractWhiteboardOcrEvents(root, source, output.candidates, {
+            cues: acousticCues,
+            scope: selected,
+            ...(visionFn ? { visionClient: visionFn } : {}),
+          }).catch(() => ({ status: 'unavailable', triggers: [], events: [], byCandidateId: {} }));
+          const synth = synthesizeWhiteboardGapCandidates(output.candidates, whiteboardOcr, {
+            cues: acousticCues,
+            cueIndices,
+            sourceId: id,
+            productId,
+            intervalId,
+            scope: selected,
+            version: structureVersion,
+          });
+          if (synth.synthesized.length) {
+            output.candidates = [...output.candidates, ...synth.synthesized].sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0));
+            whiteboardOcr.byCandidateId = { ...(whiteboardOcr.byCandidateId ?? {}), ...synth.byCandidateIdAdditions };
+            attempt.whiteboardSynthesizedCandidates = structuredClone(synth.synthesized);
+          } else {
+            attempt.whiteboardSynthesizedCandidates = undefined;
+          }
+          if (whiteboardOcr?.events?.length) {
+            lightVisual.tags = attachWhiteboardEventsToVisualTags(lightVisual.tags, whiteboardOcr);
+          }
           await applyVisualPayoffExtensions(root, source, output.candidates, {
             cues: acousticCues,
             speakerStats: rangeSpeakerStats,
@@ -629,7 +679,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             return data;
           }, probeSource);
           attempt.status = 'complete'; attempt.completedAt = new Date().toISOString();
-          state.analysis = { writeTimeHealApplied: false, ...(output.schema ? { schema: output.schema } : {}), ...(output.partialRecovery ? { partialRecovery: true } : {}), ...(lightVisual?.status === 'complete' ? { lightVisualTags: lightVisual } : {}), ...(checkedMedia ? { mediaReview: checkedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(checkedVisual ? { visualReview: checkedVisual } : {}), status: 'complete', confirmationId, sourceFingerprint: fingerprint, transcriptHash: transcriptDigest, cacheIdentity, currentRunId: runId, attemptId: attempt.id, progress: progress(), intervalId, productId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, coverage: output.coverage, issues: output.issues, candidateCount: output.candidates.length, omittedBoundaryWords };
+          state.analysis = { writeTimeHealApplied: false, ...(output.schema ? { schema: output.schema } : {}), ...(output.partialRecovery ? { partialRecovery: true } : {}), ...(lightVisual?.status === 'complete' ? { lightVisualTags: lightVisual } : {}), ...(whiteboardOcr?.events?.length ? { whiteboardOcr } : {}), ...(checkedMedia ? { mediaReview: checkedMedia, mediaReviewCandidatesHash: mediaReviewCandidatesHash(output.candidates) } : {}), ...(checkedVisual ? { visualReview: checkedVisual } : {}), status: 'complete', confirmationId, sourceFingerprint: fingerprint, transcriptHash: transcriptDigest, cacheIdentity, currentRunId: runId, attemptId: attempt.id, progress: progress(), intervalId, productId, rangeStartMs: selected.startMs, rangeEndMs: selected.endMs, coverage: output.coverage, issues: output.issues, candidateCount: output.candidates.length, omittedBoundaryWords };
           if (!draftKey) state.results[cacheIdentity] = state.analysis;
         }
       } catch (error) {
@@ -882,7 +932,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       // Reuse the same merge as the local result: a duplicate window must not
       // erase unresolved context or conflicting conditions during publication.
       const merged = combineTextStructureWindows({ outputs: attempt.windows.map(window => window.output), sourceId, intervalId, cues: [], version: structureVersion });
-      const candidates = withSavedVisualPayoff(merged.candidates, attempt.visualPayoffCandidates).map(candidate => ({ cueRange: candidate.cueRange, tags: candidate.tags, details: candidate.details }));
+      const candidates = withSavedAnalysisSupplements(merged.candidates, attempt.visualPayoffCandidates, attempt.whiteboardSynthesizedCandidates).map(candidate => ({ cueRange: candidate.cueRange, tags: candidate.tags, details: candidate.details }));
       const media = saved.mediaReview && validateProductMediaReview(saved.mediaReview, { startMs: saved.rangeStartMs, endMs: saved.rangeEndMs });
       const visual = saved.visualReview && validateProductVisualReview(saved.visualReview, { startMs: saved.rangeStartMs, endMs: saved.rangeEndMs });
       return { ...(draftKey ? { originalRunId: attempt.id } : {}), ...(saved.writeTimeHealApplied === false ? { writeTimeHealApplied: false } : {}), ...(merged.schema ? { schema: merged.schema } : {}), ...(media ? { mediaReview: media } : {}), ...(visual ? { visualReview: visual } : {}), candidates, issues: saved.issues ?? [], version: structureVersion };
@@ -914,7 +964,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
           if (!data.archivedCandidates.some(c => c.id === candidate.id && c.runId === candidate.runId)) data.archivedCandidates.push(candidate);
           return false;
         });
-        for (const candidate of withSavedVisualPayoff(output.candidates, attempt.visualPayoffCandidates)) {
+        for (const candidate of withSavedAnalysisSupplements(output.candidates, attempt.visualPayoffCandidates, attempt.whiteboardSynthesizedCandidates)) {
           candidate.runId = attempt.id;
           if (!data.candidates.some(c => c.id === candidate.id && c.runId === attempt.id)) data.candidates.push(candidate);
         }

@@ -5,7 +5,7 @@ import { mediaContentHash, mediaEditingIdentity } from '../../src/shared-media-r
 import { AI_STRUCTURE_VERSION } from './ai-structure.mjs';
 import { writeAtomic } from './atomic.mjs';
 import { HttpError } from './http.mjs';
-import { withSavedVisualPayoff } from './live-analysis.mjs';
+import { withSavedAnalysisSupplements } from './live-analysis.mjs';
 import { readProductAnalysis, updateProductAnalysis } from './product-analysis.mjs';
 import { combineDiscoveryWindows, discoveryWindows, validateDiscoveryCues } from './product-discovery.mjs';
 import { productTranscriptRange } from './product-transcript-range.mjs';
@@ -230,7 +230,7 @@ export async function buildScopedLiveCache(root, { sourceId, productIds, results
     const record = live.analyses?.[range.id], attempt = live.attempts?.[record?.currentRunId];
     if (record?.status !== 'complete' || attempt?.status !== 'complete' || !attempt.windows?.every(window => window.status === 'complete' && window.output)) continue;
     const merged = combineTextStructureWindows({ outputs: attempt.windows.map(window => window.output), sourceId, intervalId: range.id, cues: [] });
-    for (const row of withSavedVisualPayoff(merged.candidates, attempt.visualPayoffCandidates)) {
+    for (const row of withSavedAnalysisSupplements(merged.candidates, attempt.visualPayoffCandidates, attempt.whiteboardSynthesizedCandidates)) {
       if (row.sourceId === sourceId && sameOwner(row.productId, range.productId) && row.intervalId === range.id) originals.set(`${attempt.id}\0${row.id}`, row);
     }
   }

@@ -7,6 +7,7 @@ import { join, resolve, sep } from 'node:path';
 import { filmHtml, readFilmFile } from '../../src/film-doc.mjs';
 import { filmCaptions } from './captions.mjs';
 import { probeSource } from './nle.mjs';
+import { encodeVerifiedRange } from './structure-export-media.mjs';
 import { captureStructureExport, materializeStructureExport } from './structure-export-snapshot.mjs';
 import { ensureStructureDraft } from './structure-drafts.mjs';
 
@@ -156,4 +157,81 @@ test('legacy full-file source identities must still match before selected ranges
   await fs.writeFile(join(f.root, 'assets/.daocut-source-media.json'), manifest(createHash('sha256').update(bytes).digest('hex')));
   await materializeStructureExport(await f.capture('good'), { mediaRoot: f.mediaRoot });
   assert.equal((await fs.readdir(f.mediaRoot)).filter(n => n.endsWith('.mp4')).length, 2);
+});
+
+test('encodeVerifiedRange falls back to CFR when VFR frame-drop gaps cause passthrough video start delay', { timeout: 60000 }, async t => {
+  await fs.mkdir(base, { recursive: true });
+  const dir = await fs.mkdtemp(join(base, 'vfr-gap-'));
+  t.after(async () => { assert.ok(dir.startsWith(base + sep)); await fs.rm(dir, { recursive: true, force: true }); });
+  const srcFile = join(dir, 'vfr-drop.mp4');
+  // Create a 30000/1001 VFR source where video frames in [1.88, 2.08] are dropped while audio stays continuous.
+  execFileSync('ffmpeg', [
+    '-v', 'error',
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=30000/1001:d=6',
+    '-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*440*t):s=48000:d=6',
+    '-vf', "select='not(between(t,1.88,2.08))'",
+    '-fps_mode', 'passthrough',
+    '-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', '128k',
+    srcFile,
+  ], { windowsHide: true });
+
+  // Verify raw passthrough at cut 1.92..4.50 starts late (> 0.08s) because frame 1.88..2.08 is missing
+  const rawPassFile = join(dir, 'raw-pass.mp4');
+  execFileSync('ffmpeg', [
+    '-v', 'error', '-y', '-ss', '1.92', '-i', srcFile, '-t', '2.58',
+    '-map', '0:v:0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough',
+    '-map', '0:a:0', '-af', 'aresample=48000:async=1:first_pts=0,apad', '-c:a', 'aac',
+    rawPassFile,
+  ], { windowsHide: true });
+  const rawFacts = await probeSource(rawPassFile, true);
+  const rawVideoTrack = rawFacts.trackTimes?.find(tr => tr.kind === 'video');
+  assert.ok(rawVideoTrack && rawVideoTrack.start > 0.08, `expected passthrough video track to start late (>0.08s), got ${rawVideoTrack?.start}`);
+
+  // encodeVerifiedRange must automatically fall back to -fps_mode cfr -r 30000/1001 and align video start <= 0.08s
+  const facts = await probeSource(srcFile, true);
+  const outFile = join(dir, 'fixed-cfr.mp4');
+  const verified = await encodeVerifiedRange(
+    { sourcePath: srcFile, assetPath: 'assets/vfr-drop.mp4' },
+    { from: 1.92, to: 4.50 },
+    facts,
+    outFile,
+    { hardware: false },
+  );
+  const fixedVideo = verified.trackTimes?.find(tr => tr.kind === 'video');
+  const fixedAudio = verified.trackTimes?.find(tr => tr.kind === 'audio');
+  assert.ok(fixedVideo && Math.abs(fixedVideo.start) <= 0.08, `expected CFR video start <= 0.08s, got ${fixedVideo?.start}`);
+  assert.ok(fixedAudio && Math.abs(fixedAudio.start) <= 0.08, `expected audio start <= 0.08s, got ${fixedAudio?.start}`);
+  assert.ok(Math.abs(verified.duration - 2.58) <= 0.08, `expected duration ~2.58s, got ${verified.duration}`);
+});
+
+test('encodeVerifiedRange rejects 35ms late-starting passthrough video and repairs via CFR without clipping tail', { timeout: 60000 }, async t => {
+  await fs.mkdir(base, { recursive: true });
+  const dir = await fs.mkdtemp(join(base, 'vfr-late-'));
+  t.after(async () => { assert.ok(dir.startsWith(base + sep)); await fs.rm(dir, { recursive: true, force: true }); });
+  const srcFile = join(dir, 'vfr-35ms-late.mp4');
+  // Drop frames inside [1.96, 2.06] (~100ms) so cutting from 1.98 starts ~40-80ms late in passthrough.
+  execFileSync('ffmpeg', [
+    '-v', 'error',
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=30000/1001:d=6',
+    '-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*440*t):s=48000:d=6',
+    '-vf', "select='not(between(t,1.96,2.06))'",
+    '-fps_mode', 'passthrough',
+    '-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', '128k',
+    srcFile,
+  ], { windowsHide: true });
+
+  const facts = await probeSource(srcFile, true);
+  const outFile = join(dir, 'repaired.mp4');
+  const verified = await encodeVerifiedRange(
+    { sourcePath: srcFile, assetPath: 'assets/vfr-late.mp4' },
+    { from: 1.98, to: 4.50 },
+    facts,
+    outFile,
+    { hardware: false },
+  );
+  const fixedVideo = verified.trackTimes?.find(tr => tr.kind === 'video');
+  assert.ok(fixedVideo && fixedVideo.start <= 0.022, `expected repaired video start <= 0.022s, got ${fixedVideo?.start}`);
+  assert.ok(fixedVideo && fixedVideo.duration >= 2.52 - 0.015, `expected full playable video duration >= 2.505s, got ${fixedVideo?.duration}`);
 });

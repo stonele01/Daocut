@@ -6,6 +6,51 @@ import { writeAtomic } from './atomic.mjs';
 import { HttpError, json, readJson } from './http.mjs';
 import { readProductAnalysis, updateProductAnalysis } from './product-analysis.mjs';
 import { computeProjectFinalPrices, findPricedZeroPlanProducts } from './product-final-price.mjs';
+import { extractSpokenPrices, isPureRestoreOriginalPriceQuote } from './spoken-price.mjs';
+
+/**
+ * Skip 03 compose for short unpriced head/tail broadcast previews in long (>=20m) live videos.
+ * Preserves any priced item, mid-stream item, multi-interval item, active/retryable/recoverable compose job, or product that already has plans.
+ * @param {{ intervals?: Array<any>, sourceDurationMs?: number, candidates?: Array<any>, existingPlansCount?: number, planState?: any }} [options]
+ */
+export function shouldSkipBoundaryPreviewCompose({ intervals = [], sourceDurationMs = 0, candidates = [], existingPlansCount = 0, planState = null } = {}) {
+  if (
+    existingPlansCount > 0 ||
+    (planState?.plans?.length ?? 0) > 0 ||
+    (planState && (
+      planState.status === 'running' ||
+      planState.status === 'complete' ||
+      planState.recoverable === true ||
+      planState.retryable === true ||
+      planState.confirmation?.retry === true ||
+      (Number.isInteger(planState.requestCount) && planState.requestCount > 0)
+    )) ||
+    !Number.isFinite(sourceDurationMs) ||
+    sourceDurationMs < 20 * 60_000
+  ) {
+    return { skip: false, reason: '' };
+  }
+  if (!Array.isArray(intervals) || intervals.length !== 1) return { skip: false, reason: '' };
+  const iv = intervals[0];
+  const startMs = Number(iv?.startMs);
+  const endMs = Number(iv?.endMs);
+  const dur = endMs - startMs;
+  if (!Number.isFinite(dur) || dur <= 0 || dur > 65_000) return { skip: false, reason: '' };
+  const inHead = endMs <= Math.min(600_000, sourceDurationMs * 0.10);
+  const inTail = (sourceDurationMs - startMs) <= Math.min(300_000, sourceDurationMs * 0.08);
+  if (!inHead && !inTail) return { skip: false, reason: '' };
+  const scopedCands = Array.isArray(candidates) ? candidates.filter(c => c?.intervalId === iv.id) : [];
+  const hasCurrentPrice = scopedCands.some(c => {
+    const kind = c?.details?.composition?.price?.kind;
+    if (kind === 'current') return true;
+    if (kind === 'reference' || kind === 'future') return false;
+    if (!Array.isArray(c?.tags) || !c.tags.includes('价格机制')) return false;
+    const text = String(c?.text ?? '');
+    return !isPureRestoreOriginalPriceQuote(text) && extractSpokenPrices(text).length > 0;
+  });
+  if (hasCurrentPrice) return { skip: false, reason: '' };
+  return { skip: true, reason: inHead ? '直播开头短预告且无当前成交价，跳过拼结构' : '直播结尾短预告且无当前成交价，跳过拼结构' };
+}
 
 const PROGRESS_FILE = '.film/whole-live-progress.json';
 const RESET_FILM_ENTRIES = [
@@ -352,6 +397,21 @@ export function createWholeLivePipeline({ productWorkflow, liveAnalysis, discove
         current = await structurePlans.retry(root, { ...composeReq, taskKey: current.taskKey, confirmed: true, confirmationId: current.confirmation.id });
         await structurePlans.wait({ root, ...composeReq, taskKey: current.taskKey });
         current = await structurePlans.status(root, composeReq);
+      }
+      const latestMeta = await readProductAnalysis(root).catch(() => null);
+      const sourceDur = latestMeta?.analysis?.sources?.find(s => s.id === sourceId)?.durationMs ?? 0;
+      const boundarySkip = shouldSkipBoundaryPreviewCompose({
+        intervals,
+        sourceDurationMs: sourceDur,
+        candidates: latestMeta?.analysis?.candidates ?? [],
+        existingPlansCount: current.plans?.length ?? 0,
+        planState: current,
+      });
+      if (boundarySkip.skip) {
+        await updateProgress(root, s => {
+          s.products[product.id].compose = { status: 'skipped', planCount: 0, error: boundarySkip.reason };
+        });
+        return;
       }
       if (current.confirmation?.enabled && !(current.status === 'complete' && (current.plans?.length ?? 0) > 0 && current.complete)) {
         if (current.confirmation.retry === true && retryAcknowledged !== true) {

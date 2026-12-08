@@ -2,7 +2,8 @@
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readProductAnalysis } from './product-analysis.mjs';
-import { readProductTranscript } from './product-transcription.mjs';
+import { productSourcePath, readProductTranscript } from './product-transcription.mjs';
+import { extractAudioFrameRmsDb } from './audio-cut-refiner.mjs';
 import { productTranscriptRange } from './product-transcript-range.mjs';
 import { sharedHash } from './shared-analysis.mjs';
 import { writeAtomic } from './atomic.mjs';
@@ -10,7 +11,7 @@ import { HttpError } from './http.mjs';
 import { inspectCompositionInput, enumerateStructureCompositions, STRUCTURE_COMPOSITION_VERSION } from './structure-composition.mjs';
 import { mediaReviewCandidatesHash, validateProductMediaReview } from './product-media-review.mjs';
 import { visualReviewCandidatesHash, validateProductVisualReview } from './product-visual-review.mjs';
-import { structureTranscriptHash, withSavedVisualPayoff } from './live-analysis.mjs';
+import { structureTranscriptHash, withSavedAnalysisSupplements } from './live-analysis.mjs';
 import { hasNumericPriceDigit, isVerifiedPhysicalCut } from './speech-granularity.mjs';
 import { combineTextStructureWindows, healMainLectureSubjectAttribution } from './text-structure.mjs';
 
@@ -23,7 +24,13 @@ const fileFor = (root, key) => { if (!hex.test(key)) throw new HttpError(400, '�
 const save = async (root, key, value) => { await mkdir(join(root, '.film', 'structure-plans'), { recursive: true }); await writeAtomic(fileFor(root, key), `${JSON.stringify(value)}\n`); };
 const bounds = value => ({ startMs: value.startMs, endMs: value.endMs });
 const joinText = lines => lines.reduce((text, line) => text + (/[A-Za-z]$/.test(text) && /^[A-Za-z]/.test(line.text) ? ' ' : '') + line.text, '');
-const canonicalCandidate = candidate => ({ cueRange: candidate.cueRange, tags: [...candidate.tags].sort(), details: candidate.details ?? {}, composition: candidate.composition });
+function stripLocalVisualDetails(details) {
+  if (!details || typeof details !== 'object') return {};
+  if (!('visualTag' in details)) return details;
+  const { visualTag: _ignored, ...rest } = details;
+  return rest;
+}
+const canonicalCandidate = candidate => ({ cueRange: candidate.cueRange, tags: [...candidate.tags].sort(), details: stripLocalVisualDetails(candidate.details), composition: candidate.composition });
 const LEGACY_MERGE_CONFLICT_NOTES = new Set([
   '同一话术在分窗结果中的商品归属不一致',
   '同一话术在分窗结果中的价格归属不一致',
@@ -399,8 +406,15 @@ export function isDominantConfirmedProductLecture(product, interval, candidates 
   const scoped = (candidates ?? []).filter(c => c.sourceId === interval.sourceId && c.intervalId === interval.id && c.productId === product.id);
   if (scoped.length < 8) return false;
   const selfUnits = scoped.filter(c => c.details?.composition?.subject?.kind === 'self');
+  const comparisonUnits = scoped.filter(c => c.details?.composition?.subject?.kind === 'comparison');
+  const otherUnits = scoped.filter(c => c.details?.composition?.subject?.kind === 'other');
   const attributed = scoped.filter(c => ['self', 'comparison', 'other'].includes(c.details?.composition?.subject?.kind));
-  if (selfUnits.length < 8 || !attributed.length || (selfUnits.length / attributed.length) < 0.75) return false;
+  const selfRatio = attributed.length ? (selfUnits.length / attributed.length) : 0;
+  const onTopicRatio = attributed.length ? ((selfUnits.length + comparisonUnits.length) / attributed.length) : 0;
+  const otherRatio = attributed.length ? (otherUnits.length / attributed.length) : 1;
+  const usedComparisonRelaxation = selfRatio < 0.75;
+  const ratioOk = !usedComparisonRelaxation || (onTopicRatio >= 0.80 && selfRatio >= 0.65 && otherRatio <= 0.20);
+  if (selfUnits.length < 8 || !attributed.length || !ratioOk) return false;
   const hasCurrent = scoped.some(c => ['self', 'comparison'].includes(c.details?.composition?.subject?.kind)
     && c.details?.composition?.price?.kind === 'current'
     && Array.isArray(c.details.composition.price.evidence) && c.details.composition.price.evidence.length > 0);
@@ -408,6 +422,7 @@ export function isDominantConfirmedProductLecture(product, interval, candidates 
   const mid = interval.startMs + Math.floor((interval.endMs - interval.startMs) / 2);
   const firstHalfSelf = selfUnits.filter(c => c.startMs < mid);
   const secondHalfSelf = selfUnits.filter(c => c.startMs >= mid);
+  if (usedComparisonRelaxation && (firstHalfSelf.length < 2 || secondHalfSelf.length < 2)) return false;
   if (firstHalfSelf.length >= 2 && secondHalfSelf.length >= 2) {
     const terms = extractDistinctProductTerms(product.name);
     if (terms.length) {
@@ -452,6 +467,47 @@ export function needsProductScopeConfirmation(product, interval, candidates = []
   if (!product || !interval) return true;
   if (interval.scopeStatus !== 'uncertain') return false;
   return !isDominantConfirmedProductLecture(product, interval, candidates);
+}
+
+const MAX_SCOPED_AUDIO_RMS_CACHE = 32;
+const MAX_SCOPED_AUDIO_RMS_SPAN_MS = 15 * 60_000;
+const scopedAudioRmsCache = new Map();
+
+async function readScopedAudioRms(root, source, scope) {
+  const startMs = Number(scope?.startMs);
+  const endMs = Number(scope?.endMs);
+  if (!root || !source?.assetPath || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
+  const spanStart = Math.max(0, Math.floor(startMs - 500));
+  const spanEnd = Math.ceil(endMs + 500);
+  if (spanEnd - spanStart > MAX_SCOPED_AUDIO_RMS_SPAN_MS) return null;
+  let absPath;
+  try {
+    absPath = await productSourcePath(root, source.assetPath);
+  } catch {
+    return null;
+  }
+  const cacheKey = `${absPath}\0${spanStart}\0${spanEnd}`;
+  if (scopedAudioRmsCache.has(cacheKey)) {
+    const hit = scopedAudioRmsCache.get(cacheKey);
+    scopedAudioRmsCache.delete(cacheKey);
+    scopedAudioRmsCache.set(cacheKey, hit);
+    return hit;
+  }
+  const pending = extractAudioFrameRmsDb(absPath, {
+    startMs: spanStart,
+    endMs: spanEnd,
+    timeoutMs: 20_000,
+  }).catch(() => null).then((res) => {
+    if (!res) scopedAudioRmsCache.delete(cacheKey);
+    return res;
+  });
+  scopedAudioRmsCache.set(cacheKey, pending);
+  while (scopedAudioRmsCache.size > MAX_SCOPED_AUDIO_RMS_CACHE) {
+    const oldestKey = scopedAudioRmsCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    scopedAudioRmsCache.delete(oldestKey);
+  }
+  return pending;
 }
 
 export function createStructurePlanInputReader({ readAnalysis = readProductAnalysis, readTranscript = readProductTranscript, liveAnalysis } = {}) {
@@ -504,6 +560,8 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       const localIntervalIds = {};
       for (const part of readyParts) for (const c of part.engineInput.candidates) localIntervalIds[c.id] = part.context.intervalId;
       const combinedWords = readyParts.find(part => Array.isArray(part.engineInput?.words))?.engineInput?.words;
+      const audioRmsDb = await readScopedAudioRms(root, source, scope);
+      const enableAcousticEdgeLock = Boolean(audioRmsDb || (Array.isArray(combinedWords) && combinedWords.length));
       const skippedParts = parts.filter(p => !readyParts.includes(p));
       const skippedIntervalDetails = skippedParts.map(p => ({
         intervalId: p.context?.intervalId,
@@ -526,6 +584,8 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
           scopes: readyIntervals.map(item => ({ sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture', startMs: item.startMs, endMs: item.endMs })),
           candidates: allCandidates, cues: segments, cueIndices,
           ...(Array.isArray(combinedWords) ? { words: combinedWords } : {}),
+          ...(enableAcousticEdgeLock ? { enableAcousticEdgeLock: true } : {}),
+          ...(audioRmsDb ? { audioRmsDb } : {}),
           semanticReview,
           ...(analysisIssues.length ? { analysisIssues } : {}),
         },
@@ -626,11 +686,13 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
       // A window-local absence can be resolved by evidenced material in the
       // joined lecture; preserve the original notice in compositionEvidence.
       const analysisIssues = segmentIssues.filter(message => !(currentPrice && purchase && /^本窗口未出现当前实际成交价、上链接或改价指令/.test(message)));
+      const audioRmsDb = await readScopedAudioRms(root, source, scope);
+      const enableAcousticEdgeLock = Boolean(audioRmsDb || (Array.isArray(transcript?.words) && transcript.words.length));
       const publishJoined = interval.shareJoinedPlans === true && parts.every(part => part.visibility === 'shared' && part.baselineDescriptor) && !transcript.localReconciled;
       if (interval.shareJoinedPlans === true && !publishJoined) return unavailable('JOINED_PUBLIC_ANALYSIS_REQUIRED', '请先把连接范围的两段原分析补存到共享盘；当前不能完整核验共享底稿，未改成本机付费生成');
       return { source, scope, context, visibility: publishJoined ? 'shared' : 'local', ...(publishJoined ? { baselineDescriptors: parts.map(part => part.baselineDescriptor) } : {}), analysisVersion: sharedHash(parts.map(part => part.analysisVersion)), semanticVersion: sharedHash(semanticReview),
         compositionEvidence: { segmentIssues },
-        engineInput: { sourceIdentity: sharedHash(parts.map(part => part.engineInput.sourceIdentity)), scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: allCandidates, cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(analysisIssues.length ? { analysisIssues } : {}) },
+        engineInput: { sourceIdentity: sharedHash(parts.map(part => part.engineInput.sourceIdentity)), scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: allCandidates, cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), ...(enableAcousticEdgeLock ? { enableAcousticEdgeLock: true } : {}), ...(audioRmsDb ? { audioRmsDb } : {}), semanticReview, ...(analysisIssues.length ? { analysisIssues } : {}) },
         localCandidateIds: Object.assign({}, ...parts.map(part => part.localCandidateIds)), issues: parts.flatMap(part => part.issues ?? []) };
     }
     const entry = live?.analyses?.[interval.id];
@@ -757,7 +819,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
           && savedAttempt.id === savedAnalysis.currentRunId && savedAttempt.windows?.every(window => window.status === 'complete' && window.output)) {
           const merged = combineTextStructureWindows({ outputs: savedAttempt.windows.map(window => window.output), sourceId: source.id,
             intervalId: interval.id, cues: [], version: snapshot.payload.version });
-          originalsById = new Map(withSavedVisualPayoff(merged.candidates, savedAttempt.visualPayoffCandidates).map(saved => [saved.id, saved]));
+          originalsById = new Map(withSavedAnalysisSupplements(merged.candidates, savedAttempt.visualPayoffCandidates, savedAttempt.whiteboardSynthesizedCandidates).map(saved => [saved.id, saved]));
         }
         if (matchedViaHeal && originalsById && !healedOriginalsById) {
           const healedList = [...originalsById.values()].map(item => structuredClone(item));
@@ -774,15 +836,30 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
           && saved.text === candidate.text && saved.startMs === candidate.startMs && saved.endMs === candidate.endMs
           && (sharedHash(canonicalCandidate(saved)) === sharedHash(canonicalCandidate(candidate))
             || (upgradedFromConflict && isLegacyDuplicateConflictUpgrade(candidate, saved)));
+        const rawStart = Math.min(...lines.map(c => c.startMs));
+        const rawEnd = Math.max(...lines.map(c => c.endMs));
+        const rawText = joinText(lines);
         const origPc = original?.details?.granularity?.physicalCut;
         const origVp = original?.details?.granularity?.visualPayoff;
-        const fromSharedBaselineCut = visibility === 'shared'
-          && candidate.origin === 'ai-text'
-          && Boolean(origPc && typeof origPc === 'object')
+        const matchesAuditedPc = Boolean(origPc && typeof origPc === 'object')
           && candidate.text === origPc.cutText
           && candidate.startMs === origPc.cutStartMs
           && (candidate.endMs === origPc.cutEndMs
-            || (Boolean(origVp) && Number.isSafeInteger(origVp.extendedEndMs) && candidate.endMs === origVp.extendedEndMs && origVp.baseEndMs === origPc.cutEndMs));
+            || (Boolean(origVp && typeof origVp === 'object')
+              && Number.isSafeInteger(origVp.extendedEndMs)
+              && candidate.endMs === origVp.extendedEndMs
+              && origVp.baseEndMs === origPc.cutEndMs));
+        const matchesPureVisualPayoff = !origPc
+          && Boolean(origVp && typeof origVp === 'object')
+          && Number.isSafeInteger(origVp.baseEndMs)
+          && Number.isSafeInteger(origVp.extendedEndMs)
+          && origVp.baseEndMs === rawEnd
+          && candidate.startMs === rawStart
+          && candidate.text === rawText
+          && candidate.endMs === origVp.extendedEndMs;
+        const fromSharedBaselineCut = visibility === 'shared'
+          && (candidate.origin === 'ai-text' || candidate.origin === 'shared-scoped-live')
+          && (matchesAuditedPc || matchesPureVisualPayoff);
         if (!fromJournal && !fromSharedBaselineCut) return unavailable('PRIVATE_CANDIDATES', `话术原话或起止时间与${baselineLabel}不同，请核对；不会覆盖个人修改`, 'private');
         excluded.add(publicId);
       }
@@ -833,16 +910,21 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     const visual = localVisual ?? snapshot.payload.visualReview;
     const visualFields = visual ? { visualReview: validateProductVisualReview(visual, scope), visualReviewOrigin: localVisual ? 'local' : visibility, visualReviewStale: typeof visual.productName === 'string' && visual.productName !== product.name } : {};
     const rawLightVisual = visibility !== 'shared' && savedAnalysis?.lightVisualTags?.status === 'complete' ? savedAnalysis.lightVisualTags.tags : null;
-    const lightVisualTags = rawLightVisual ? Object.fromEntries(candidates.flatMap(c => {
-      const vt = rawLightVisual[c.id];
+    const rawWhiteboardByCand = visibility !== 'shared' ? savedAnalysis?.whiteboardOcr?.byCandidateId : null;
+    const lightVisualTags = (rawLightVisual || rawWhiteboardByCand) ? Object.fromEntries(candidates.flatMap(c => {
+      const vt = rawLightVisual?.[c.id];
+      const wb = rawWhiteboardByCand?.[c.id];
+      const mergedVt = (vt || wb) ? { ...(vt ?? {}), ...(wb ? { whiteboardEvent: wb } : {}) } : null;
       const pubId = candidateMap.get(c.id);
-      return vt && pubId && !excluded.has(pubId) ? [[pubId, vt]] : [];
+      return mergedVt && pubId && !excluded.has(pubId) ? [[pubId, mergedVt]] : [];
     })) : undefined;
     const hasLightVisual = Boolean(lightVisualTags && Object.keys(lightVisualTags).length);
     const crossRejectPubIds = crossRejectLocalIds
       .map(id => candidateMap.get(id))
       .filter(pubId => pubId && !excluded.has(pubId));
     const localCandidates = publicCandidates.filter(candidate => !excluded.has(candidate.id));
+    const audioRmsDb = await readScopedAudioRms(root, source, scope);
+    const enableAcousticEdgeLock = Boolean(audioRmsDb || (Array.isArray(transcript?.words) && transcript.words.length));
     if (visibility === 'local' && interval.scopeStatus !== 'uncertain') {
       healMainLectureSubjectAttribution(localCandidates, {
         productName: product.name,
@@ -865,7 +947,7 @@ export function createStructurePlanInputReader({ readAnalysis = readProductAnaly
     }
     return { source, scope, context, ...mediaFields, ...visualFields, ...(hasLightVisual ? { lightVisualTags } : {}), visibility, analysisVersion: baseline.result.sha256, semanticVersion, baselineDescriptor: baseline.descriptor,
       compositionEvidence: { mediaReview: snapshot.payload.mediaReview, visualReview: snapshot.payload.visualReview },
-      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: localCandidates, cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
+      engineInput: { sourceIdentity: snapshot.sourceIdentity, scope: { ...bounds(scope), sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' }, candidates: localCandidates, cues: selected.segments, cueIndices: selected.cueIndices, ...(Array.isArray(transcript?.words) ? { words: transcript.words } : {}), ...(enableAcousticEdgeLock ? { enableAcousticEdgeLock: true } : {}), ...(audioRmsDb ? { audioRmsDb } : {}), semanticReview, ...(hasLightVisual ? { localVisualHash: sharedHash(lightVisualTags), localVisualTags: lightVisualTags } : {}), ...(crossRejectPubIds.length ? { crossProductFilter: { rejectIds: crossRejectPubIds } } : {}), ...(analysisIssues.length ? { analysisIssues } : {}) },
       localCandidateIds: Object.fromEntries(candidates.flatMap(c => { const id = candidateMap.get(c.id); return excluded.has(id) ? [] : [[id, c.id]]; })),
       issues: excluded.size ? [issue('LOCAL_INVALID_PHYSICAL_CUT', `已跳过 ${excluded.size} 条无法通过逐字切点校验或依赖这些切点的本地话术，原结果已保留`)] : [] };
   };

@@ -160,3 +160,111 @@ test('offline discovery proof replays original boundaries and permits only evide
   await writeFile(windowsPath, JSON.stringify({ id: runId, results: [result] }));
   await assert.rejects(build(), /离线复核改变了原始回包/u);
 });
+
+test('scoped live cache retains visualPayoff-extended synthesized whiteboard candidates across build, validate and adopt', async t => {
+  t.mock.method(globalThis, 'fetch', () => { throw Error('No network'); });
+  const source = { id: 'sender-source', assetPath: 'assets/source.mp4', durationMs: 6000 };
+  const products = [{ id: 'sender-product', name: '羽绒服', sourceIds: [source.id] }];
+  const intervals = [{ id: 'sender-interval', sourceId: source.id, productId: products[0].id, startMs: 0, endMs: 4000 }];
+  const synthBase = {
+    id: 'wb-synth-1',
+    sourceId: source.id,
+    productId: products[0].id,
+    intervalId: intervals[0].id,
+    startMs: 0,
+    endMs: 2000,
+    text: '看效果199元带走',
+    tags: ['钩子', '价格机制', '行动指令'],
+    cueRange: [0, 0],
+    origin: 'ai-text',
+    version: 'text-structure-v2',
+    details: {
+      composition: {
+        contract: 'complete-speech-v1',
+        status: 'confirmed',
+        roles: ['hook', 'price', 'purchase'],
+        actionProtected: false,
+        visualPayoffExtended: false,
+      },
+    },
+  };
+  const synthExtended = {
+    ...structuredClone(synthBase),
+    endMs: 2800,
+    details: {
+      ...structuredClone(synthBase.details),
+      granularity: { visualPayoff: { baseEndMs: 2000, extendedEndMs: 2800, extensionMs: 800, trigger: 'look' } },
+      composition: { ...structuredClone(synthBase.details.composition), actionProtected: true, visualPayoffExtended: true },
+    },
+  };
+  const runId = 'ai-run';
+  const localCandidate = { ...structuredClone(synthExtended), runId };
+  const root = await project(t, source, {
+    version: 1,
+    sources: [source],
+    products,
+    intervals,
+    candidates: [localCandidate],
+    discoveryApplied: [{ sourceId: source.id, runId: 'discovery-run' }],
+  });
+  for (const [folder, file, value] of [
+    ['product-discovery', sharedHash(JSON.stringify(source.id)), { sourceId: source.id, runs: [{ id: 'discovery-run', status: 'complete', proposal: { sourceId: source.id, products, intervals } }] }],
+    ['live-analysis', sharedHash(source.id), {
+      analyses: { [intervals[0].id]: { status: 'complete', currentRunId: runId } },
+      attempts: {
+        [runId]: {
+          id: runId,
+          status: 'complete',
+          windows: [{ status: 'complete', output: { candidates: [], issues: [] } }],
+          whiteboardSynthesizedCandidates: [synthBase],
+          visualPayoffCandidates: [synthExtended],
+        },
+      },
+    }],
+  ]) {
+    await mkdir(join(root, '.film', folder));
+    await writeFile(join(root, '.film', folder, `${file}.json`), JSON.stringify(value));
+  }
+  const plan = {
+    id: 'v12-wb-plan',
+    version: AI_STRUCTURE_VERSION,
+    scope: { sourceId: source.id, productId: products[0].id, intervalId: intervals[0].id, startMs: 0, endMs: 4000 },
+    durationMs: 2800 / 1.3,
+    sourceDurationMs: 2800,
+    speed: 1.3,
+    durationVariant: 'short',
+    coreIds: [],
+    coreLabels: {},
+    clips: [{ ...synthExtended, assetPath: source.assetPath, candidateId: synthBase.id, roles: ['hook', 'price', 'purchase'], coreIds: [] }],
+    priceReview: [{ id: synthBase.id, kind: 'current', evidence: [0] }],
+  };
+  const publicId = `cue-${sharedHash([synthExtended.cueRange, synthExtended.startMs, synthExtended.endMs, synthExtended.text]).slice(0, 24)}`;
+  const originalPlan = {
+    ...plan,
+    scope: { ...plan.scope, sourceId: 'public-source', productId: 'public-product', intervalId: 'public-lecture' },
+    clips: plan.clips.map(clip => ({ ...clip, candidateId: publicId })),
+    priceReview: [{ ...plan.priceReview[0], id: publicId }],
+  };
+  const taskKey = 'b'.repeat(64);
+  await mkdir(join(root, '.film', 'ai-structure-plans'));
+  await writeFile(join(root, '.film', 'ai-structure-plans', `${taskKey}.json`), JSON.stringify({
+    key: taskKey,
+    sourceId: source.id,
+    version: AI_STRUCTURE_VERSION,
+    rounds: [{ status: 'complete', receipt: { httpStatus: 200, rawText: 'ok' }, result: { plans: [originalPlan] } }],
+  }));
+  const payload = await buildScopedLiveCache(root, {
+    sourceId: source.id,
+    productIds: [products[0].id],
+    results: [{ productId: products[0].id, plans: [plan] }],
+  });
+  validateScopedLiveCache(payload);
+  assert.equal(payload.candidates.length, 1);
+  assert.equal(payload.candidates[0].endMs, 2800);
+  assert.equal(payload.plans[0].clips[0].endMs, 2800);
+  const dest = { id: 'recipient-source', assetPath: 'assets/renamed.mp4', durationMs: 6000 };
+  const target = await project(t, dest, { version: 1, sources: [dest], products: [{ id: 'placeholder', name: '原素材', sourceIds: [dest.id] }], intervals: [], candidates: [] });
+  const view = await adoptScopedLiveCache(target, dest.id, payload, { probeSource: async () => ({ duration: 6 }) });
+  assert.equal(view.coverage.candidates, 1);
+  assert.equal(view.plans[0].clips[0].endMs, 2800);
+});

@@ -50,6 +50,7 @@ function makeEditorInput({ cues, candidates, localVisualTags } = {}) {
       cues: fullCues,
       cueIndices: fullCues.map((_, i) => i),
       candidates: fullCandidates,
+      legacyUnboundedSingleCut: true,
       ...(localVisualTags ? { localVisualTags } : {}),
     },
   }, AI_STRUCTURE_VERSION);

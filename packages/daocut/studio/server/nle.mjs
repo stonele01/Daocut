@@ -31,7 +31,7 @@ import { kill as killProcess } from '../../src/shared.mjs';
 
 /**
  * @typedef {import('../../src/film-doc.mjs').FilmBox} FilmBox
- * @typedef {{ w?: number, h?: number, duration?: number, fps?: number, hasVideo?: boolean, hasAudio?: boolean,
+ * @typedef {{ w?: number, h?: number, duration?: number, fps?: number, rFps?: number, hasVideo?: boolean, hasAudio?: boolean,
  *   channels?: number, sampleRate?: number, alpha?: boolean, formatName?: string,
  *   trackTimes?: { kind: string, start: number, duration: number }[] }} SourceFacts
  * @typedef {{ id: string, kind: 'page' | 'video' | 'still', src: string, path: string, at: number, end: number,
@@ -58,7 +58,7 @@ import { kill as killProcess } from '../../src/shared.mjs';
  *   | { kind: 'stem', role: SoundRole }} NleMediaJob
  *   How a file is made: a clip rendered, a source cloned or pointed at, a still drawn to PNG, a source converted
  *   (`segment`: only those source seconds, at that speed, `seconds` long), a mixed stem
- * @typedef {{ id: string, name: string, path: string, job: NleMediaJob, durationFrames: number,
+ * @typedef {{ id: string, name: string, path: string, job: NleMediaJob, durationFrames: number, durationUs?: number,
  *   video?: { w: number, h: number, alpha: boolean, still: boolean, fps?: number }, audio?: { channels: number, sampleRate: number } }} NleFile
  * @typedef {{ id: string, name: string, fileId: string, start: number, end: number, in: number, out: number, enabled: boolean,
  *   motion?: { scale: number, center: { h: number, v: number } }, gain?: number, speed?: number, sourceRange?: { from: number, to: number },
@@ -227,9 +227,14 @@ export function planNleTimeline(film, opts) {
       else if (!video && !AUDIO_COPY.has(ext)) made = { ...mediaPath(stem, 'wav'), job: /** @type {NleMediaJob} */ ({ kind: 'transcode', from: s.path, to: 'wav' }) };
       else made = original();
       const converted = made.job.kind === 'transcode';
+      const videoTrack = video ? facts.trackTimes?.find((t) => t.kind === 'video' && Number.isFinite(t.duration) && t.duration > 0) : null;
+      const playableSec = videoTrack && (!Number.isFinite(videoTrack.start) || videoTrack.start <= 0.03)
+        ? Math.min(facts.duration ?? videoTrack.duration, videoTrack.duration)
+        : facts.duration;
       file = addFile({
         ...made,
         durationFrames: facts.duration ? Math.max(1, toFrame(facts.duration, rate)) : Math.max(1, minFrames),
+        ...(playableSec ? { durationUs: Math.round(playableSec * 1e6) } : {}),
         ...(video ? { video: { w: facts.w ?? stage.w, h: facts.h ?? stage.h, alpha: Boolean(facts.alpha), still: false, fps: facts.fps } } : {}),
         ...(audio ? { audio: converted ? { channels: audio.channels, sampleRate: 48_000 } : audio } : {}),
       });
@@ -245,14 +250,29 @@ export function planNleTimeline(film, opts) {
   /** footage clips placed as they are, by picture id: their sound links to them */
   /** @type {Map<string, { clip: NleClip, file: NleFile, picture: NlePicture }>} */
   const footage = new Map();
+  /** @type {Map<number, { rawEnd: number, clipEnd: number, clamped: boolean }>} */
+  const lastVideoByTrack = new Map();
   for (const p of film.pictures) {
-    const span = frameSpan(p.at, p.end, rate);
+    const prevTrack = lastVideoByTrack.get(p.track);
+    const touching = Boolean(prevTrack && Math.abs(p.at - prevTrack.rawEnd) <= 0.002);
+    const rawSpan = frameSpan(p.at, p.end, rate);
+    const rawLen = rawSpan.end - rawSpan.start;
+    if (rawLen <= 0) continue;
+    const span = touching && prevTrack
+      ? {
+        start: prevTrack.clipEnd,
+        end: (prevTrack.clamped || rawSpan.start !== prevTrack.clipEnd)
+          ? prevTrack.clipEnd + rawLen
+          : Math.max(prevTrack.clipEnd + 1, rawSpan.end),
+      }
+      : rawSpan;
     const len = span.end - span.start;
     if (len <= 0) continue;
     const link = sourceTracks && p.kind === 'video' ? { linkGroup: `footage-${p.id}` } : {};
     const bake = () => {
       const file = addFile({ ...mediaPath(p.id, 'mov'), job: { kind: 'render', clip: p.id, frames: len }, durationFrames: len, video: { w: stage.w, h: stage.h, alpha: true, still: false } });
       visual.push({ track: p.track, ...span, clip: { id: clipId(), name: p.id, fileId: file.id, ...span, in: 0, out: len, enabled: !p.hidden, ...link } });
+      lastVideoByTrack.set(p.track, { rawEnd: p.end, clipEnd: span.end, clamped: false });
     };
     /* a clip with a look of its own (the film's CSS: a crop, round corners) is drawn as the film draws it */
     if (p.kind === 'page' || p.styled || p.faded || !p.facts || (!opts.nativeSpeed && p.kind === 'video' && Math.abs(p.speed - 1) > 1e-6)) { bake(); continue; }
@@ -265,15 +285,17 @@ export function planNleTimeline(film, opts) {
     const file = sourceFile(p, p.kind, needed);
     const out = reach(file, needed);
     if (out <= inFrame) continue;
+    const endFrame = out === needed ? span.end : span.start + Math.round((out - inFrame) / speed);
     /** @type {NleClip} */
     const clip = {
-      id: clipId(), name: p.id, fileId: file.id, start: span.start, end: out === needed ? span.end : span.start + Math.round((out - inFrame) / speed), in: inFrame, out, enabled: !p.hidden,
+      id: clipId(), name: p.id, fileId: file.id, start: span.start, end: endFrame, in: inFrame, out, enabled: !p.hidden,
       ...(opts.nativeSpeed && p.kind === 'video' ? { speed, sourceRange: { from: p.from, to: Math.min(sourceEnd, out === needed ? sourceEnd : out / rate.fps) } } : {}),
       ...link,
       ...(placement.kind === 'motion' ? { motion: placement.motion } : {}),
     };
     if (p.kind === 'video') footage.set(p.id, { clip, file, picture: p });
     visual.push({ track: p.track, start: clip.start, end: clip.end, clip });
+    lastVideoByTrack.set(p.track, { rawEnd: p.end, clipEnd: clip.end, clamped: out < needed });
   }
   /** @type {NleTrack[]} */
   const video = [];
@@ -576,6 +598,7 @@ export function probeSource(path, withTrackTimes = false, options = {}) {
         const still = /image|png|mjpeg|jpeg|bmp|tiff/.test(json.format?.format_name ?? '');
         const fr = (/** @type {string | undefined} */ raw) => { const [n, d] = (raw ?? '').split('/').map(Number); return n && d ? n / d : undefined; };
         const fps = fr(v?.avg_frame_rate) ?? fr(v?.r_frame_rate);
+        const rFps = fr(v?.r_frame_rate);
         const rotation = Number(v?.side_data_list?.find(s => s.rotation != null)?.rotation ?? v?.tags?.rotate ?? 0);
         const quarter = Math.abs(Math.round(rotation / 90)) % 2 === 1;
         finish({
@@ -584,6 +607,7 @@ export function probeSource(path, withTrackTimes = false, options = {}) {
           ...(v?.height ? { h: quarter ? v.width : v.height } : {}),
           ...(Number.isFinite(sec) && sec > 0 && !still ? { duration: sec } : {}),
           ...(fps && fps < 500 && !still ? { fps } : {}),
+          ...(rFps && rFps < 500 && !still ? { rFps } : {}),
           hasVideo: Boolean(v),
           hasAudio: Boolean(a),
           ...(a?.channels ? { channels: a.channels } : {}),

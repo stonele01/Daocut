@@ -1,6 +1,6 @@
 // @ts-check
 /** Pure sentence-level granularity, filler trimming, emotion-hook preservation, visual-action protection, and core-tier classification. */
-import { hasSpokenNumericPrice } from './spoken-price.mjs';
+import { hasSpokenNumericPrice, stripRestoreOriginalPriceSpans } from './spoken-price.mjs';
 
 const STRIP_PUNCT = /^[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+|[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+$/gu;
 const ALL_PUNCT_RE = /[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu;
@@ -31,9 +31,60 @@ const STANDALONE_BACKCHANNEL_RE = /^(?:是的|对|对的|对是的|嗯|嗯嗯|�
 
 const EMOTION_PHRASE_RE = /(?:疯了|都?颤抖|真没见过这么玩|不服就干|别气我(?:了)?|太吓人(?:了)?|可遇不可求|绝了|炸了|牛的打牛|有多牛|赚死了|白捡一样?|一毛(?:钱)?不赚|大?破价|闭眼冲|必买(?:呀)?|抢疯了?|太夸张了?|吓你一跳|服了|太牛了?|我嘞个妈|我的妈呀?|显瘦不显瘦|太显瘦了?|真显瘦|好显瘦|好板正)/gu;
 
-const ASR_HIGH_EMOTION = new Set(['excited', 'angry', 'surprised', 'happy', 'enthusiastic', 'urgent']);
+export const ASR_HIGH_EMOTION = new Set(['excited', 'angry', 'surprised', 'happy', 'enthusiastic', 'urgent']);
 const ASR_HIGH_EVENTS = new Set(['laughter', 'exclamation', 'cheering', 'gasp', 'scream', 'applause']);
 const OFFSCREEN_ASSISTANT_RE = /(?:扣个?[1一]|打个?[1一]|换好?电池|拿个?样板|拿一?下(?:样品|链接)|3[、，,]?2[、，,]?1[，,]?上链接|已经?上了|改好了|加库存|上\d+单|链接上好|准备好了)/u;
+
+export const VISUAL_REJECT_LABELS = new Set(['head_down_reject', 'non_host_or_offscreen', 'empty_shot']);
+const VISUAL_EVENT_EXEMPT_ACTIONS = new Set(['explicit_whiteboard_price', 'link_push_cta', 'countdown_cta']);
+
+/**
+ * Determine whether a candidate or clip visual tag is hard-rejected (empty shot, offscreen/assistant, or head-down).
+ * @param {any} vt
+ * @returns {boolean}
+ */
+export function isVisualTagRejected(vt) {
+  return Boolean(vt && (vt.visualReject === true || VISUAL_REJECT_LABELS.has(vt.vlmLabel)));
+}
+
+/**
+ * Determine whether a visual tag carries a verified whiteboard price or on-camera countdown/CTA event.
+ * Never exempts visually rejected clips or unpriced `tease_whiteboard_offscreen` teasers.
+ * @param {any} vt
+ * @returns {boolean}
+ */
+export function isVerifiedWhiteboardOrCtaEvent(vt) {
+  if (!vt || isVisualTagRejected(vt)) return false;
+  const ev = vt.whiteboardEvent;
+  return Boolean(ev && ev.usableAsPriceOrCtaClip === true && !ev.teaseOnly && VISUAL_EVENT_EXEMPT_ACTIONS.has(ev.actionType));
+}
+
+/**
+ * Detect severed half-countdown fragments ("三走", "倒数三", or ending mid-countdown at "三/二"
+ * when the immediate next cue completes the countdown) without matching complete "三二一上链接" or "399".
+ * @param {string | undefined | null} text
+ * @param {string | undefined | null} [nextCueText]
+ * @returns {boolean}
+ */
+export function isHalfCountdownText(text, nextCueText = '') {
+  const s = String(text ?? '').trim();
+  if (!s) return false;
+  if (/(?:三|3)\s*走[，,。！!\s]*$/u.test(s) && !/(?:三|3)[，,、\s]*(?:二|2)[，,、\s]*(?:一|1)/u.test(s)) {
+    return true;
+  }
+  const hasCompleteCountdown = /(?:(?:三|3)[，,、\s]*(?:二|2)[，,、\s]*(?:一|1)|3\s*2\s*1|三二一)/u.test(s);
+  if (hasCompleteCountdown) return false;
+  const endsWithPartialCountdown = /(?:倒数\s*(?:(?:三|3)(?:[，,、\s]*(?:二|2))?)|(?:^|[，,。！？!?\s])(?:三|3)[，,、\s]+(?:二|2))[，,、\s"'”’）)]*$/u.test(s);
+  if (endsWithPartialCountdown) return true;
+  const endsWithBareCountdownStep = /(?<![一二两三四五六七八九十百千万\d])(?:三|3|二|2)[，,、\s"'”’）)]*$/u.test(s);
+  if (endsWithBareCountdownStep && nextCueText) {
+    const next = String(nextCueText).trim();
+    if (/^(?:[，,、\s]*(?:二|2|一|1|走|上链接|上车|开抢))(?:[，,、。\s！!]|$)/u.test(next)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** @param {number[]} values */
 function median(values) {
@@ -124,8 +175,9 @@ export function analyzeSpeakers(cues = [], { segmentMs = ASR_SPEAKER_SEGMENT_MS 
     totalLabeledMs += dur;
   }
 
-  /** @type {Map<string, { enabled: boolean, primarySpeaker: string, offscreenSpeakers: Set<string>, speakerDurations: Record<string, number>, totalLabeledMs: number }>} */
+  /** @type {Map<string, { enabled: boolean, primarySpeaker: string, offscreenSpeakers: Set<string>, speakerDurations: Record<string, number>, totalLabeledMs: number, dominantShare: number, diarizationDegraded: boolean }>} */
   const segments = new Map();
+  const degradedBuckets = [];
   let anyBucketMultiSpeaker = false;
   for (const [bucket, segMap] of bucketStats.entries()) {
     const segRanked = [...segMap.entries()].sort((a, b) => b[1].durationMs - a[1].durationMs || a[1].firstStartMs - b[1].firstStartMs);
@@ -136,8 +188,12 @@ export function analyzeSpeakers(cues = [], { segmentMs = ASR_SPEAKER_SEGMENT_MS 
     const segOffscreen = new Set(segRanked.slice(1).map(([id]) => id));
     const segDurations = Object.fromEntries(segRanked.map(([id, info]) => [id, info.durationMs]));
     const segTotal = segRanked.reduce((sum, [, info]) => sum + info.durationMs, 0);
-    segments.set(bucket, { enabled: segEnabled, primarySpeaker: segPrimary, offscreenSpeakers: segOffscreen, speakerDurations: segDurations, totalLabeledMs: segTotal });
+    const dominantShare = segTotal > 0 ? Number((segRanked[0][1].durationMs / segTotal).toFixed(4)) : 1;
+    const diarizationDegraded = segTotal >= 120_000 && (segRanked.length < 2 || dominantShare >= 0.90);
+    if (diarizationDegraded) degradedBuckets.push(bucket);
+    segments.set(bucket, { enabled: segEnabled, primarySpeaker: segPrimary, offscreenSpeakers: segOffscreen, speakerDurations: segDurations, totalLabeledMs: segTotal, dominantShare, diarizationDegraded });
   }
+  const diarizationDegraded = degradedBuckets.length > 0;
 
   if (!stats.size || totalLabeledMs <= 0 || (!anyBucketMultiSpeaker && stats.size < 2) || !anyBucketMultiSpeaker) {
     return {
@@ -148,13 +204,15 @@ export function analyzeSpeakers(cues = [], { segmentMs = ASR_SPEAKER_SEGMENT_MS 
       offscreenSpeakers: new Set(),
       segments,
       segmentMs,
+      diarizationDegraded,
+      degradedBuckets,
     };
   }
   const ranked = [...stats.entries()].sort((a, b) => b[1].durationMs - a[1].durationMs || a[1].firstStartMs - b[1].firstStartMs);
   const primarySpeaker = ranked[0][0];
   const offscreenSpeakers = new Set(ranked.slice(1).map(([id]) => id));
   const speakerDurations = Object.fromEntries(ranked.map(([id, info]) => [id, info.durationMs]));
-  return { enabled: true, primarySpeaker, speakerDurations, totalLabeledMs, offscreenSpeakers, segments, segmentMs };
+  return { enabled: true, primarySpeaker, speakerDurations, totalLabeledMs, offscreenSpeakers, segments, segmentMs, diarizationDegraded, degradedBuckets };
 }
 
 /**
@@ -277,6 +335,51 @@ export function classifyCandidateSpeaker(lines = [], speakerStats = null) {
     isOffscreenAssistant: false,
     speakerRole: /** @type {const} */ ('host'),
   };
+}
+
+const LIVE_DEAL_OVERRIDE_RE = /(?:今天|现在|本场|直播间|福利价?|破价|清货|清仓|补贴|到手|只要|特价|改价|改成|改到|立减|直降)/gu;
+const UNCONFIRMED_PRICE_BLOCK_RE = /(?:恢复到?|恢复原价|还没想好|报错|改好了吗|先不上)/u;
+
+/**
+ * Return true when at least one non-assistant cue states an effective current-deal numeric price
+ * (ignoring post-promo restore spans and pure offline/original anchor clauses, while preserving
+ * mixed anchor+deal utterances such as "线下专柜四百零五，今天直播间一百二十八。" or "线下专柜405改价128上。").
+ * @param {Array<{ text?: string }>} hostEvCues
+ */
+function hasEffectiveHostCurrentDealPrice(hostEvCues) {
+  for (const cue of hostEvCues) {
+    const stripped = stripRestoreOriginalPriceSpans(String(cue?.text ?? '').trim());
+    if (!stripped) continue;
+    const clauses = stripped.split(/[，,。！？!?；;]+/u).map((s) => s.trim()).filter(Boolean);
+    for (const clause of clauses) {
+      if (!hasSpokenNumericPrice(clause)) continue;
+      if (!ANCHOR_ONLY_HIGH_ENERGY_BLOCK_RE.test(clause)) return true;
+      if (UNCONFIRMED_PRICE_BLOCK_RE.test(clause)) continue;
+      for (const m of clause.matchAll(LIVE_DEAL_OVERRIDE_RE)) {
+        const tail = clause.slice((m.index ?? 0) + m[0].length);
+        if (tail && !ANCHOR_ONLY_HIGH_ENERGY_BLOCK_RE.test(tail) && hasSpokenNumericPrice(tail)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Return true when a `price.kind === 'current'` evidence slice includes an offscreen-assistant cue
+ * and no non-assistant evidence cue states an effective current-deal numeric price.
+ * @param {Array<{ text?: string, startMs?: number, endMs?: number, segmentId?: string | number, speaker?: string, acousticMismatch?: boolean, additions?: { speaker?: string } }>} lines
+ * @param {number[]} evidenceOffsets
+ * @param {ReturnType<typeof analyzeSpeakers> | null} [speakerStats]
+ */
+export function isAssistantOnlyCurrentPriceEvidence(lines, evidenceOffsets, speakerStats = null) {
+  if (!speakerStats?.enabled || !Array.isArray(lines) || !Array.isArray(evidenceOffsets) || !evidenceOffsets.length) return false;
+  const evCues = evidenceOffsets.map((off) => lines[off]).filter(Boolean);
+  if (!evCues.length) return false;
+  if (!evCues.some((c) => isOffscreenAssistantCue(c, speakerStats))) return false;
+  const hostEvCues = evCues.filter((c) => !isOffscreenAssistantCue(c, speakerStats));
+  return !hasEffectiveHostCurrentDealPrice(hostEvCues);
 }
 
 const VISUAL_ACTION_RE = /(?:(?:你看|看看|看这|看下|摸摸?|拉一?拉|扯一?扯|涂了?|试一?试|测一?测|展示|特写).{0,10}(?:弹性|弹力|区别|纹路|饱满|包边|走线|厚度|毛|绒|面料|水分|油分|上身|版型|细节|好评|截图|报告|对比|色沉)|给你(?:试|看)一下|你摸摸|看区别|看这里|立马饱满|这是涂了的手|这是没涂|上身的感觉|多顺多亮|以前什么样|看这张照片|找.{0,6}照片|前后对比|对比现在|拍照(?:实测|对比|记录)|三天.{0,6}七天|七天.{0,6}十五天)/u;
@@ -538,15 +641,15 @@ export function hasHardOrderControlDirective(text) {
 
 /**
  * Trim pure conversational filler cues or offscreen assistant/crew interjections at the start/end of a multi-cue candidate without harming emotion hooks, visual demos, or cited evidence.
- * @param {{ firstCue: number, lastCue: number, price?: { evidence?: number[] }, subject?: { evidence?: number[] } }} item
+ * @param {{ firstCue: number, lastCue: number, price?: { kind?: string, evidence?: number[] }, subject?: { evidence?: number[] } }} item
  * @param {Array<{ text: string, startMs?: number, endMs?: number, emotion?: string, events?: string[], volume?: number, speechRate?: number, speaker?: string, additions?: { emotion?: string, events?: string[], volume?: number, speechRate?: number, speaker?: string } }>} cues
- * @param {{ protectEmotion?: boolean, protectAction?: boolean, speakerStats?: ReturnType<typeof analyzeSpeakers> | null }} [options]
+ * @param {{ protectEmotion?: boolean, protectAction?: boolean, speakerStats?: ReturnType<typeof analyzeSpeakers> | null, hasWindowContext?: boolean }} [options]
  */
-export function trimFillerBoundaryCues(item, cues, { protectEmotion = true, protectAction = true, speakerStats = null } = {}) {
+export function trimFillerBoundaryCues(item, cues, { protectEmotion = true, protectAction = true, speakerStats = null, hasWindowContext = false } = {}) {
   let firstCue = item.firstCue;
   let lastCue = item.lastCue;
   if (!Number.isInteger(firstCue) || !Number.isInteger(lastCue) || firstCue >= lastCue) {
-    return { firstCue, lastCue, trimmedLeadingCount: 0, trimmedTrailingCount: 0 };
+    return { firstCue, lastCue, trimmedLeadingCount: 0, trimmedTrailingCount: 0, trimmedAssistantEvidence: false };
   }
   const protectedCues = new Set([
     ...(Array.isArray(item.price?.evidence) ? item.price.evidence : []),
@@ -562,17 +665,58 @@ export function trimFillerBoundaryCues(item, cues, { protectEmotion = true, prot
     if (protectAction && detectVisualActionCue(cue.text).actionProtected) return false;
     return true;
   };
+  const canTrimProtectedAssistantBoundary = (/** @type {number} */ index, /** @type {number} */ nextFirst, /** @type {number} */ nextLast) => {
+    if (nextFirst > nextLast) return false;
+    const cue = cues[index];
+    if (!cue || !isOffscreenAssistantCue(cue, speakerStats)) return false;
+    const rem = cues.slice(nextFirst, nextLast + 1);
+    if (!rem.some((c) => !isOffscreenAssistantCue(c, speakerStats))) return false;
+    if (Array.isArray(item.price?.evidence) && item.price.evidence.length > 0) {
+      const remPriceEv = item.price.evidence.filter((/** @type {number} */ i) => i >= nextFirst && i <= nextLast);
+      const remHostPriceCues = remPriceEv
+        .map((/** @type {number} */ i) => cues[i])
+        .filter((c) => Boolean(c && !isOffscreenAssistantCue(c, speakerStats)));
+      if (!remHostPriceCues.length) return false;
+      if (item.price?.kind === 'current') {
+        if (!hasEffectiveHostCurrentDealPrice(remHostPriceCues)) return false;
+      } else if (!remHostPriceCues.some((c) => hasSpokenNumericPrice(String(c?.text ?? '')))) {
+        return false;
+      }
+    }
+    if (Array.isArray(item.subject?.evidence) && item.subject.evidence.length > 0 && !hasWindowContext) {
+      const remSubjEv = item.subject.evidence.filter((/** @type {number} */ i) => i >= nextFirst && i <= nextLast);
+      if (!remSubjEv.length) return false;
+    }
+    return true;
+  };
   let trimmedLeadingCount = 0;
   let trimmedTrailingCount = 0;
-  while (firstCue < lastCue && canTrimCue(firstCue)) {
-    firstCue += 1;
-    trimmedLeadingCount += 1;
+  let trimmedAssistantEvidence = false;
+  while (firstCue < lastCue) {
+    if (canTrimCue(firstCue)) {
+      firstCue += 1;
+      trimmedLeadingCount += 1;
+    } else if (protectedCues.has(firstCue) && canTrimProtectedAssistantBoundary(firstCue, firstCue + 1, lastCue)) {
+      firstCue += 1;
+      trimmedLeadingCount += 1;
+      trimmedAssistantEvidence = true;
+    } else {
+      break;
+    }
   }
-  while (lastCue > firstCue && canTrimCue(lastCue)) {
-    lastCue -= 1;
-    trimmedTrailingCount += 1;
+  while (lastCue > firstCue) {
+    if (canTrimCue(lastCue)) {
+      lastCue -= 1;
+      trimmedTrailingCount += 1;
+    } else if (protectedCues.has(lastCue) && canTrimProtectedAssistantBoundary(lastCue, firstCue, lastCue - 1)) {
+      lastCue -= 1;
+      trimmedTrailingCount += 1;
+      trimmedAssistantEvidence = true;
+    } else {
+      break;
+    }
   }
-  return { firstCue, lastCue, trimmedLeadingCount, trimmedTrailingCount };
+  return { firstCue, lastCue, trimmedLeadingCount, trimmedTrailingCount, trimmedAssistantEvidence };
 }
 
 /**
@@ -682,6 +826,13 @@ function stripLeadingTrailingWordTokens(keptWords, allowEdgeFillerOnShout = true
       for (let len = maxSpan; len >= 1; len--) {
         const joined = keptWords.slice(head, head + len).map((w) => w.text).join('').replace(ALL_PUNCT_RE, '');
         if (joined && LEADING_FILLER_TOKEN_RE.test(joined)) {
+          const nextTok = keptWords[head + len];
+          const nextClean = nextTok ? String(nextTok.text ?? '').replace(ALL_PUNCT_RE, '') : '';
+          const gapToNext = nextTok ? Math.max(0, nextTok.startMs - keptWords[head + len - 1].endMs) : Infinity;
+          // Preserve verbs/pronouns when attached to an aspect or complement particle (e.g., "我说了..." -> keep "我说").
+          if (/(?:说|看|都|对|好|来)$/u.test(joined) && /^[了过着的不没完到出起得住]/u.test(nextClean) && gapToNext < 180) {
+            continue;
+          }
           strippedLeading.push(joined);
           head += len;
           advanced = true;
@@ -1508,6 +1659,8 @@ export const ZERO_GAP_MERGE_MAX_MS = 650;
  *   candidatesById?: Map<string, any> | null,
  *   maxGapMs?: number,
  *   maxTotalDurationMs?: number,
+ *   maxClipDurationMs?: number,
+ *   maxExtendedClipDurationMs?: number,
  * }} [options]
  * @returns {T[]}
  */
@@ -1518,6 +1671,8 @@ export function mergeAdjacentCleanClips(clips, {
   candidatesById = null,
   maxGapMs = ZERO_GAP_MERGE_MAX_MS,
   maxTotalDurationMs = Infinity,
+  maxClipDurationMs = Infinity,
+  maxExtendedClipDurationMs = 12000,
 } = {}) {
   if (!Array.isArray(clips) || clips.length <= 1) return clips;
   const hasWordTimings = Array.isArray(words) && words.length > 0;
@@ -1539,11 +1694,19 @@ export function mergeAdjacentCleanClips(clips, {
     if ((prev.assetPath ?? null) !== (next.assetPath ?? null)) return false;
     const prevCand = candidatesById?.get(prev.candidateIds?.at(-1) ?? prev.candidateId);
     const nextCand = candidatesById?.get(next.candidateIds?.[0] ?? next.candidateId);
+    if (next.closingMicroPairHead === true && !prev.roles?.some((/** @type {string} */ r) => r === 'price' || r === 'offer')) {
+      return false;
+    }
     if (prevCand?.intervalId && nextCand?.intervalId && prevCand.intervalId !== nextCand.intervalId) return false;
     const gapMs = next.startMs - prev.endMs;
     const pairMaxGapMs = Math.max(maxGapMs, Number(next.closingMicroBoundGapMs) || 0);
     if (!Number.isFinite(gapMs) || gapMs < 0 || gapMs > pairMaxGapMs) return false;
     if (totalDurationMs + gapMs > maxTotalDurationMs) return false;
+    if (Number.isFinite(maxClipDurationMs)) {
+      const isExtended = Boolean(prev.visualPayoffExtended || next.visualPayoffExtended);
+      const effectiveCap = isExtended ? Math.max(maxClipDurationMs, maxExtendedClipDurationMs) : maxClipDurationMs;
+      if ((next.endMs - prev.startMs) > effectiveCap) return false;
+    }
     if (gapMs === 0) return true;
     if (!normalizedWords.length) return false;
 
@@ -1611,7 +1774,7 @@ export function mergeAdjacentCleanClips(clips, {
       merged.push(clip);
     }
   }
-  return merged.map(({ closingMicroBoundGapMs, ...clip }) => clip);
+  return merged.map(({ closingMicroBoundGapMs, closingMicroPairHead, closingMicroBoundWithPrevPurchase, ...clip }) => clip);
 }
 
 export const SELF_CORRECTION_RE = /^(?:(?:哎呀|哎哟)[，,！!、\s]*(?:说错话?了|讲错了|喊错了|搞错了|报错了|口误|不对|不是的?)|不对|啊不对|不是的?(?:[，,]|发|是)|说错话?了|讲错了|喊错了|搞错了|报错了|口误)/u;
@@ -1652,7 +1815,7 @@ export const UNSAFE_MOVE_PREFIX_RE = /^(?:所以|因此|而且|并且|甚至|但
  */
 export function isHostHighEnergyClaim(candidate, review, vt, speakerContext = null) {
   if (!review || review.speakerRole !== 'offscreen_assistant') return false;
-  if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
+  if (isVisualTagRejected(vt)) return false;
   if (review.subject?.kind === 'other') return false;
   if (!Array.isArray(review.roles) || !review.roles.length) return false;
   if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
@@ -1729,7 +1892,7 @@ export function isCrossSegmentRescuedHost(candidate, review, lines, speakerStats
   if (!review || review.speakerRole !== 'offscreen_assistant') return false;
   if (!speakerStats || (speakerStats.segments?.size ?? 0) < 2) return false;
   if (!Array.isArray(lines) || !lines.length) return false;
-  if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
+  if (isVisualTagRejected(vt)) return false;
   if (review.subject?.kind === 'other' || review.subject?.kind === 'unknown') return false;
   if (!Array.isArray(review.roles) || !review.roles.length) return false;
   if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
@@ -1778,7 +1941,7 @@ export function isRescuableEmotionOpeningHook(candidate, review, vt) {
   if (review.subject?.kind !== 'self') return false;
   if (!Array.isArray(review.roles) || !review.roles.length) return false;
   if (!Array.isArray(review.requires) || review.conditions == null || typeof review.conditions !== 'object' || Array.isArray(review.conditions)) return false;
-  if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) return false;
+  if (isVisualTagRejected(vt)) return false;
   const text = String(candidate?.text ?? '').trim();
   const compact = text.replace(ALL_PUNCT_RE, '');
   const dur = Math.max(0, Number(candidate?.endMs ?? 0) - Number(candidate?.startMs ?? 0));
@@ -1800,9 +1963,22 @@ export function isRescuableEmotionOpeningHook(candidate, review, vt) {
  * @returns {boolean}
  */
 export function isHostConfirmedSpeech(candidate, review, vt, speakerContext = null) {
-  return isHostHighEnergyClaim(candidate, review, vt, speakerContext)
+  if (vt?.whiteboardEvent?.teaseOnly === true || vt?.whiteboardEvent?.actionType === 'tease_whiteboard_offscreen') {
+    return false;
+  }
+  if (isHostHighEnergyClaim(candidate, review, vt, speakerContext)
     || isVisuallyVerifiedHostSpeech(candidate, review, vt)
-    || isRescuableEmotionOpeningHook(candidate, review, vt);
+    || isRescuableEmotionOpeningHook(candidate, review, vt)) {
+    return true;
+  }
+  if (isVerifiedWhiteboardOrCtaEvent(vt)
+    && review?.speakerRole === 'offscreen_assistant'
+    && review.subject?.kind !== 'other'
+    && Array.isArray(review.roles) && review.roles.length > 0
+    && !OFFSCREEN_EXCLUSION_RE.test(String(candidate?.text ?? ''))) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -1866,7 +2042,7 @@ export function healSemanticBreathingBlocks(entries, { engine, byId, reviews, el
     && item.startMs < cand.endMs && cand.startMs < item.endMs);
   const vtOk = (/** @type {any} */ cand) => {
     const vt = cand?.details?.visualTag ?? engine?.localVisualTags?.[cand?.id];
-    return vt?.visualReject !== true && !['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel);
+    return !isVisualTagRejected(vt);
   };
   const makeEntry = (/** @type {any} */ item, /** @type {number} */ origPart) => {
     const cand = byIdMap.get(item.candidateId);
@@ -2093,6 +2269,7 @@ export function healSemanticBreathingBlocks(entries, { engine, byId, reviews, el
             && (existingIdx === lastIdx - 1 || canSafelyMoveOrDropClip(work, existingIdx, reviews))) {
             const [moved] = work.splice(existingIdx, 1);
             cur.breathingBound = true;
+            cur.closingMicroPairHead = true;
             work.push({ ...moved, breathingBound: true, closingMicroBoundWithPrevPurchase: true, closingMicroBoundGapMs: 1500 });
           }
         } else {
@@ -2100,6 +2277,7 @@ export function healSemanticBreathingBlocks(entries, { engine, byId, reviews, el
           if (afterCand && !overlapsAny(work, afterCand)
             && totalMs(work) + (afterCand.endMs - afterCand.startMs) <= maxTotalMs) {
             cur.breathingBound = true;
+            cur.closingMicroPairHead = true;
             work.push({ ...makeEntry(afterAdj, cur.origPart ?? lastIdx), breathingBound: true, closingMicroBoundWithPrevPurchase: true, closingMicroBoundGapMs: 1500 });
           }
         }

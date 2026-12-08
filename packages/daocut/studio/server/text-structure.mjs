@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { ANALYZE_SPEECH_PROMPT, PREVIOUS_V6_ANALYZE_SPEECH_PROMPT, PREVIOUS_V5_ANALYZE_SPEECH_PROMPT, PREVIOUS_V4_ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
-import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasDanglingTrailingConjunction, hasExplicitPriceSignal, hasExplicitPurchaseSignal, hasTrailingStutterClause, isEmbeddedUrgentCtaClause, isFillerText, isHeadlessNumericQuote, isLiveInteractionPurchaseFiller, isOffscreenAssistantCue, isPriceComparisonText, isPriceQuestionOrAnchorText, isSoftAudienceRecommendation, isStandaloneBackchannelClause, isUrgentHostClosingCta, MAX_COMPOUND_CLAUSE_CUT_MS, MIN_CUT_DURATION_MS, refineCandidateWithWords, trimFillerBoundaryCues } from './speech-granularity.mjs';
+import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasDanglingTrailingConjunction, hasExplicitPriceSignal, hasExplicitPurchaseSignal, hasTrailingStutterClause, isAssistantOnlyCurrentPriceEvidence, isEmbeddedUrgentCtaClause, isFillerText, isHeadlessNumericQuote, isLiveInteractionPurchaseFiller, isOffscreenAssistantCue, isPriceComparisonText, isPriceQuestionOrAnchorText, isSoftAudienceRecommendation, isStandaloneBackchannelClause, isUrgentHostClosingCta, MAX_COMPOUND_CLAUSE_CUT_MS, MIN_CUT_DURATION_MS, refineCandidateWithWords, trimFillerBoundaryCues } from './speech-granularity.mjs';
 
 export const PREVIOUS_V6_TEXT_STRUCTURE_PROMPT = PREVIOUS_V6_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_V5_TEXT_STRUCTURE_PROMPT = PREVIOUS_V5_ANALYZE_SPEECH_PROMPT;
@@ -710,7 +710,20 @@ function completeSpeechDetails(item, tags, lines, openingPolicy, subjectRequired
   const baselineCues = extras?.baselineCues ?? [];
   const emotionHook = detectEmotionHook(quoteText, lines, baselineCues);
   const acoustic = analyzeAcousticIntensity(lines, baselineCues);
-  const speakerInfo = classifyCandidateSpeaker(lines, extras?.speakerStats ?? null);
+  const mappedPriceEvidence = price
+    ? [...new Set(price.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue)
+    : [];
+  const rawSpeakerInfo = classifyCandidateSpeaker(lines, extras?.speakerStats ?? null);
+  const assistantOnlyCurrentPrice = price?.kind === 'current'
+    && isAssistantOnlyCurrentPriceEvidence(lines, mappedPriceEvidence, extras?.speakerStats ?? null);
+  const speakerInfo = assistantOnlyCurrentPrice
+    ? {
+        speaker: rawSpeakerInfo?.speaker ?? 'offscreen_assistant',
+        isPrimarySpeaker: false,
+        isOffscreenAssistant: true,
+        speakerRole: 'offscreen_assistant',
+      }
+    : rawSpeakerInfo;
   const speakerReview = speakerInfo?.isOffscreenAssistant ? ['助播/场控插话（offscreen_assistant），已自动剔除出主成片与钩子候选'] : [];
   const climaxPush = roles.includes('purchase') && (acoustic.highVolume || acoustic.fastSpeechRate || emotionHook.isEmotionHook);
   const visualAction = detectVisualActionCue(quoteText);
@@ -722,9 +735,6 @@ function completeSpeechDetails(item, tags, lines, openingPolicy, subjectRequired
   const blockingReview = allReview.filter(isBlockingReviewNote);
   const mappedSubjectEvidence = subject
     ? [...new Set(subject.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue)
-    : [];
-  const mappedPriceEvidence = price
-    ? [...new Set(price.evidence)].filter(cue => cue >= item.firstCue && cue <= item.lastCue).map(cue => cue - item.firstCue)
     : [];
   return { subtypes: [], reason: '完整话术范围', evidence: ['ASR'], context: '', repetition: '', review: allReview,
     composition: { contract: COMPLETE_SPEECH_SCHEMA, status: blockingReview.length ? 'pending' : 'confirmed', roles,
@@ -781,20 +791,36 @@ export async function analyzeTextStructure({ sourceId, productId, intervalId, cu
       }
     }
     if ((!tags.length && !completeSpeech && item.details?.composition?.contract !== COMPLETE_SPEECH_SCHEMA) || tags.some(t => !TEXT_STRUCTURE_TAGS.includes(t) || t === '产品演示')) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
+    let itemPrice = item.price;
+    let itemSubject = item.subject;
     if (applyFillerTrim) {
-      const trimmed = trimFillerBoundaryCues({ firstCue, lastCue, price: item.price, subject: item.subject }, cues, { speakerStats });
+      const trimmed = trimFillerBoundaryCues({ firstCue, lastCue, price: item.price, subject: item.subject }, cues, { speakerStats, hasWindowContext: Boolean(windowContext) });
       firstCue = trimmed.firstCue;
       lastCue = trimmed.lastCue;
+      if (trimmed.trimmedAssistantEvidence) {
+        if (itemPrice && Array.isArray(itemPrice.evidence)) {
+          itemPrice = { ...itemPrice, evidence: itemPrice.evidence.filter(c => c >= firstCue && c <= lastCue) };
+        }
+        if (itemSubject && Array.isArray(itemSubject.evidence) && !windowContext) {
+          itemSubject = { ...itemSubject, evidence: itemSubject.evidence.filter(c => c >= firstCue && c <= lastCue) };
+        }
+      }
     }
-    const normalizedItem = { ...item, firstCue, lastCue, tags };
+    const normalizedItem = { ...item, firstCue, lastCue, tags, ...(itemPrice !== item.price ? { price: itemPrice } : {}), ...(itemSubject !== item.subject ? { subject: itemSubject } : {}) };
     const lines = cues.slice(firstCue, lastCue + 1);
     const baseTags = completeSpeech ? normalizedItem.tags.map(tag => tag === '价格锚点' ? '福利机制' : tag === '逼单' ? '行动指令' : tag) : normalizedItem.tags;
 
     if (!applyFillerTrim) {
       const details = completeSpeech ? completeSpeechDetails(normalizedItem, baseTags, lines, openingPolicy, subjectRequired, windowContext, { speakerStats, baselineCues }) : normalizedItem.details;
-      if (!details || !strings(details.subtypes) || typeof details.reason !== 'string' || !details.reason.trim() || !Array.isArray(details.evidence) || details.evidence.length !== 1 || details.evidence[0] !== 'ASR' || typeof details.context !== 'string' || typeof details.repetition !== 'string' || !strings(details.review)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
+      const isWbSynth = !completeSpeech && details?.composition?.whiteboardSynthesized === true;
+      const validEvidence = Array.isArray(details?.evidence) && (
+        (details.evidence.length === 1 && details.evidence[0] === 'ASR')
+        || (isWbSynth && details.evidence.length === 2 && details.evidence[0] === 'ASR' && details.evidence[1] === 'whiteboard_ocr')
+      );
+      if (!details || !strings(details.subtypes) || typeof details.reason !== 'string' || !details.reason.trim() || !validEvidence || typeof details.context !== 'string' || typeof details.repetition !== 'string' || !strings(details.review)) throw failure('MODEL_CONSTRAINT', '模型结果违反格式或来源约束');
       const wordTrim = null;
-      const enrichedDetails = { ...details, ...(wordTrim ? { granularity: { wordTrim } } : {}), review: [...new Set([...details.review, '仅依据 ASR；画面、声音和句级边界待核实'])] };
+      const review = isWbSynth ? [...details.review] : [...new Set([...details.review, '仅依据 ASR；画面、声音和句级边界待核实'])];
+      const enrichedDetails = { ...details, ...(wordTrim ? { granularity: { wordTrim } } : {}), review };
       return [{ id: randomUUID(), sourceId, productId, intervalId, startMs: Math.min(...lines.map(c => c.startMs)), endMs: Math.max(...lines.map(c => c.endMs)), text: joinCueText(lines), tags: [...new Set(baseTags)], origin: 'ai-text', version, details: enrichedDetails, cueRange: [firstCue + cueIndexOffset, lastCue + cueIndexOffset] }];
     }
 

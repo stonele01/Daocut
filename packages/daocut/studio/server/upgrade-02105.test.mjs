@@ -109,6 +109,7 @@ function makeV12Input(cues, candidates, extraEngine = {}) {
       editorGradeRules: true,
       wholeLiveRules: true,
       flexibleClosing: true,
+      legacyUnboundedSingleCut: true,
       ...extraEngine,
     },
   }, EDITOR_GRADE_VERSION);

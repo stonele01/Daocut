@@ -33,6 +33,7 @@ function makeEditorInput({ cues, candidates, words, localVisualTags } = {}) {
       cues,
       cueIndices: cues.map((_, i) => i),
       candidates,
+      legacyUnboundedSingleCut: true,
       ...(words ? { words } : {}),
       ...(localVisualTags ? { localVisualTags } : {}),
     },

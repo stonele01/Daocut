@@ -169,6 +169,7 @@ function makeEditorGradeFixture() {
       cues,
       cueIndices: cues.map((_, i) => i),
       candidates,
+      legacyUnboundedSingleCut: true,
     },
     issues: [],
   };
@@ -439,7 +440,7 @@ test('v12 editor-grade rules enforce Golden 5-Stage order, optional intro, block
   assert.equal(reqBody.rules.goldenFiveStageOrder, true);
   assert.equal(reqBody.rules.forbidMisplacedIntro, true);
   assert.equal(reqBody.rules.forbidInterleavedTimeJump, true);
-  assert.equal(reqBody.rules.minDurationMs, 30000);
+  assert.equal(reqBody.rules.minDurationMs, 20000);
   assert.equal(reqBody.rules.maxDurationMs, 40000);
   assert.equal(reqBody.rules.allowShorterWhenMaterialLimited, true);
   assert.equal(reqBody.units.find((u) => u.id === 'c8')?.emotionHook, true);
@@ -1824,6 +1825,7 @@ function makeLargeSiblingFixture({ singleShortPriceAnchor = false } = {}) {
       cues,
       cueIndices: cues.map((_, i) => i),
       candidates,
+      legacyUnboundedSingleCut: true,
     },
     issues: [],
   };

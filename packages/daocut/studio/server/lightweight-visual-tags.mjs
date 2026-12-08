@@ -33,8 +33,9 @@ export const VLM_LABELS = Object.freeze([
   'host_up_facing',
   'non_host_or_offscreen',
   'head_down_reject',
+  'empty_shot',
 ]);
-export const VLM_REJECT_LABELS = new Set(['non_host_or_offscreen', 'head_down_reject']);
+export const VLM_REJECT_LABELS = new Set(['non_host_or_offscreen', 'head_down_reject', 'empty_shot']);
 
 const sha256 = (/** @type {unknown} */ value) => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
 
@@ -622,11 +623,12 @@ const VLM_COLLAGE_SYSTEM_PROMPT = `你是电商直播切片视觉审片专家。
 - 最上方绿色标记为 REF 的行，是本场「主讲主播」的基准参考形象。
 - 下方标记为 #1、#2... 的每一行是待审查的候选片段，输入 JSON 的 items 数组给出每行对应的台词文本。
 
-请严格结合 REF 主播形象和每行 S/M/E 三帧画面，将每一行精确分类为以下 4 个 label 之一：
+请严格结合 REF 主播形象和每行 S/M/E 三帧画面，将每一行精确分类为以下 5 个 label 之一：
 1. closeup_showcase：商品近景特写、手背涂抹/试用对比、瓶身/包装/面料纹理特写、清晰上手展示细节，或试穿模特穿戴本品主推色/版型上身展示配合主播讲解（合法高优保留）。
 2. host_up_facing：画面人物与 REF 主讲主播为同一人，且有正脸抬头看镜头/面对观众正常互动讲解（合法放行）。
-3. non_host_or_offscreen：出镜人明显换成了助播/另一位工作人员（非本品试穿展示模特配合镜头，而是助播接管镜头或旁侧闲置），或人物在镜头中全程闭嘴呆站未说话（说明当前说话声是场外画外音）（一票否决剔除）。
+3. non_host_or_offscreen：出镜人明显换成了助播/另一位工作人员（非本品试穿展示模特配合镜头，而是助播在中帧(M)或整段接管镜头、独白垫话或旁侧闲置），或人物在镜头中全程闭嘴呆站未说话（说明当前说话声是场外画外音）（一票否决剔除，不得降级放行）。
 4. head_down_reject：画面人物虽出镜，但在 S/M/E 三帧均全程埋头（只能看到头顶或发旋，双眼全程向下看台面、手机或手卡，完全不看镜头），才判为 head_down_reject；若主播仅前倾俯身靠近镜头、举手互动或三帧中任意一帧有抬头正脸看镜头互动，一律判为 host_up_facing 放行。
+5. empty_shot：画面为空镜头/空沙发/纯背景道具/无人出镜，或中帧(M)主播明显已离场离开镜头仅剩空背景（一票否决剔除，不得降级放行）。
 
 只返回 JSON：
 {"results":[{"row":1,"label":"host_up_facing","reason":"简短客观视觉依据"}]}`;

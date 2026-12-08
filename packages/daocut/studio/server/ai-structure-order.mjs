@@ -7,8 +7,10 @@ import {
   buildSiblingExclusionPool,
   validateSiblingVariantExclusion,
 } from './structure-composition.mjs';
-import { analyzeSpeakers, canSafelyMoveOrDropClip, hasDanglingTrailingConjunction, hasHardOrderControlDirective, hasHeadlessCausalResultPrefix, hasIncompleteCausalSetup, hasLiveDemoPromise, hasNumericPriceDigit, hasTrailingBecauseClause, hasTrailingStutterClause, healSemanticBreathingBlocks, isAttachedSpecOfferPatch, isHeadlessNumericQuote, isHostConfirmedSpeech, isLiveDemoShowcase, isLiveInteractionPurchaseFiller, isNonSellingPointCareOrSchedule, isPriceComparisonText, isSoftAudienceRecommendation, mergeAdjacentCleanClips, MIN_CUT_DURATION_MS, UNSAFE_MOVE_PREFIX_RE } from './speech-granularity.mjs';
+import { analyzeSpeakers, canSafelyMoveOrDropClip, hasDanglingTrailingConjunction, hasHardOrderControlDirective, hasHeadlessCausalResultPrefix, hasIncompleteCausalSetup, hasLiveDemoPromise, hasNumericPriceDigit, hasTrailingBecauseClause, hasTrailingStutterClause, healSemanticBreathingBlocks, isAttachedSpecOfferPatch, isHalfCountdownText, isHeadlessNumericQuote, isHostConfirmedSpeech, isLiveDemoShowcase, isLiveInteractionPurchaseFiller, isNonSellingPointCareOrSchedule, isPriceComparisonText, isSoftAudienceRecommendation, isVisualTagRejected, mergeAdjacentCleanClips, MIN_CUT_DURATION_MS, UNSAFE_MOVE_PREFIX_RE } from './speech-granularity.mjs';
+import { hasSpokenNumericPrice } from './spoken-price.mjs';
 import { scorePlanVisualContinuity } from './lightweight-visual-tags.mjs';
+import { MAX_EXTENDED_PAYOFF_CUT_MS, MAX_SINGLE_CUT_PACING_MS, refinePlanClipEdges } from './audio-cut-refiner.mjs';
 
 export { computePostHookOverlap, buildSiblingExclusionPool, validateSiblingVariantExclusion };
 
@@ -76,6 +78,18 @@ const genericNotes = new Set(['仅依据 ASR；画面、声音和句级边界待
 const notesFor = item => (item.details?.review ?? []).filter(note => nonempty(note) && !genericNotes.has(note));
 
 const TAIL_CTA_OPENING_RE = /(?:对[，,]*)?(?:刷新|直接)去拍|^(?:赶紧|快|马上)?去拍|不要占订单|下一个了|在小黄车.*?(?:拍|链接)/u;
+const NEGATED_POSITIVE_COMPLAINT_RE = /(?:不会再?|没有|绝不会?|决不会?|不易|不容易|不怎么|不轻易|拒绝|告别|不|没)(?:[、，,\s]*(?:轻易|容易|怎么|那么|这么|太|很|越来?越|越洗越|越穿越|会|再|一直)?(?:像砖头|沉|重|难穿|磨脚|臭脚|难吃|踩雷|避雷|翻车|显胖|显肚子|起球|起褶子?|缩水|发硬|掉色|透风|漏绒|钻绒|扎人|刺挠))+/gu;
+const NEGATIVE_COMPLAINT_RE = /(?<![不没别无非])(?:像砖头|沉死了|重死了|难穿|磨脚|臭脚|难吃|太难吃|太难穿|垃圾货?|全扔了|都扔了|扔掉|踩雷|避雷|翻车|智商税|丑死了|显胖|显肚子|起球|起褶子?|缩水|发硬|掉色|透风|漏绒|钻绒|扎人|刺挠|白花钱)/u;
+const NEGATIVE_OPENING_REVERSAL_RE = /(?:(?:但|但是|可是|不过|然而|反而|咱|我们|这款|这个|我(?:家|设计|做|给|手里)).{0,14}(?:不|没|很轻|很软|很厚|舒服|显瘦|正版|退货|赔|包退|放心|完全不一样|纯|真)|(?:别人|别家|外面|外边|市面|电商|以前买).{0,18}(?:咱|我们|这款|我这|我手里)|退货[，,。！!]*(?:立马退|包退|我承担|补运费))/u;
+
+/** Reject standalone pure-negative complaint openings that sound like trashing our own product without an immediate reversal. */
+export function isPureNegativeComplaintOpening(text) {
+  const source = String(text ?? '').trim();
+  if (!source) return false;
+  const cleaned = source.replace(NEGATED_POSITIVE_COMPLAINT_RE, '');
+  if (!NEGATIVE_COMPLAINT_RE.test(cleaned)) return false;
+  return !NEGATIVE_OPENING_REVERSAL_RE.test(source);
+}
 const TOPIC_STOPWORD_RE = /(?:我们|你们|大家|老铁|家人|姐妹|兄弟|宝贝|宝宝|这个|那个|这些|那些|这种|那种|一个|一样|一下|一点|什么|怎么|为什么|因为|所以|而且|但是|不过|如果|要是|就是|还是|或者|以及|并且|另外|然后|其实|真的|非常|特别|比较|有点|这么|那么|可以|能够|应该|必须|一定|自己|现在|今天|明天|以前|之后|时候|地方|东西|产品|商品|这里|那里|的话|知道|觉得|感觉|看看|你看|穿上去?|穿着|穿上|买回去?|拍回去?|回去|里面|外面|上面|下面|旁边|前面|后面|颜色|款式|尺码|价格|划算|便宜|好看|舒服|舒适|宝妈|孕妇|胖子|瘦子|身材|体重|身高|直播间)/gu;
 const CONTINUATION_START_RE = /^(?:因为|所以|而且|但是|但|不过|另外|还有|并且|以及|同时|它|这)/u;
 
@@ -150,11 +164,22 @@ export function inspectAiOrderInput(engineInput) {
     if (item.review?.speakerRole === 'offscreen_assistant' && !isHostConfirmedSpeech(candidate, item.review, vt)) {
       add('AI_ORDER_OFFSCREEN_SPEAKER', '助播/场控插话（offscreen_assistant），不能作为主讲述话术或开头进入成片。');
     }
-    if (vt?.visualReject === true || ['head_down_reject', 'non_host_or_offscreen'].includes(vt?.vlmLabel)) {
-      add('AI_ORDER_VISUAL_REJECT', `画面审片未通过（${vt.vlmLabel || 'visual_reject'}：${vt.visualReason || '助播出镜/场外画外音或全程低头废镜头'}），已一票否决剔除。`);
+    if (isVisualTagRejected(vt)) {
+      add('AI_ORDER_VISUAL_REJECT', `画面审片未通过（${vt.vlmLabel || 'visual_reject'}：${vt.visualReason || '助播出镜/场外画外音、空镜或全程低头废镜头'}），已一票否决剔除。`);
     }
-    if (engineInput.editorGradeRules && (item.review?.danglingClause === true || hasDanglingTrailingConjunction(item.text) || hasTrailingStutterClause(item.text) || hasIncompleteCausalSetup(item.text))) {
-      add('AI_ORDER_DANGLING_CLAUSE', '句尾残留悬空连词、口误半截残词或未完因果引导句（如“因为/而且今天是发/我给你解释下原因，因为……”），不能作为独立片段进入成片。');
+    if (engineInput.editorGradeRules && engineInput.legacyUnboundedSingleCut !== true) {
+      const dur = Number(item.endMs) - Number(item.startMs);
+      const isExtended = Boolean(vt?.visualPayoffExtended || candidate?.details?.granularity?.visualPayoff);
+      const maxAllowed = isExtended ? MAX_EXTENDED_PAYOFF_CUT_MS : MAX_SINGLE_CUT_PACING_MS;
+      if (Number.isFinite(dur) && dur > maxAllowed) {
+        add('AI_SINGLE_CUT_TOO_LONG', `单刀原片时长 ${(dur / 1000).toFixed(2)}s 超过节奏上限（${(maxAllowed / 1000).toFixed(0)}s），需在句边界拆短后使用。`);
+      }
+    }
+    const nextContiguousCue = cues
+      .filter(c => Number.isFinite(c?.startMs) && c.startMs >= item.endMs - 20 && (c.startMs - item.endMs) <= 1500 && String(c?.text ?? '').trim())
+      .sort((a, b) => a.startMs - b.startMs)[0];
+    if (engineInput.editorGradeRules && (item.review?.danglingClause === true || hasDanglingTrailingConjunction(item.text) || hasTrailingStutterClause(item.text) || hasIncompleteCausalSetup(item.text) || isHalfCountdownText(item.text, nextContiguousCue?.text))) {
+      add('AI_ORDER_DANGLING_CLAUSE', '句尾残留悬空连词、口误半截残词、半截倒计时或未完因果引导句（如“因为/而且今天是发/三走”），不能作为独立片段进入成片。');
     }
     if (engineInput.editorGradeRules && item.review?.roles?.includes('purchase') && isLiveInteractionPurchaseFiller(item.text)) {
       // A compound line ("真皮大容量，买完了告诉我") keeps its substantive roles but never counts as a closing purchase.
@@ -192,7 +217,7 @@ export function inspectAiOrderInput(engineInput) {
   const eligible = reviewItems.filter(item => !item.issues.length);
   const scope = engineInput.scope;
   const openingIds = eligible.filter(item => item.review.roles.length
-    && (!engineInput.editorGradeRules || (!isHeadlessNumericQuote(item.text) && !isDisqualifiedTailOpening(item, scope)))
+    && (!engineInput.editorGradeRules || (!isHeadlessNumericQuote(item.text) && !isDisqualifiedTailOpening(item, scope) && !isPureNegativeComplaintOpening(item.text)))
     && (!item.review.roles.includes('purchase') || (engineInput.editorGradeRules && (item.review.roles.includes('price') || item.review.roles.includes('offer')) && !isDisqualifiedTailOpening(item, scope)))
     && !item.review.requires.length).map(item => item.candidateId);
   if (!openingIds.length) issues.push({ code: 'AI_ORDER_OPENING_REQUIRED', message: '没有已确认且无需前置话术的非逼单开头。' });
@@ -393,7 +418,12 @@ function checkedSequences(input, sequences, inspected, options = {}) {
       if (!candidate || !item || item.issues.length || !review) {
         reject('AI_ORDER_UNIT', !candidate ? `话术编号 ${id} 不属于本次素材。` : notesFor(item ?? {}).join('；') || item?.issues.map(issue => issue.message).join('；') || '这条话术尚未核对完整。', entry.origPart, id); return;
       }
-      if (!part && !inspected.openingIds.includes(id) && !(audioDeduped && inspected.openingIds.includes(sequence[0]))) { reject('AI_ORDER_OPENING', '开头必须是已确认、非购买逼单且无需前置话术的完整单元。', entry.origPart, id); return; }
+      if (!part && !inspected.openingIds.includes(id) && !(audioDeduped && inspected.openingIds.includes(sequence[0]))) {
+        if (engine.editorGradeRules && isPureNegativeComplaintOpening(entry.text)) {
+          reject('AI_NEGATIVE_COMPLAINT_OPENING', '禁止用纯负面吐槽单独作第 1 刀开头（听感像自黑产品），请换用正向/反差钩子，或将其放至正文痛点位。', entry.origPart, id); return;
+        }
+        reject('AI_ORDER_OPENING', '开头必须是已确认、非购买逼单且无需前置话术的完整单元。', entry.origPart, id); return;
+      }
       if (engine.editorGradeRules) {
         if (part > 0 && part < activeEntries.length - 1 && hasHardOrderControlDirective(entry.text)) {
           reject('AI_PREMATURE_PURCHASE_CTA', '正片中段严禁混入含“不要占订单/一共XX件/一号链接直接拍/踢出未付款”等强控场与订单操作指令的片段（无论是否兼标卖点），请移出中段。', entry.origPart, id); return;
@@ -459,6 +489,8 @@ function checkedSequences(input, sequences, inspected, options = {}) {
         roles: [...review.roles], coreIds, cueRange: [...entry.cueRange], parentCueRange: [...candidate.cueRange], conditions: { ...review.conditions },
         ...(vt ? { visualTag: vt } : {}),
         ...(entry.trimmed ? { audioTrimmed: true } : {}),
+        ...(entry.closingMicroPairHead ? { closingMicroPairHead: true } : {}),
+        ...(entry.closingMicroBoundWithPrevPurchase ? { closingMicroBoundWithPrevPurchase: true } : {}),
         ...(entry.closingMicroBoundGapMs ? { closingMicroBoundGapMs: entry.closingMicroBoundGapMs } : {}),
         speed: SPEED, semanticReview: 'ai-selected-unit', continuousActionVerified: false, speechVerified: false });
       chosen.push(item);
@@ -773,12 +805,22 @@ function checkedSequences(input, sequences, inspected, options = {}) {
           ? priceDecisions.get(clip.candidateId)?.kind
           : reviews.get(clip.candidateId)?.review?.price?.kind;
         const isCurrentNumericPriceMicro = dur >= MIN_CUT_DURATION_MS && priceKind === 'current' && hasNumericPriceDigit(clip.text);
+        const isVerifiedShortPriceOrOfferPatch = dur >= MIN_CUT_DURATION_MS
+          && clip.roles.some(r => r === 'price' || r === 'offer')
+          && (
+            (priceKind === 'current' && (hasNumericPriceDigit(clip.text) || hasSpokenNumericPrice(clip.text)))
+            || (clip.roles.includes('offer') && /(?:送|赠|半价|立减|直降|再减|买一|拍一发|第二件|两件|三件|两瓶|三瓶)/u.test(String(clip.text ?? '')))
+            || (priceKind === undefined && clip.roles.includes('price') && hasSpokenNumericPrice(clip.text))
+          );
         const nextClip = clips[idx + 1];
         const isContiguousSameSource = (prev.sourceId === clip.sourceId && clip.startMs >= prev.endMs && (clip.startMs - prev.endMs) <= 1200)
           || (Boolean(nextClip) && nextClip.sourceId === clip.sourceId && nextClip.startMs >= clip.endMs && (nextClip.startMs - clip.endMs) <= 1200)
           || Boolean(activeEntries[idx]?.breathingBound);
-        if (dur < 1000 && cleanLen <= 4 && !isContiguousSameSource && !isCurrentNumericPriceMicro) {
+        if (dur < 1000 && cleanLen <= 4 && !isContiguousSameSource && !isCurrentNumericPriceMicro && !isVerifiedShortPriceOrOfferPatch) {
           reject('AI_ISOLATED_MICRO_PATCH', '严禁单独切出不足 1.0 秒且仅 3～4 字的孤立超短补丁词，避免听感跳针。', idx, clip.candidateId); return;
+        }
+        if (idx > 0 && idx < clips.length - 1 && dur < 1200 && cleanLen <= 8 && !isContiguousSameSource && !isCurrentNumericPriceMicro && !isVerifiedShortPriceOrOfferPatch) {
+          reject('AI_ISOLATED_MID_CLIP', '禁止在正片中段孤立插入不足 1.2 秒且无原片承接的超短跳切句（如“我不卖电商货”），避免上下文逻辑断裂。', idx, clip.candidateId); return;
         }
       }
       const BARE_LEADIN_FILLER_RE = /^(?:(?:我+|咱+|其实)?(?:可以|就)?(?:这样|这么)(?:跟?(?:你|你们|大家|老铁|姐妹们)?)?(?:讲|说|告诉你)|(?:我+|咱+|其实)(?:跟?(?:你|你们|大家|老铁|姐妹们))(?:讲|说|告诉你)|实话(?:跟你|跟你们)?(?:讲|说)|我跟你说|听我说)[，,。！？!~～\s]*$/u;
@@ -895,8 +937,40 @@ function checkedSequences(input, sequences, inspected, options = {}) {
       return;
     }
     const durationVariant = sourceDurationMs < STANDARD_MIN_SOURCE_MS ? 'short' : 'standard';
+    const rawCleanClips = clips.map(({ visualTag, closingMicroBoundGapMs, closingMicroPairHead, closingMicroBoundWithPrevPurchase, ...rest }) => rest);
+    const mergedClips = engine.editorGradeRules
+      ? mergeAdjacentCleanClips(clips.map(({ visualTag, ...rest }) => rest), {
+        words: engine.words ?? [],
+        cues: engine.cues ?? [],
+        speakerStats: analyzeSpeakers(engine.cues ?? []),
+        candidatesById: byId,
+        maxTotalDurationMs: MAX_SOURCE_MS,
+        maxClipDurationMs: MAX_SINGLE_CUT_PACING_MS,
+      maxExtendedClipDurationMs: MAX_EXTENDED_PAYOFF_CUT_MS,
+      })
+      : rawCleanClips;
+    const cleanClips = (engine.enableAcousticEdgeLock === true || engine.audioRmsDb) && (engine.words?.length || engine.audioRmsDb)
+      ? refinePlanClipEdges(mergedClips, {
+        words: engine.words ?? [],
+        rmsDb: engine.audioRmsDb ?? null,
+        scope,
+        scopes: engine.scopes ?? null,
+      })
+      : mergedClips;
+    if (engine.editorGradeRules && engine.legacyUnboundedSingleCut !== true) {
+      const overlongClip = cleanClips.find((clip) => {
+        const cap = (clip.visualPayoffExtended || byId.get(clip.candidateId)?.details?.visualTag?.visualPayoffExtended || byId.get(clip.candidateId)?.details?.granularity?.visualPayoff)
+          ? MAX_EXTENDED_PAYOFF_CUT_MS
+          : MAX_SINGLE_CUT_PACING_MS;
+        return (clip.endMs - clip.startMs) > cap;
+      });
+      if (overlongClip) {
+        reject('AI_SINGLE_CUT_TOO_LONG', `单刀时长 ${((overlongClip.endMs - overlongClip.startMs) / 1000).toFixed(2)}s 超过单刀节奏上限（8s），请选用短句或拆分。`, clips.findIndex(c => c.candidateId === overlongClip.candidateId), overlongClip.candidateId);
+        return;
+      }
+    }
     const playback = [];
-    for (const clip of clips) {
+    for (const clip of cleanClips) {
       if (playback.at(-1)?.[1] === clip.startMs) playback.at(-1)[1] = clip.endMs;
       else playback.push([clip.startMs, clip.endMs]);
     }
@@ -920,23 +994,13 @@ function checkedSequences(input, sequences, inspected, options = {}) {
         }
       }
     }
-    seen.add(id); clips[0].roles = unique(['hook', ...clips[0].roles]);
+    seen.add(id); clips[0].roles = unique(['hook', ...clips[0].roles]); cleanClips[0].roles = unique(['hook', ...cleanClips[0].roles]);
     if (engine.editorGradeRules) {
       if (!siblingsByOpening.has(healedSequence[0])) siblingsByOpening.set(healedSequence[0], []);
       siblingsByOpening.get(healedSequence[0]).push([...healedSequence]);
       allAcceptedSequences.push([...healedSequence]);
     }
     const visualContinuityScore = engine.editorGradeRules ? scorePlanVisualContinuity(clips) : undefined;
-    const rawCleanClips = clips.map(({ visualTag, closingMicroBoundGapMs, ...rest }) => rest);
-    const cleanClips = engine.editorGradeRules
-      ? mergeAdjacentCleanClips(clips.map(({ visualTag, ...rest }) => rest), {
-        words: engine.words ?? [],
-        cues: engine.cues ?? [],
-        speakerStats: analyzeSpeakers(engine.cues ?? []),
-        candidatesById: byId,
-        maxTotalDurationMs: MAX_SOURCE_MS,
-      })
-      : rawCleanClips;
     const finalSourceDurationMs = cleanClips.reduce((sum, clip) => sum + (clip.endMs - clip.startMs), 0);
     const finalDurationMs = finalSourceDurationMs / SPEED;
     const coreLabels = Object.fromEntries(cleanClips.flatMap(clip => clip.coreIds.map(coreId => [coreId, clip.text.length > 24 ? `${clip.text.slice(0, 24)}…` : clip.text])));

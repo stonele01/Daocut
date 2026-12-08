@@ -8,6 +8,7 @@ import { extractCurrentPriceAmount } from './product-final-price.mjs';
 import {
   buildGlobalMaterialRotation,
   buildSiblingExclusionPool,
+  computeCrossOpeningBodyOverlapLimit,
   CROSS_OPENING_MAX_BODY_OVERLAP_LONG,
   CROSS_OPENING_MAX_BODY_OVERLAP_SHORT,
   isRescuableAdvisoryPendingPrice,
@@ -16,7 +17,9 @@ import {
   SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL,
   SIBLING_MAX_POST_HOOK_OVERLAP_SHORT,
 } from './structure-composition.mjs';
-import { classifyCoreTiers, hasNumericPriceDigit, isHostConfirmedSpeech, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation } from './speech-granularity.mjs';
+import { classifyCoreTiers, hasNumericPriceDigit, isHostConfirmedSpeech, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation, isVisualTagRejected } from './speech-granularity.mjs';
+import { isPureRestoreOriginalPriceQuote } from './spoken-price.mjs';
+import { applyPostVisualPlanGate } from './plan-visual-gate.mjs';
 
 export const AI_STRUCTURE_PRICED_VERSION = 'ai-structure-plans-v8';
 export const AI_STRUCTURE_PRICED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v8.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
@@ -59,14 +62,28 @@ export function isPureOldModelReferenceQuote(text) {
     && !/(?:新款|升级款|升级后|第二代|二代|今天卖|现在卖|上链接|改价|改到|改成)/u.test(s);
 }
 
-/** Allow whole-lecture 03 audit to promote mislabeled reference quotes with explicit live-deal launch signals. */
-export function canPromoteReferenceToCurrent(cand, decision, range) {
+/** Determine whether a visual tag carries a verified explicit whiteboard deal price. */
+export function hasVerifiedWhiteboardCurrentPrice(cand, vt) {
+  if (!cand || !vt || isVisualTagRejected(vt)) return false;
+  const ev = vt.whiteboardEvent;
+  if (!ev || ev.usableAsPriceOrCtaClip !== true) return false;
+  if (ev.actionType !== 'explicit_whiteboard_price') return false;
+  if (!Number.isFinite(ev.whiteboardPrice) || ev.whiteboardPrice <= 0) return false;
+  return !isPureRestoreOriginalPriceQuote(cand.text);
+}
+
+/** Allow whole-lecture 03 audit to promote mislabeled reference quotes with explicit live-deal launch signals or verified whiteboard price. */
+export function canPromoteReferenceToCurrent(cand, decision, range, vt = null) {
+  const hasCueEvidence = Array.isArray(range) && Array.isArray(decision?.evidence)
+    && decision.evidence.some(cue => cue >= range[0] && cue <= range[1]);
+  if (!hasCueEvidence) return false;
+  if (hasVerifiedWhiteboardCurrentPrice(cand, vt)) return true;
   const text = String(cand?.text ?? '').trim();
   if (!text || !hasNumericPriceDigit(text)) return false;
+  if (isPureRestoreOriginalPriceQuote(text)) return false;
   if (!PROMOTE_LAUNCH_RE.test(text)) return false;
   if (PROMOTE_ANCHOR_RE.test(text) || PROMOTE_FUTURE_RE.test(text)) return false;
-  return Array.isArray(range) && Array.isArray(decision?.evidence)
-    && decision.evidence.some(cue => cue >= range[0] && cue <= range[1]);
+  return true;
 }
 
 function pricedVersion(engineInput) {
@@ -112,16 +129,14 @@ export function createAiPricedRequest(input, options = {}) {
       forbidMisplacedIntro: true,
       forbidInterleavedTimeJump: true,
       preferPricePushSequence: true,
-      minDurationMs: 30000,
+      minDurationMs: 20000,
       maxDurationMs: 40000,
-      minSourceDurationMs: 39000,
+      minSourceDurationMs: 26000,
       maxSourceDurationMs: 52000,
       allowShorterWhenMaterialLimited: true,
       sharedCoreFission: true,
       maxPostHookOverlap,
-      crossOpeningMaxBodyOverlap: eligibleItems.length >= SIBLING_SUFFICIENT_CANDIDATES
-        ? CROSS_OPENING_MAX_BODY_OVERLAP_LONG
-        : CROSS_OPENING_MAX_BODY_OVERLAP_SHORT,
+      crossOpeningMaxBodyOverlap: computeCrossOpeningBodyOverlapLimit(eligibleItems, candidates),
       forbidSubsetDuplicate: true,
       preferDistinctClosingPurchase: true,
     });
@@ -148,6 +163,14 @@ export function createAiPricedRequest(input, options = {}) {
           productCloseup: vt.productCloseup,
           ...(vt.vlmLabel ? { vlmLabel: vt.vlmLabel } : {}),
           ...(vt.visualPayoffExtended ? { visualPayoffExtended: true } : {}),
+          ...(vt.whiteboardEvent?.usableAsPriceOrCtaClip ? {
+            whiteboard: {
+              actionType: vt.whiteboardEvent.actionType,
+              ...(vt.whiteboardEvent.whiteboardPrice !== null && vt.whiteboardEvent.whiteboardPrice !== undefined ? { whiteboardPrice: vt.whiteboardEvent.whiteboardPrice } : {}),
+              ...(vt.whiteboardEvent.whiteboardText ? { whiteboardText: vt.whiteboardEvent.whiteboardText } : {}),
+              ...(vt.whiteboardEvent.teaseOnly ? { teaseOnly: true } : {}),
+            },
+          } : {}),
         },
       } : {}),
       ...(auditTaggedPrice ? { roles: [...unit.roles, 'price'] } : {}),
@@ -336,16 +359,17 @@ export function isEligibleNoPriceSeedingLecture(engineInput, decisions, eligible
   return !SEEDING_REJECT_TEASER_RE.test(textPool);
 }
 
-/** Allow whole-lecture 03 audit to admit an unmarked candidate when it states a concrete numeric deal price (e.g. "三十九。"). */
-export function canAdmitUnmarkedCurrentQuote(cand, item, decision, indexSet, referencedAsReplacement) {
+/** Allow whole-lecture 03 audit to admit an unmarked candidate when it states a concrete numeric deal price (or shows an explicit whiteboard price). */
+export function canAdmitUnmarkedCurrentQuote(cand, item, decision, indexSet, referencedAsReplacement, vt = null) {
   if (!cand || !item || decision?.kind !== 'current') return false;
   if (item.review?.subject?.kind === 'other' || item.review?.subject?.kind === 'unknown') return false;
-  const text = String(cand.text ?? '').trim();
-  if (!text || !hasNumericPriceDigit(text)) return false;
-  if (PROMOTE_ANCHOR_RE.test(text) || PROMOTE_FUTURE_RE.test(text)) return false;
   if (!Array.isArray(decision.evidence) || !decision.evidence.length || decision.evidence.some(idx => !Number.isSafeInteger(idx) || !indexSet.has(idx))) return false;
   const range = cand.cueRange;
   if (!Array.isArray(range) || !decision.evidence.some(cue => cue >= range[0] && cue <= range[1])) return false;
+  if (hasVerifiedWhiteboardCurrentPrice(cand, vt)) return true;
+  const text = String(cand.text ?? '').trim();
+  if (!text || !hasNumericPriceDigit(text)) return false;
+  if (PROMOTE_ANCHOR_RE.test(text) || PROMOTE_FUTURE_RE.test(text)) return false;
   return Boolean(
     referencedAsReplacement?.has(decision.id)
     || PROMOTE_LAUNCH_RE.test(text)
@@ -374,12 +398,14 @@ export function checkAiPricedPreflight(engineInput, inspected = null) {
   const hasPossibleCurrentInPool = eligible.some((item) => {
     if (isCurrent(item)) return true;
     const cand = candidatesById.get(item.candidateId);
+    const vt = cand?.details?.visualTag ?? engineInput.localVisualTags?.[item.candidateId];
     const ev = Array.isArray(cand?.cueRange) && indexSet.has(cand.cueRange[0]) ? [cand.cueRange[0]] : (indices.length ? [indices[0]] : [0]);
+    if (hasVerifiedWhiteboardCurrentPrice(cand, vt)) return true;
     if (item.review.roles.includes('price') || item.tags?.includes('价格机制')) {
       if (!item.review.price?.kind) return hasNumericPriceDigit(cand?.text) && !PROMOTE_ANCHOR_RE.test(String(cand?.text ?? '')) && !PROMOTE_FUTURE_RE.test(String(cand?.text ?? ''));
-      if (canPromoteReferenceToCurrent(cand, { evidence: ev }, cand?.cueRange)) return true;
+      if (canPromoteReferenceToCurrent(cand, { evidence: ev }, cand?.cueRange, vt)) return true;
     }
-    return canAdmitUnmarkedCurrentQuote(cand, item, { id: item.candidateId, kind: 'current', evidence: ev }, indexSet, new Set());
+    return canAdmitUnmarkedCurrentQuote(cand, item, { id: item.candidateId, kind: 'current', evidence: ev }, indexSet, new Set(), vt);
   });
   if (hasPossibleCurrentInPool) return { satisfiable: true };
   if (isEligibleNoPriceSeedingLecture(engineInput, new Map(), eligibleCores)) return { satisfiable: true };
@@ -419,8 +445,10 @@ function checkedPrices(input, prices, inspected) {
     // A known ordinary unit may be quoted for context, but cannot acquire a price role from this reply
     // unless it explicitly states a concrete numeric deal price verified by cue evidence.
     if (ordinaryIds && ordinaryIds.has(decision.id)) {
+      const ordCand = candidateById.get(decision.id);
+      const ordVt = ordCand?.details?.visualTag ?? input.engineInput?.localVisualTags?.[decision.id];
       if (input.engineInput.flexibleClosing && !decisions.has(decision.id)
-        && canAdmitUnmarkedCurrentQuote(candidateById.get(decision.id), eligibleById.get(decision.id), decision, indexSet, referencedAsReplacement)) {
+        && canAdmitUnmarkedCurrentQuote(ordCand, eligibleById.get(decision.id), decision, indexSet, referencedAsReplacement, ordVt)) {
         admittedQuoteIds.add(decision.id);
         decisions.set(decision.id, decision);
         continue;
@@ -434,8 +462,23 @@ function checkedPrices(input, prices, inspected) {
       || decision.evidence.some(index => !Number.isSafeInteger(index) || !indexSet.has(index))) invalid('报价核对必须逐项引用本次讲解的真实话术和字幕编号，不得遗漏或重复');
     const range = candidateById.get(decision.id).cueRange;
     if (!decision.evidence.some(cue => cue >= range[0] && cue <= range[1])) invalid('报价核对必须包含该话术自身的原字幕依据');
+    if (decision.kind === 'current' && isPureRestoreOriginalPriceQuote(candidateById.get(decision.id)?.text)) {
+      const hasOtherGenuineCurrent = prices.some((other) => {
+        if (!record(other) || other.id === decision.id || other.kind !== 'current') return false;
+        const otherText = candidateById.get(other.id)?.text;
+        return Boolean(otherText && !isPureOldModelReferenceQuote(otherText) && !isPureRestoreOriginalPriceQuote(otherText));
+      });
+      if (hasOtherGenuineCurrent) {
+        decision.kind = 'reference';
+        delete decision.replacedBy;
+      } else {
+        unconfirmed.add(decision.id);
+      }
+    }
+    const candObj = candidateById.get(decision.id);
+    const candVt = candObj?.details?.visualTag ?? input.engineInput?.localVisualTags?.[decision.id];
     if (decision.kind === 'current' && !isCurrent(byId.get(decision.id))
-      && !(input.engineInput.flexibleClosing && (!byId.get(decision.id).review.price?.kind || canPromoteReferenceToCurrent(candidateById.get(decision.id), decision, range)))) {
+      && !(input.engineInput.flexibleClosing && (!byId.get(decision.id).review.price?.kind || canPromoteReferenceToCurrent(candObj, decision, range, candVt)))) {
       const candText = candidateById.get(decision.id)?.text;
       const hasOtherGenuineCurrent = prices.some((other) => {
         if (!record(other) || other.id === decision.id || other.kind !== 'current') return false;
@@ -657,7 +700,7 @@ export function validateAiPricedResponse(input, value, options = {}) {
       let bestNewer = null;
       for (const b of currentWithAmount) {
         if (b.id === a.id || b.condKey !== a.condKey) continue;
-        if (b.startMs > a.endMs && b.amt < a.amt && PRICE_BREAK_CORRECTION_RE.test(b.text) && !MULTI_SPEC_TIER_RE.test(b.text)) {
+        if (b.startMs > a.endMs && b.amt < a.amt && PRICE_BREAK_CORRECTION_RE.test(b.text) && !MULTI_SPEC_TIER_RE.test(b.text) && !isPureRestoreOriginalPriceQuote(b.text)) {
           if (!bestNewer || b.startMs > bestNewer.startMs) bestNewer = b;
         }
       }
@@ -726,6 +769,22 @@ export function validateAiPricedResponse(input, value, options = {}) {
         reject('AI_MISSING_NUMERIC_CURRENT_PRICE', '第 1 刀钩子抛出了原价/对比高价数字，但方案正片与结尾缺少明确数字的今日成交实价（如 70 / 59），请在方案中补充今日成交数字实价锚点。');
         continue;
       }
+      const anchorPositions = [];
+      const purePriceIds = [];
+      for (let pos = 0; pos < sequence.length; pos++) {
+        const pid = sequence[pos];
+        const pKind = prices.get(pid)?.kind;
+        if (pKind === 'reference' || pKind === 'superseded') anchorPositions.push(pos);
+        if (prices.has(pid) && !checked.reviews.get(pid)?.review?.roles?.includes('core')) purePriceIds.push(pid);
+      }
+      const hasConsecutiveAnchors = anchorPositions.some((pos, idx) => idx > 0 && anchorPositions[idx - 1] === pos - 1);
+      const postHookAnchors = anchorPositions.filter(pos => pos > 0).length;
+      const distinctPurePriceConds = new Set(purePriceIds.map(pid => JSON.stringify(offerConditions(units.get(pid)))));
+      const excessivePurePriceClips = purePriceIds.length > 3 && distinctPurePriceConds.size < 3;
+      if (hasConsecutiveAnchors || postHookAnchors > 1 || anchorPositions.length > 2 || excessivePurePriceClips) {
+        reject('AI_PRICE_ANCHOR_PILEUP', '禁止在成片中连续堆叠参考价/对比价片段；除第 1 刀钩子外正文最多保留 1 个价格锚点，且不得连续堆价。');
+        continue;
+      }
       const primaryCoreIds = [...new Set(sequence.filter(id => coreIdSet.has(id) && coreTiers.get(id) === 'primary'))];
       const hasPrimary = primaryCoreIds.length > 0;
       const fissionRole = hasPrimary ? 'primary-plus-secondary' : 'secondary-multi';
@@ -782,6 +841,31 @@ export function validateAiPricedResponse(input, value, options = {}) {
       .sort((a, b) => b.score - a.score || a.idx - b.idx);
     plans.splice(0, plans.length, ...ranked.map(item => item.plan));
     sequences.splice(0, sequences.length, ...ranked.map(item => item.sequence));
+  }
+  if (editorGrade) {
+    const mergedVisualTags = {
+      ...(input.engineInput.localVisualTags ?? {}),
+      ...(input.engineInput.postPlanVisualVerdicts ?? {}),
+    };
+    const gate = applyPostVisualPlanGate(plans, {
+      visualTags: mergedVisualTags,
+      eligibleItems: eligible,
+      candidatesById: units,
+      priceDecisions: prices,
+      reviews: checked.reviews,
+      priorSequences: options.previous ?? [],
+      maxOverlap: eligible.length >= SIBLING_SUFFICIENT_CANDIDATES ? SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL : SIBLING_MAX_POST_HOOK_OVERLAP_SHORT,
+      requireCurrentPrice: hasCurrent && !noPriceSeedingEligible,
+      words: input.engineInput.words ?? [],
+      audioRmsDb: input.engineInput.audioRmsDb ?? null,
+      scope: input.engineInput.scope ?? null,
+      scopes: input.engineInput.scopes ?? null,
+      applyEdgeLock: Boolean(input.engineInput.enableAcousticEdgeLock || input.engineInput.audioRmsDb),
+      legacyUnboundedSingleCut: input.engineInput.legacyUnboundedSingleCut === true,
+    });
+    plans.splice(0, plans.length, ...gate.plans);
+    sequences.splice(0, sequences.length, ...gate.plans.map(plan => plan.clips.flatMap(clip => clip.candidateIds ?? [clip.candidateId])));
+    issues.push(...gate.issues);
   }
   if (priceCheck.issues.length && !plans.length) invalid('参考价或拟改价被当成现价，且本批没有可独立保留的有效方案；原回复保留，不自动重发');
   for (const id of priceCheck.ignoredOrdinaryIds) issues.push({ code: 'AI_NON_QUOTE_ROW_IGNORED', candidateId: id,

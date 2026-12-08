@@ -17,6 +17,72 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.107', date: '2026-12-06', notes: {
+      en: [
+        { kind: 'fixed', text: 'Fixed false PRIVATE_CANDIDATES errors on shared colleague projects using scoped-live baselines, pure visualPayoff extensions, and whiteboard-synthesized candidates.' },
+        { kind: 'fixed', text: 'Eliminated inter-clip black gaps in Jianying 1.3x exports via stricter track coverage verification, VFR r_frame_rate CFR repair, speed-aware material alignment, and maintrack_adsorb.' },
+        { kind: 'improved', text: 'Allowed comparison-heavy single-product lectures with balanced self-product coverage to pass structure composition without dropping genuine cross-product mixing guards.' },
+        { kind: 'improved', text: 'Trimmed trailing assistant backchannels from host current-price quotes cleanly and skipped short price-free head/tail previews on long live sessions.' },
+      ],
+      'zh-CN': [
+        { kind: 'fixed', text: '修复非作者同事端读取共享底稿（含 shared-scoped-live、纯视觉延长与白板补齐候选）时拼结构误报 PRIVATE_CANDIDATES 的问题，同时保持人工改动严格拦截。' },
+        { kind: 'fixed', text: '彻底修复剪映 1.3x 导出片段间出现黑屏间隔的问题：收紧音画覆盖校验、VFR 按标准帧率定帧、严格对齐片源与草稿倍速时长并开启主轨磁吸（同时保留合并导出 5 秒间隔）。' },
+        { kind: 'improved', text: '放行对比讲解为主但本品占比达标且前后均衡的确认单品讲解段进入拼结构，继续拦截跨品混讲。' },
+        { kind: 'improved', text: '精准裁剪主播现价句末尾助播跟读（严禁助播声音进成片），并自动跳过长直播首尾短无价预告的无意义拼结构。' },
+      ],
+      ja: [
+        { kind: 'fixed', text: '同僚 PC で共有ベースライン（scoped-live・純粋な visualPayoff・ホワイトボード補完候補）を読み込む際の PRIVATE_CANDIDATES 誤検知を修正しました。' },
+        { kind: 'fixed', text: 'CapCut/剪映 1.3x 書き出し時のクリップ間の黒隙間を解消するため、音画カバレッジ検証・標準 r_frame_rate CFR 修復・速度対応尺合わせ・maintrack_adsorb を改善しました。' },
+        { kind: 'improved', text: '比較中心の単品解説でも前後バランスを満たす講義は構成を通過できるよう改善し、他商品混在ガードは維持しました。' },
+        { kind: 'improved', text: '配信者の現在価格発話末尾のアシスタント相槌を正確にトリムし、長時間配信の前後にある価格なし短編予告の構成を自動スキップします。' },
+      ],
+      ko: [
+        { kind: 'fixed', text: '동료 PC에서 공유 베이스라인(scoped-live, 순수 visualPayoff, 화이트보드 보완 후보)을 읽을 때 발생하던 PRIVATE_CANDIDATES 오탐을 수정했습니다.' },
+        { kind: 'fixed', text: 'CapCut/剪映 1.3x 내보내기에서 클립 사이 검은 틈이 생기던 문제를 트랙 커버리지 검증 강화, VFR 표준 프레임레이트 CFR 복구, 배속 길이 정렬 및 maintrack_adsorb로 해결했습니다.' },
+        { kind: 'improved', text: '비교 설명 비중이 높은 단일 상품 강의도 전후 본품 비율 균형을 충족하면 구조 생성이 가능하도록 개선했습니다.' },
+        { kind: 'improved', text: '진행자 현재가 발화 끝의 보조 진행자 추임새를 정확히 잘라내고, 장시간 라이브 앞뒤의 가격 없는 짧은 예고를 자동 건너뜁니다.' },
+      ],
+      es: [
+        { kind: 'fixed', text: 'Se corrigieron los falsos errores PRIVATE_CANDIDATES en equipos de colegas al usar bases compartidas (scoped-live, visualPayoff puro y candidatos de pizarra).' },
+        { kind: 'fixed', text: 'Se eliminaron los huecos negros entre clips en exportaciones 1.3x a Jianying mediante cobertura estricta, reparación CFR con r_frame_rate, alineación de duración y maintrack_adsorb.' },
+        { kind: 'improved', text: 'Se permiten segmentos de un solo producto con fuerte comparación si mantienen cobertura equilibrada del producto principal.' },
+        { kind: 'improved', text: 'Se recortan ecos finales del asistente en precios del presentador y se omiten avances cortos sin precio al inicio o final de directos largos.' },
+      ],
+    } },
+  {
+    version: '0.2.106', date: '2026-12-04', notes: {
+      en: [
+        { kind: 'fixed', text: 'Added automatic CFR frame-rate re-encoding fallback during export when VFR dropped frames leave a cut gap at clip start.' },
+        { kind: 'improved', text: 'Added acoustic valley cut-edge alignment (>=20ms neighbor lock), particle protection, multi-interval scope clamping, and <=8s pacing cap.' },
+        { kind: 'new', text: 'Added on-demand whiteboard OCR with transient retries, omitted gap price rescue, and clean shared-cache compatibility.' },
+        { kind: 'improved', text: 'Added post-visual empty-shot rejection, smart backfill, speaker diarization degradation guards, and discovery warm-up filtering.' },
+      ],
+      'zh-CN': [
+        { kind: 'fixed', text: '导出新增 VFR 掉帧空档自动 CFR 定帧对齐兜底，修复录播掉帧导致的“选段时长或音画轨道不符”导出失败。' },
+        { kind: 'improved', text: '新增 10ms 声学谷底刀口对齐（>=20ms 邻词锁防切字）、轻虚词保护、跨子讲解段钳制与 <=8s 单刀节奏护栏。' },
+        { kind: 'new', text: '新增按需白板 OCR 识别、瞬态重试与漏提现价 gap 补齐，并修复含白板标注片段拼结构误报本地修改的问题。' },
+        { kind: 'improved', text: '新增视觉空景一票否决与智能补刀、说话人聚类退化收紧，以及 01 拆品开场预热/预告自动过滤。' },
+      ],
+      ja: [
+        { kind: 'fixed', text: 'VFR フレームドロップ区間で映像開始が遅れる場合に、自動で CFR 再エンコードへフォールバックする書き出し修正を追加しました。' },
+        { kind: 'improved', text: '音響バレー境界合わせ（前後20ms保護）、複数解説区間の境界クランプ、単一カット8秒上限を追加しました。' },
+        { kind: 'new', text: 'オンデマンド白板 OCR（リトライ・抜け価格補完・共有ベースライン互換）を追加しました。' },
+        { kind: 'improved', text: '空ショット除外と自動補完、話者分離劣化時の保護、01商品検出の導入・予告スキップを強化しました。' },
+      ],
+      ko: [
+        { kind: 'fixed', text: 'VFR 프레임 드롭 구간으로 내보내기 시작이 늦어질 때 자동으로 CFR 재인코딩으로 폴백해 정렬하도록 수정했습니다.' },
+        { kind: 'improved', text: '음향 무음 골짜기 컷 정렬(인접 20ms 보호), 다중 구간 경계 클램핑 및 단일 컷 8초 상한을 적용했습니다.' },
+        { kind: 'new', text: '온디맨드 화이트보드 OCR(일시 오류 재시도·누락 현재가 보완·공유 기준 호환)을 추가했습니다.' },
+        { kind: 'improved', text: '빈 샷 차단 및 자동 보충, 화자 분리 저하 보호, 01 상품 탐색 예열/예고 필터링을 개선했습니다.' },
+      ],
+      es: [
+        { kind: 'fixed', text: 'Se añadió respaldo automático a recodificación CFR al exportar cuando caídas de fotogramas VFR dejan un hueco al inicio del clip.' },
+        { kind: 'improved', text: 'Alineación acústica de bordes (>=20ms), restricción por subintervalo y límite de ritmo de <=8s por corte.' },
+        { kind: 'new', text: 'OCR de pizarra bajo demanda con reintentos, rescate de precios omitidos y compatibilidad con caché compartida.' },
+        { kind: 'improved', text: 'Rechazo de planos vacíos con relleno inteligente, control por degradación de diarización y filtrado inicial en descubrimiento.' },
+      ],
+    } },
+  {
     version: '0.2.105', date: '2026-12-03', notes: {
       en: [
         { kind: 'improved', text: 'Unified Chinese spoken-price parsing across discovery, final pricing, and editing (支持九块九, 幺五九, 一千零九十九, and subtraction offers like 再减十块).' },
