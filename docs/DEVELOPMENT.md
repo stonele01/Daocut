@@ -1,6 +1,6 @@
 # Development handoff
 
-Current implementation: **0.2.70**. Read [the current release handoff](HANDOFF-0.2.70.md) for shared product layouts, saved-plan recovery, selected-range previews and validation scope. The [0.2.51](HANDOFF-0.2.51.md) and [0.2.29](HANDOFF-0.2.29.md) handoffs remain historical records.
+Current implementation: **0.2.70**. Read [the current release handoff](archive/handoff/legacy/HANDOFF-0.2.70.md) for shared product layouts, saved-plan recovery, selected-range previews and validation scope. The [0.2.51](archive/handoff/legacy/HANDOFF-0.2.51.md) and [0.2.29](archive/handoff/legacy/HANDOFF-0.2.29.md) handoffs remain historical records.
 
 Composition v8 preserves historical results and independent drafts. Version 0.2.70 was published to the company feed on 2026-11-16 after package, shared-reader, real-preview and updater-download verification. Source synchronization itself does not publish an installer. Existing analysis is not automatically rerun, and model completion is not proof that every valid combination was covered. Offline recovery of a completed window does not authorize requesting missing windows or publishing incomplete analysis.
 
@@ -49,7 +49,7 @@ Run from the repository root with temporary directories inside the disposable ch
 
 The desktop end-to-end fixture creates synthetic audio/video, runs actual local sampling and the actual SDK, and mocks provider responses. Browser tests require the editor build and Playwright Chromium; set DAOCUT_STRUCTURE_UI to that build for structure-workspace-browser.test.mjs. Legacy suites may expect a .test-temp directory in the working directory.
 
-See the [0.2.70 handoff](HANDOFF-0.2.70.md) for exact regression groups, real shared-reader/preview measurements and installer verification. Existing CI covers desktop/company types and selected authorization, update and service tests; it is not a complete media-workflow acceptance suite. A broader rollout still needs fresh-machine installation/update/rollback and representative multi-machine shared-storage trials.
+See the [0.2.70 handoff](archive/handoff/legacy/HANDOFF-0.2.70.md) for exact regression groups, real shared-reader/preview measurements and installer verification. Existing CI covers desktop/company types and selected authorization, update and service tests; it is not a complete media-workflow acceptance suite. A broader rollout still needs fresh-machine installation/update/rollback and representative multi-machine shared-storage trials.
 
 ## Collaboration
 

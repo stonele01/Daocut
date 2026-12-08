@@ -19,7 +19,7 @@ Daocut 是用于直播商品切片的本地 AI 视频剪辑工作台，把时间
 
 剪辑器仍支持视频、图片、音频、HTML 场景、字幕和原有导出格式。工程是包含 `film.html` 与素材的文件夹，详见[使用手册](packages/daocut/MANUAL.md)和[工程格式](packages/daocut/SPEC.md)。
 
-当前源码版本为 **0.2.73**，新增[合并工程导出](docs/HANDOFF-0.2.73.md)，两种方式都只保存用到的素材区间。本机用 30.25 GB 录播中的 4 条现成方案实测，30–40 秒方案合计生成约 200.5 MB 共用素材，用时约 46 秒。[选段导出说明](docs/HANDOFF-0.2.72.md)记录验证结果、剪辑边界和重试方法，[0.2.71 说明](docs/HANDOFF-0.2.71.md)保留前次范围修复，[开发说明](docs/DEVELOPMENT.md)记录实现位置。另一台实体电脑打开剪映草稿仍待验收。
+当前源码版本为 **0.2.73**，新增[合并工程导出](docs/archive/handoff/legacy/HANDOFF-0.2.73.md)，两种方式都只保存用到的素材区间。本机用 30.25 GB 录播中的 4 条现成方案实测，30–40 秒方案合计生成约 200.5 MB 共用素材，用时约 46 秒。[选段导出说明](docs/archive/handoff/legacy/HANDOFF-0.2.72.md)记录验证结果、剪辑边界和重试方法，[0.2.71 说明](docs/archive/handoff/legacy/HANDOFF-0.2.71.md)保留前次范围修复，[开发说明](docs/DEVELOPMENT.md)记录实现位置。另一台实体电脑打开剪映草稿仍待验收。
 
 ## 使用与开发
 
