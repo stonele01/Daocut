@@ -6,16 +6,38 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：已推送到 `origin`：`feat/whole-live-pipeline-0.2.91`、`main` 与标签 `v0.2.107` 均已同步（先合入 `origin/main` 的 PR #13 空合并记录 `f7047b8`，确认代码零差异，再快进至 `be3a85e` 并继续同步本交接提交）。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。阶段 E 已在本地完成 5 个主题提交（`b992b36`、`2afff6b`、`b374741`、`b68fa30` + 本交接提交），**尚未推送 `origin`（按纪律待用户授权再推）**；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **架构门禁与测试状态**：
+  - 架构门禁 `npx pnpm@9.15.9 check:arch`（`--strict`）已接入 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 且全绿（0 违规、0 冗余白名单；基线已收紧：`prodPathCounts: 14 -> 11`、`stage.js: 1649 -> 1644`、`production-0286-fixes.test.mjs: 949 -> 948`）。
+  - 新增零浏览器、零 FFmpeg、零公司服务独立安装的快测套件 `npx pnpm@9.15.9 test:fast`（[`scripts/run-fast-tests.mjs`](../scripts/run-fast-tests.mjs)），已接入 CI 并在 `FFMPEG_ON_PATH=False` / `FFPROBE_ON_PATH=False` / 空浏览器环境下实测 358 个文件 0 失败（101.3s）。
+  - 全仓原有失败测试已清零（4 处真实生产 bug 修复、同步非浏览器与 29 个浏览器测试、清理 5 个已淘汰旧界面测试；`exports.test.mjs` 原生软链接子用例在 Windows 非开发者模式下显式 skip）；独立只读 Codex 三轮审查均已关闭全部 P1/P2 并获 `APPROVED`。
 - **审计与未验证项**：
-  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 已改为默认不查中文（传 `--cjk` 才启用），保留个人路径、越界路径、工作区依赖与密钥检查（`--no-secrets` 已 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
+  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 1300 文件 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
   2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**。
-- **架构门禁与测试债**：本地已启用 `npx pnpm@9.15.9 check:arch`（`--strict` 阻断门禁，全绿）；`ai-structure-curated.test.mjs` 存在基线既有漂移，接入 GitHub CI 与清零全仓旧失败测试待阶段 E 完成。
 - **下一步路线**：
-  - **阶段 E**：将 `npx pnpm@9.15.9 check:arch` 接入 GitHub CI，拆出 100% 全绿的 `test:fast`，并对全仓失败测试逐项分类清零；
-  - **阶段 F**：为 Top 9 巨石业务文件制定模块拆解蓝图，随业务按童子军法则增量拆分。
+  - **阶段 F**：为 Top 9 巨石业务文件制定模块拆解蓝图，随业务按童子军法则增量拆分（如需先同步阶段 E 到远端，经用户确认后再 `git push`）。
 
 ## 最近阶段记录
+
+### 2026-12-08 阶段 E：CI 门禁接入、`test:fast` 落地与全仓测试清零
+
+- **4 个主题代码提交**（只读 Codex 三轮审查 `APPROVED`，全部 P1/P2/Nit 已闭环）：
+  - `b992b36`：修复测试审计挖出的 4 个真实生产 bug：
+    1. [`packages/daocut/studio/client.mjs`](../packages/daocut/studio/client.mjs)：本地 Studio HTTP JSON 改用 `node:http`（`agent: false`、`res.once('error')`、`AbortSignal.timeout` 总超时、2xx 畸形/空 JSON 显式报错），消除 Node 24 Windows 下 `daocut get` 的 `UV_HANDLE_CLOSING` 崩溃；
+    2. [`packages/daocut/studio/server/one-shot-text-client.mjs`](../packages/daocut/studio/server/one-shot-text-client.mjs)：复用 `textStructureRequest` 规范编码器，同时允许 `indexed-cues-v1` 与旧版 `array-positions-v1`；
+    3. [`packages/daocut/studio/server/stage.js`](../packages/daocut/studio/server/stage.js) + [`stage.test.mjs`](../packages/daocut/studio/server/stage.test.mjs)：`holdSearch` 改为 `getComputedStyle` 布局宽高 + 父级累积 `DOMMatrix.inverse()` 坐标逆变换 + 轴向 `{}` 优先，修复中文 Windows 缩放/旋转下兄弟元素错位（源码再降 5 行至 1644 行），补充 `scale(2)` 与 `rotate(90deg)` 用例（14/14 通过）；
+    4. [`packages/daocut/studio/ui/src/components/ProductPanel.tsx`](../packages/daocut/studio/ui/src/components/ProductPanel.tsx)：手动调整商品讲解段范围时同步触发只读状态刷新（不增加行数，守住 523 行基线）。
+  - `2afff6b`：新增 [`scripts/run-fast-tests.mjs`](../scripts/run-fast-tests.mjs) 与 `package.json` `test:fast`（强制隔离 `OPENFILM_*` 与 `DAOCUT_COMPANY_*`），在 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 接入 `pnpm check:arch`、`pnpm test:fast`、FFmpeg 媒体步骤补入 `daily-live/run` / `process-cancellation` / `product-analysis-demo`、`company-service` 任务补入 `company-quota-http` / `existing-analysis-publication` / `shared-project-open-server`、Windows 任务补入 Chrome 离线门禁检查，并收紧 [`scripts/arch-baseline.json`](../scripts/arch-baseline.json)。
+  - `b374741`：同步 32 个非浏览器测试与隔离/重试加固（`@daocut/desktop` 604/604，`structure-batch-integration` 增加红/绿/蓝逐帧像素颜色解码防等长片段互换，`existing-analysis-publication` 改用 `import.meta.dirname` 隔离 `.tmp/`，`exports.test.mjs` 与 `shared.test.mjs` 兼容 Windows 非开发者模式软链接跳过）。
+  - `b68fa30`：同步 29 个 Studio 浏览器 UI 测试（含 `acceptance-1123-browser` 保留隐藏按钮与二次确认重跑全流程校验）并按用户确认方案 A 清理 5 个已淘汰的旧版 UI 浏览器测试。
+- **本阶段实测结果**（全部在 `.tmp/` 隔离目录运行，未触碰任何生产目录）：
+  - `npx pnpm@9.15.9 check:arch`（`--strict`）：0 违规、0 冗余白名单；
+  - `npx pnpm@9.15.9 typecheck`：3/3 工程全部通过；
+  - `npx pnpm@9.15.9 build`：Studio UI 与桌面 Shell 全部构建通过；
+  - `npx pnpm@9.15.9 audit:public --no-secrets`：1300 文件 0 告警；
+  - `npm --prefix apps/company-service test`：50/50 通过；
+  - `node scripts/run-fast-tests.mjs`（实测 `FFMPEG_ON_PATH=False`、`FFPROBE_ON_PATH=False`、空 `PLAYWRIGHT_BROWSERS_PATH`、缺失 Chrome 路径）：358 个文件全部通过，0 失败（101.3s）；
+  - 全部 29 个更新后的浏览器测试、`stage.test.mjs`（14/14）、`structure-batch-integration.test.mjs`（2/2）、`existing-analysis-publication.test.mjs`（15/15）、`company-offline-browser.test.mjs`（6/6）及 3 个慢速渲染套件均已实测通过。
 
 ### 2026-12-08 仓库整理、打标 `v0.2.107` 与防屎山体系落地
 
