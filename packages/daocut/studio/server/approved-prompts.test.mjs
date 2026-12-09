@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import * as ai from './ai-structure.mjs';
 import * as text from './text-structure.mjs';
-import { DISCOVERY_PROMPT, PREVIOUS_V4_DISCOVERY_PROMPT } from './product-discovery.mjs';
+import { DISCOVERY_PROMPT, PREVIOUS_V4_DISCOVERY_PROMPT, PREVIOUS_V6_DISCOVERY_PROMPT } from './product-discovery.mjs';
 import { localize } from './structure-plans.mjs';
 import { COMPOSE_STRUCTURE_PROMPT } from './approved-prompts.mjs';
 
@@ -12,8 +12,13 @@ const curated = async name => (await readFile(new URL(`../../../../docs/prompts-
 const required = async name => (await readFile(new URL(`../../../../docs/prompts-review-20261113/${name}`, import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
 test('all three runtime prompts preserve the complete reviewed judgment requirements verbatim', async () => {
   assert.equal(PREVIOUS_V4_DISCOVERY_PROMPT, await approved('01-discover-products.txt'));
+  assert.equal(PREVIOUS_V6_DISCOVERY_PROMPT, (await readFile(new URL('./prompts/01-discover-products-v6.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim());
   assert.match(DISCOVERY_PROMPT, /previousWindowTrailingProduct/);
   assert.match(DISCOVERY_PROMPT, /50毫升\/50ml/);
+  assert.match(DISCOVERY_PROMPT, /\[索引\] 文本/);
+  assert.match(DISCOVERY_PROMPT, /scopeStatus/);
+  assert.match(DISCOVERY_PROMPT, /transition/);
+  assert.match(DISCOVERY_PROMPT, /mention/);
   assert.equal(text.PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, await approved('02-analyze-speech.txt'));
   assert.equal(text.PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, await curated('02-analyze-speech-curated.txt'));
   assert.equal(text.PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, await required('02-analyze-speech-curated.txt'));

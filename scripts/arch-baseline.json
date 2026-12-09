@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T07:18:09.043Z",
+  "generatedAt": "2026-12-09T08:32:05.191Z",
   "limits": {
     "source": 400,
     "test": 800
@@ -53,7 +53,7 @@
     "packages/daocut/studio/server/nle.mjs": 622,
     "packages/daocut/studio/server/ops.mjs": 403,
     "packages/daocut/studio/server/plan-visual-gate.mjs": 438,
-    "packages/daocut/studio/server/product-discovery.mjs": 680,
+    "packages/daocut/studio/server/product-discovery.mjs": 677,
     "packages/daocut/studio/server/product-final-price.mjs": 569,
     "packages/daocut/studio/server/product-transcription.mjs": 599,
     "packages/daocut/studio/server/product-workflow.mjs": 683,

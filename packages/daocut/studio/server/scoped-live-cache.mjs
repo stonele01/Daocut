@@ -7,7 +7,7 @@ import { writeAtomic } from './atomic.mjs';
 import { HttpError } from './http.mjs';
 import { withSavedAnalysisSupplements } from './live-analysis.mjs';
 import { readProductAnalysis, updateProductAnalysis } from './product-analysis.mjs';
-import { combineDiscoveryWindows, discoveryWindows, validateDiscoveryCues } from './product-discovery.mjs';
+import { LEGACY_DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_MAX_BYTES, DEFAULT_DISCOVERY_MAX_BYTES, combineDiscoveryWindows, discoveryWindows, validateDiscoveryCues } from './product-discovery.mjs';
 import { productTranscriptRange } from './product-transcript-range.mjs';
 import { productSourcePath, readProductTranscript } from './product-transcription.mjs';
 import { isVerifiedPhysicalCut } from './speech-granularity.mjs';
@@ -123,7 +123,7 @@ const projectPlan = (plan, productId, intervalId, mapCandidate) => {
 function reviewedOfflineDiscovery(source, proof) {
   const { runId, results, receipts, reviewed, policy } = proof;
   const cues = validateDiscoveryCues(proof.cues, source.durationMs);
-  const windows = discoveryWindows(cues, policy);
+  const windows = discoveryWindows(cues, { ...policy, maxBytes: policy?.maxBytes ?? (policy?.cueEncoding ? DEFAULT_DISCOVERY_MAX_BYTES : LEGACY_DISCOVERY_MAX_BYTES), cueEncoding: policy?.cueEncoding ?? LEGACY_DISCOVERY_CUE_ENCODING });
   need(string(runId) && runId === reviewed?.runId && reviewed.sourceId === source.id && Array.isArray(results) && Array.isArray(receipts)
     && results.length === windows.length && receipts.length === windows.length, '离线拆品原始分窗或回包不完整');
   for (const [index, receipt] of receipts.entries()) {

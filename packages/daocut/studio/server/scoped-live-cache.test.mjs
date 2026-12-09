@@ -161,6 +161,36 @@ test('offline discovery proof replays original boundaries and permits only evide
   await assert.rejects(build(), /离线复核改变了原始回包/u);
 });
 
+test('reviewedOfflineDiscovery falls back to 24KB json-cues-v1 when proof omits policy', async t => {
+  t.mock.method(globalThis, 'fetch', () => { throw Error('No network'); });
+  const source = { id: 'legacy-proof-src', assetPath: 'assets/source.mp4', durationMs: 200000 };
+  const longCues = Array.from({ length: 160 }, (_, i) => ({ index: i, startMs: i * 1000, endMs: i * 1000 + 900, text: `第${i}句这是一条测试老版本两万四千字节分窗的直播转写内容`.repeat(2) }));
+  const legacyWins = discoveryWindows(longCues, { maxBytes: 24000, contextCues: 3, cueEncoding: 'json-cues-v1' });
+  assert.ok(legacyWins.length >= 2);
+  const runId = 'legacy-proof-run';
+  const results = legacyWins.map((w, idx) => ({
+    products: [{ key: `p${idx}`, name: `测试品${idx}`, variant: '', aliases: [], evidence: [w.coreFirst] }],
+    ranges: [{ key: `p${idx}`, firstCue: w.coreFirst, lastCue: w.coreLast, kind: 'lecture', scopeStatus: 'confirmed', reason: '完整讲解', evidence: [w.coreFirst] }],
+    issues: [],
+  }));
+  const reviewed = combineDiscoveryWindows({ sourceId: source.id, runId, durationMs: source.durationMs, cues: longCues, windows: legacyWins, results });
+  const root = await project(t, source, { version: 1, sources: [source], products: reviewed.products, intervals: reviewed.intervals, candidates: [] });
+  await mkdir(join(root, '.film', 'live-analysis'));
+  await mkdir(join(root, '.film', 'ai-structure-plans'));
+  await writeFile(join(root, '.film', 'live-analysis', `${sharedHash(source.id)}.json`), '{}');
+  const dir = join(root, '.film', 'scoped-live-proof');
+  await mkdir(dir);
+  await writeFile(join(dir, '01-windows.json'), JSON.stringify({ id: runId, results }));
+  await writeFile(join(dir, '01-products-reviewed.json'), JSON.stringify(reviewed));
+  await writeFile(join(dir, 'asr.json'), JSON.stringify({ result: { utterances: longCues.map(row => ({ start_time: row.startMs, end_time: row.endMs, text: row.text })) } }));
+  for (let i = 0; i < results.length; i++) {
+    const rawText = JSON.stringify(results[i]);
+    await writeFile(join(dir, `01-receipt-${i + 1}.json`), JSON.stringify({ provider: 'deepseek', httpStatus: 200, status: 'completed', rawText, rawTextSha256: sharedHash(rawText) }));
+  }
+  const built = await buildScopedLiveCache(root, { sourceId: source.id, productIds: [reviewed.products[0].id], results: [{ productId: reviewed.products[0].id, plans: [] }] });
+  assert.equal(built.coverage.products, 1);
+});
+
 test('scoped live cache retains visualPayoff-extended synthesized whiteboard candidates across build, validate and adopt', async t => {
   t.mock.method(globalThis, 'fetch', () => { throw Error('No network'); });
   const source = { id: 'sender-source', assetPath: 'assets/source.mp4', durationMs: 6000 };

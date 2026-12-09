@@ -13,8 +13,15 @@ const base = resolve(import.meta.dirname, '../../../../.tmp/product-discovery-ro
 const probe = async () => ({ duration: 30 });
 const transcript = { cues: Array.from({ length: 12 }, (_, n) => ({ text: `${n}号虚构商品完整讲解` .repeat(4), startMs: n * 1000, endMs: n * 1000 + 900 })) };
 const initial = { version: 1, sources: [{ id: 's', assetPath: 'assets/a.mp4', durationMs: 30000 }], products: [], intervals: [], candidates: [] };
+const coreIndices = input => {
+  const value = JSON.parse(input);
+  const all = typeof value.transcript === 'string'
+    ? [...value.transcript.matchAll(/^\[(\d+)\]\s/gm)].map(m => Number(m[1]))
+    : (value.cues ?? []).map(c => c.index);
+  return all.filter(i => i >= value.coreFirst && i <= value.coreLast);
+};
 const response = ({ input }) => {
-  const value = JSON.parse(input), indices = value.cues.filter(c => c.index >= value.coreFirst && c.index <= value.coreLast).map(c => c.index);
+  const indices = coreIndices(input);
   return { products: [{ key: 'a', name: '模拟甲', variant: '', aliases: [], evidence: [indices[0]] }], ranges: [{ key: 'a', firstCue: indices[0], lastCue: indices.at(-1), kind: 'lecture', reason: '模拟完整讲解', evidence: [indices[0]] }], issues: [] };
 };
 async function setup(t) {
@@ -36,13 +43,13 @@ const apply = (r, root, runId, expected, extra = {}) => request(r, root, 'POST',
 
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).filter(key => value[key] !== undefined).sort().map(key => [key, canonical(value[key])])) : value;
 const hash = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
-const discoveryContract = (prompt, { model = 'isolated-mock', maxBytes = 24000, contextCues = 3 } = {}) => hash({ publicModelHash: hash(model), promptHash: hash(prompt), algorithmVersion: discoveryRules.DISCOVERY_VERSION, windowPolicy: { maxBytes, contextCues, knownProductBytes: 8000 } });
+const discoveryContract = (prompt, { model = 'isolated-mock', maxBytes = discoveryRules.DEFAULT_DISCOVERY_MAX_BYTES, contextCues = discoveryRules.DEFAULT_DISCOVERY_CONTEXT_CUES, cueEncoding = discoveryRules.DISCOVERY_CUE_ENCODING } = {}) => hash({ publicModelHash: hash(model), promptHash: hash(prompt), algorithmVersion: discoveryRules.DISCOVERY_VERSION, windowPolicy: discoveryRules.discoveryWindowPolicyIdentity({ maxBytes, contextCues, cueEncoding }) });
 async function savedRun(root) { const dir = join(root, '.film/product-discovery'), file = join(dir, (await readdir(dir))[0]); return { file, state: JSON.parse(await readFile(file, 'utf8')) }; }
-async function previousPromptRecord(root, policy = {}) {
+async function previousPromptRecord(root, policy = { maxBytes: discoveryRules.LEGACY_DISCOVERY_MAX_BYTES, contextCues: discoveryRules.DEFAULT_DISCOVERY_CONTEXT_CUES, cueEncoding: discoveryRules.LEGACY_DISCOVERY_CUE_ENCODING }, prompt = discoveryRules.PREVIOUS_DISCOVERY_PROMPT) {
   // Represent an existing paid record in the pre-upgrade on-disk schema. The
   // synthetic model output is deliberately unchanged; no legacy model is called.
   const { file, state } = await savedRun(root);
-  state.runs.at(-1).contractHash = discoveryContract(discoveryRules.PREVIOUS_DISCOVERY_PROMPT ?? discoveryRules.DISCOVERY_PROMPT, policy);
+  state.runs.at(-1).contractHash = discoveryContract(prompt ?? discoveryRules.DISCOVERY_PROMPT, policy);
   delete state.runs.at(-1).promptHash;
   await writeFile(file, JSON.stringify(state));
   return { file, state };
@@ -82,16 +89,51 @@ test('completed pre-chat-rule discovery keeps its original contract and never re
   const options = { modelClient: async input => { calls++; return response(input); } };
   const first = route(options); await start(first, root); await finish(first, root);
   const { file, state } = await savedRun(root);
-  state.runs[0].contractHash = discoveryContract(discoveryRules.PREVIOUS_CHAT_DISCOVERY_PROMPT);
+  state.runs[0].contractHash = discoveryContract(discoveryRules.PREVIOUS_CHAT_DISCOVERY_PROMPT, { maxBytes: discoveryRules.LEGACY_DISCOVERY_MAX_BYTES, contextCues: discoveryRules.DEFAULT_DISCOVERY_CONTEXT_CUES, cueEncoding: discoveryRules.LEGACY_DISCOVERY_CUE_ENCODING });
   state.runs[0].promptHash = hash(discoveryRules.PREVIOUS_CHAT_DISCOVERY_PROMPT);
   await writeFile(file, JSON.stringify(state));
   const before = await readFile(file, 'utf8'), reopened = route(options);
   assert.equal((await get(reopened, root)).stale, false);
   assert.equal((await reopened.plan(root, 's')).cached, true);
   assert.equal((await reopened.existingSharedContract(root, 's')).prompt, hash(discoveryRules.PREVIOUS_CHAT_DISCOVERY_PROMPT));
+  assert.equal((await reopened.existingSharedContract(root, 's')).maxBytes, 24000);
+  assert.equal(Object.hasOwn(await reopened.existingSharedContract(root, 's'), 'cueEncoding'), false);
   await start(reopened, root);
   assert.equal(calls, 1);
   assert.equal(await readFile(file, 'utf8'), before);
+});
+
+test('completed v6 24KB JSON discovery reuses with zero model calls and legacy importShared splits by legacy JSON bytes', async t => {
+  const root = await setup(t); let calls = 0;
+  const legacyOpts = { maxBytes: 24000, contextCues: 3, cueEncoding: discoveryRules.LEGACY_DISCOVERY_CUE_ENCODING, modelClient: async input => { calls++; return response(input); } };
+  const legacyFirst = route(legacyOpts);
+  await start(legacyFirst, root); const done = await finish(legacyFirst, root);
+  await previousPromptRecord(root, { maxBytes: 24000, contextCues: 3, cueEncoding: discoveryRules.LEGACY_DISCOVERY_CUE_ENCODING }, discoveryRules.PREVIOUS_V6_DISCOVERY_PROMPT);
+  const reopened = route({ modelClient: async () => { calls++; throw Error('must not call'); } });
+  assert.equal((await get(reopened, root)).stale, false);
+  assert.equal((await reopened.plan(root, 's')).cached, true);
+  assert.deepEqual(await reopened.existingSharedContract(root, 's'), {
+    model: 'isolated-mock',
+    prompt: hash(discoveryRules.PREVIOUS_V6_DISCOVERY_PROMPT),
+    version: discoveryRules.DISCOVERY_VERSION,
+    maxBytes: 24000,
+    contextCues: 3,
+  });
+  await start(reopened, root);
+  assert.equal(calls, 1);
+  assert.equal(done.status, 'complete');
+
+  // Legacy shared payload (24000 / 500 JSON bytes, no cueEncoding) must import cleanly into default route.
+  const root2 = await setup(t);
+  const legacyMulti = route({ maxBytes: 500, contextCues: 1, cueEncoding: discoveryRules.LEGACY_DISCOVERY_CUE_ENCODING, modelClient: async input => response(input) });
+  await start(legacyMulti, root2); await finish(legacyMulti, root2);
+  const sharedPayload = await legacyMulti.exportShared(root2, 's');
+  assert.equal(Object.hasOwn(sharedPayload, 'cueEncoding'), false);
+  assert.ok(sharedPayload.completed.length > 1);
+  const root3 = await setup(t);
+  const imported = await reopened.importShared(root3, 's', sharedPayload, { sha256: 'b'.repeat(64) });
+  assert.equal(imported.status, 'complete');
+  assert.equal(imported.proposal.products[0].name, '模拟甲');
 });
 
 test('previous-prompt incomplete windows remain blocked until an explicitly new run and never mix rules', async t => {
@@ -100,7 +142,7 @@ test('previous-prompt incomplete windows remain blocked until an explicitly new 
   const first = route({ ...policy, modelClient: async input => { calls++; if (calls === 2) throw Error('uncertain'); return response(input); } });
   await start(first, root); const failed = await finish(first, root);
   assert.equal(failed.status, 'failed'); assert.equal(failed.runs[0].completedWindows, 1);
-  const legacy = await previousPromptRecord(root, policy), before = await readFile(legacy.file, 'utf8');
+  const legacy = await previousPromptRecord(root, { ...policy, cueEncoding: discoveryRules.DISCOVERY_CUE_ENCODING }); const before = await readFile(legacy.file, 'utf8');
   const reopened = route({ ...policy, modelClient: async input => { calls++; systems.push(input.system); return response(input); } });
   const view = await get(reopened, root), plan = await reopened.plan(root, 's', { retry: true });
   assert.equal(view.status, 'failed'); assert.equal(view.canRetry, false);

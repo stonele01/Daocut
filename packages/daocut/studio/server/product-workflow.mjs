@@ -273,7 +273,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
     const saved = await sharedAnalysis.read(root, descriptor);
     if (split.runId !== `shared-${descriptor.result.sha256}`) {
       const original = await discovery.exportShared(root, source.id);
-      const fields = value => ({ completed: value.completed, maxBytes: value.maxBytes, contextCues: value.contextCues, version: value.version });
+      const fields = value => ({ completed: value.completed, maxBytes: value.maxBytes, contextCues: value.contextCues, ...(value.cueEncoding ? { cueEncoding: value.cueEncoding } : {}), version: value.version });
       if (hash(fields(original)) !== hash(fields(saved.payload))) return undefined;
     }
     const product = split.proposal.products.find(p => p.id === range.productId);

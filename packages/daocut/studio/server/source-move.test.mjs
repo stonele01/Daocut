@@ -114,7 +114,11 @@ test('metadata save failure rolls back the media path and saved associations', a
 test('completed discovery proposal remains reusable and unchanged after a folder move', async t => {
   const { root, source } = await fixture(t); await saveTranscript(root, source); let calls = 0;
   const options = { probeSource: probe, modelIdentity: 'isolated-mock', modelClient: async ({ input }) => {
-    calls++; const value = JSON.parse(input), indices = value.cues.filter(c => c.index >= value.coreFirst && c.index <= value.coreLast).map(c => c.index);
+    calls++; const value = JSON.parse(input);
+    const all = typeof value.transcript === 'string'
+      ? [...value.transcript.matchAll(/^\[(\d+)\]\s/gm)].map(m => Number(m[1]))
+      : (value.cues ?? []).map(c => c.index);
+    const indices = all.filter(i => i >= value.coreFirst && i <= value.coreLast);
     return { products: [{ key: 'a', name: '模拟甲', variant: '', aliases: [], evidence: [indices[0]] }], ranges: [{ key: 'a', firstCue: indices[0], lastCue: indices.at(-1), kind: 'lecture', reason: '模拟讲解', evidence: [indices[0]] }], issues: [] };
   } };
   const route = createProductDiscovery(options); await route.start(root, { sourceId: source.id }); await route.wait(root, source.id);

@@ -78,6 +78,7 @@ test('old completed discovery publication preserves its original prompt with or 
     const task = [...f.tasks.values()][0]; assert.equal(task.status, 'complete');
     const snapshot = JSON.parse(await readFile(join(f.resultRoot, task.result.path), 'utf8'));
     assert.deepEqual(snapshot.contract, originalContract, 'saved old judgment must never be relabeled as the approved new prompt');
+    assert.equal(Object.hasOwn(snapshot.contract, 'cueEncoding'), false);
     assert.notEqual(snapshot.contract.prompt, hash(DISCOVERY_PROMPT));
     if (submitted) assert.equal(snapshot.inputHash, submitted.inputHash, 'recovery must retain the submitted public input identity');
     assert.equal(f.modelCalls(), 1, 'publication and recovery only save the existing synthetic result');

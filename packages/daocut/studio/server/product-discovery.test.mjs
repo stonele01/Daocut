@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { combineDiscoveryWindows, discoverProducts, discoveryWindows, validateDiscoveryCues } from './product-discovery.mjs';
+import { combineDiscoveryWindows, discoverProducts, discoveryWindows, formatCompactDiscoveryCue, validateDiscoveryCues, DEFAULT_DISCOVERY_MAX_BYTES, DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_MAX_BYTES } from './product-discovery.mjs';
 
 const cues = ['甲商品完整介绍', '甲商品卖点', '乙商品介绍', '乙商品福利', '甲商品回来了', '顺便提及丙'].map((text, index) => ({ text, startMs: index * 1000, endMs: index * 1000 + 900 }));
 const product = (key, name, cue, more = {}) => ({ key, name, variant: '', aliases: [], evidence: [cue], ...more });
@@ -309,11 +309,51 @@ test('invalid cue times fail before the client; invalid references never become 
 
 test('UTF-8 budget uses cue boundaries with context and covers every core cue once', () => {
   const numbered = validateDiscoveryCues(Array.from({ length: 15 }, (_, n) => ({ text: '较长的直播转写'.repeat(5), startMs: n * 1000, endMs: n * 1000 + 900 })), 15000);
-  const windows = discoveryWindows(numbered, { maxBytes: 800, contextCues: 2 });
-  assert.ok(windows.length > 1);
-  assert.deepEqual(windows.flatMap(w => Array.from({ length: w.coreLast - w.coreFirst + 1 }, (_, n) => w.coreFirst + n)), numbered.map(c => c.index));
-  assert.ok(windows.every(w => Buffer.byteLength(JSON.stringify(w.cues), 'utf8') <= 800));
-  assert.ok(windows.slice(1).some(w => w.firstCue < w.coreFirst));
+  const compactWindows = discoveryWindows(numbered, { maxBytes: 800, contextCues: 2 });
+  assert.ok(compactWindows.length > 1);
+  assert.deepEqual(compactWindows.flatMap(w => Array.from({ length: w.coreLast - w.coreFirst + 1 }, (_, n) => w.coreFirst + n)), numbered.map(c => c.index));
+  assert.ok(compactWindows.every(w => Buffer.byteLength(JSON.stringify(w.cues.map(formatCompactDiscoveryCue).join('\n')), 'utf8') <= 800));
+  assert.ok(compactWindows.slice(1).some(w => w.firstCue < w.coreFirst));
+
+  const legacyWindows = discoveryWindows(numbered, { maxBytes: 800, contextCues: 2, cueEncoding: LEGACY_DISCOVERY_CUE_ENCODING });
+  assert.ok(legacyWindows.length > compactWindows.length);
+  assert.ok(legacyWindows.every(w => Buffer.byteLength(JSON.stringify(w.cues), 'utf8') <= 800));
+  assert.equal(DEFAULT_DISCOVERY_MAX_BYTES, 120000);
+  assert.equal(LEGACY_DISCOVERY_MAX_BYTES, 24000);
+});
+
+test('compact discovery encoding flattens line breaks to one line per cue and restores exact ms locally', async () => {
+  const multiLineCues = [
+    { text: '第一句\n换行\r\n继续', startMs: 125, endMs: 1450 },
+    { text: '第二句结束', startMs: 1450, endMs: 2890 },
+  ];
+  let sentPayload = null;
+  const output = await discoverProducts({
+    sourceId: 's',
+    runId: 'r',
+    durationMs: 3000,
+    cues: multiLineCues,
+    cueEncoding: DISCOVERY_CUE_ENCODING,
+    client: async ({ input }) => {
+      sentPayload = JSON.parse(input);
+      return {
+        products: [product('a', '测试品', 0)],
+        ranges: [lecture('a', 0, 1)],
+        issues: [],
+      };
+    },
+  });
+  assert.equal(sentPayload.cues, undefined);
+  assert.equal(sentPayload.transcript, '[0] 第一句 换行 继续\n[1] 第二句结束');
+  assert.equal(sentPayload.transcript.split('\n').length, 2);
+  assert.equal(output.intervals[0].startMs, 125);
+  assert.equal(output.intervals[0].endMs, 2890);
+
+  // Quotes/backslashes/tabs must never push JSON-serialized compact lines over maxBytes.
+  const escaped = validateDiscoveryCues(Array.from({ length: 12 }, (_, n) => ({ text: `"引\\用"\t内容${n}` + '加'.repeat(16), startMs: n * 1000, endMs: n * 1000 + 900 })), 12000);
+  const escapedWindows = discoveryWindows(escaped, { maxBytes: 400, contextCues: 1 });
+  assert.ok(escapedWindows.length > 1);
+  assert.ok(escapedWindows.every(w => Buffer.byteLength(JSON.stringify(w.cues.map(formatCompactDiscoveryCue).join('\n')), 'utf8') <= 400));
 });
 
 test('a continuous colour demonstration survives an uncertain specification at the window edge', () => {

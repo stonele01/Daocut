@@ -6,7 +6,11 @@ import { probe } from './derived.mjs';
 import { HttpError, json, readJson } from './http.mjs';
 import { readProductAnalysis, recordProductEdit, updateProductAnalysis, validateProductAnalysis } from './product-analysis.mjs';
 import { productSourcePath, readProductTranscript } from './product-transcription.mjs';
-import { DISCOVERY_PROMPT, PREVIOUS_V5_DISCOVERY_PROMPT, PREVIOUS_V4_DISCOVERY_PROMPT, PREVIOUS_BOUNDARY_DISCOVERY_PROMPT, PREVIOUS_CHAT_DISCOVERY_PROMPT, PREVIOUS_CONTEXT_DISCOVERY_PROMPT, PREVIOUS_DISCOVERY_PROMPT, DISCOVERY_VERSION, discoverProducts, discoveryWindows, validateDiscoveryCues } from './product-discovery.mjs';
+import {
+  DISCOVERY_PROMPT, PREVIOUS_V6_DISCOVERY_PROMPT, PREVIOUS_V5_DISCOVERY_PROMPT, PREVIOUS_V4_DISCOVERY_PROMPT, PREVIOUS_BOUNDARY_DISCOVERY_PROMPT, PREVIOUS_CHAT_DISCOVERY_PROMPT, PREVIOUS_CONTEXT_DISCOVERY_PROMPT, PREVIOUS_DISCOVERY_PROMPT, DISCOVERY_VERSION,
+  DEFAULT_DISCOVERY_CONTEXT_CUES, DEFAULT_DISCOVERY_MAX_BYTES, DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_MAX_BYTES,
+  compatibleDiscoveryWindowPolicies, discoverySharedContractFields, discoveryWindowPolicyIdentity, discoverProducts, discoveryWindows, validateDiscoveryCues,
+} from './product-discovery.mjs';
 import { textResultCacheIdentity } from './text-structure.mjs';
 
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).filter(key => value[key] !== undefined).sort().map(key => [key, canonical(value[key])])) : value;
@@ -27,7 +31,8 @@ export function discoveryDifference(analysis, proposal) {
 }
 
 // Callbacks are trusted startup dependencies. The HTTP client cannot enable a real service.
-export function createProductDiscovery({ modelClient, modelIdentity, readTranscript = readProductTranscript, probeSource = probe, maxBytes = 24000, contextCues = 3 } = {}) {
+export function createProductDiscovery({ modelClient, modelIdentity, readTranscript = readProductTranscript, probeSource = probe, maxBytes = DEFAULT_DISCOVERY_MAX_BYTES, contextCues = DEFAULT_DISCOVERY_CONTEXT_CUES, cueEncoding = DISCOVERY_CUE_ENCODING } = {}) {
+  const activePolicy = { maxBytes, contextCues, cueEncoding };
   const running = new Map(), starting = new Map(), applying = new Set(), completions = new Map();
   async function publicConfiguration() {
     try {
@@ -75,9 +80,15 @@ export function createProductDiscovery({ modelClient, modelIdentity, readTranscr
     const fingerprint = hash({ sourceId, assetPath: source.assetPath, resolvedPath, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, ino: info.ino, durationMs });
     const modelConfiguration = await publicConfiguration();
     const publicModelHash = modelConfiguration ? hash(modelConfiguration) : null;
-    const contract = prompt => publicModelHash ? hash({ publicModelHash: hash(textResultCacheIdentity(modelConfiguration)), promptHash: hash(prompt), algorithmVersion: DISCOVERY_VERSION, windowPolicy: { maxBytes, contextCues, knownProductBytes: 8000 } }) : null;
-    const contractHash = contract(DISCOVERY_PROMPT), previousContractHash = contract(PREVIOUS_DISCOVERY_PROMPT);
-    const previousContracts = [PREVIOUS_V5_DISCOVERY_PROMPT, PREVIOUS_V4_DISCOVERY_PROMPT, PREVIOUS_BOUNDARY_DISCOVERY_PROMPT, PREVIOUS_CHAT_DISCOVERY_PROMPT, PREVIOUS_CONTEXT_DISCOVERY_PROMPT, PREVIOUS_DISCOVERY_PROMPT].map(prompt => ({ prompt, hash: contract(prompt) }));
+    const contract = (prompt, policy = activePolicy) => publicModelHash ? hash({ publicModelHash: hash(textResultCacheIdentity(modelConfiguration)), promptHash: hash(prompt), algorithmVersion: DISCOVERY_VERSION, windowPolicy: discoveryWindowPolicyIdentity(policy) }) : null;
+    const contractHash = contract(DISCOVERY_PROMPT, activePolicy);
+    const policies = compatibleDiscoveryWindowPolicies(activePolicy);
+    const previousPrompts = [PREVIOUS_V6_DISCOVERY_PROMPT, PREVIOUS_V5_DISCOVERY_PROMPT, PREVIOUS_V4_DISCOVERY_PROMPT, PREVIOUS_BOUNDARY_DISCOVERY_PROMPT, PREVIOUS_CHAT_DISCOVERY_PROMPT, PREVIOUS_CONTEXT_DISCOVERY_PROMPT, PREVIOUS_DISCOVERY_PROMPT];
+    const previousContracts = policies.flatMap((policy, index) => {
+      const prompts = index === 0 ? previousPrompts : [DISCOVERY_PROMPT, ...previousPrompts];
+      return prompts.map(prompt => ({ prompt, policy, hash: contract(prompt, policy) }));
+    });
+    const previousContractHash = contract(PREVIOUS_DISCOVERY_PROMPT, policies.at(-1));
     return { analysis, source, durationMs, cues, fingerprint, modelConfiguration, publicModelHash, contractHash, previousContractHash, previousContracts, inputHash: hash({ fingerprint, durationMs, cues }) };
   }
   async function view(root, sourceId) {
@@ -105,7 +116,7 @@ export function createProductDiscovery({ modelClient, modelIdentity, readTranscr
     const resume = incomplete && body.retry && run.inputHash === input.inputHash && run.baseHash === effectiveHash(input.analysis) && run.contractHash === input.contractHash;
     if (body.retry && !resume) throw new HttpError(409, '来源、商品范围或分析设置已变化，不能继续旧任务；请明确重新分析');
     if (!resume) {
-      run = { id: randomUUID(), createdAt: new Date().toISOString(), status: 'running', sourceId: body.sourceId, inputHash: input.inputHash, fingerprint: input.fingerprint, baseHash: effectiveHash(input.analysis), modelIdentity: input.publicModelHash, contractHash: input.contractHash, promptHash: hash(DISCOVERY_PROMPT), maxBytes, contextCues, windows: discoveryWindows(validateDiscoveryCues(input.cues, input.durationMs), { maxBytes, contextCues }).length, completed: [] };
+      run = { id: randomUUID(), createdAt: new Date().toISOString(), status: 'running', sourceId: body.sourceId, inputHash: input.inputHash, fingerprint: input.fingerprint, baseHash: effectiveHash(input.analysis), modelIdentity: input.publicModelHash, contractHash: input.contractHash, promptHash: hash(DISCOVERY_PROMPT), maxBytes, contextCues, ...(cueEncoding !== LEGACY_DISCOVERY_CUE_ENCODING ? { cueEncoding } : {}), windows: discoveryWindows(validateDiscoveryCues(input.cues, input.durationMs), activePolicy).length, completed: [] };
       if (typeof body.draftKey === 'string' && /^[a-f0-9]{64}$/.test(body.draftKey)) run.draftKey = body.draftKey;
       state.runs.push(run);
     }
@@ -121,7 +132,7 @@ export function createProductDiscovery({ modelClient, modelIdentity, readTranscr
           await checkSharedAttempt?.();
           return modelClient({ ...request, purpose: 'product-discovery', expectedIdentity: input.modelConfiguration, onReceipt: async receipt => { run.receipts ??= []; run.receipts.push(receipt); await save(root, state); } });
         };
-        const proposal = await discoverProducts({ sourceId: body.sourceId, runId: run.id, durationMs: input.durationMs, cues: input.cues, client: guardedClient, maxBytes, contextCues, completed: run.completed, onWindow: async ({ results }) => { run.completed = results; await save(root, state); } });
+        const proposal = await discoverProducts({ sourceId: body.sourceId, runId: run.id, durationMs: input.durationMs, cues: input.cues, client: guardedClient, maxBytes, contextCues, cueEncoding, completed: run.completed, onWindow: async ({ results }) => { run.completed = results; await save(root, state); } });
         const latest = await inputFor(root, body.sourceId);
         if (latest.inputHash !== input.inputHash || latest.contractHash !== input.contractHash || effectiveHash(latest.analysis) !== run.baseHash) throw Object.assign(new Error(), { code: 'DISCOVERY_INPUT_CHANGED' });
         run.proposal = proposal; run.status = 'complete';
@@ -222,16 +233,17 @@ export function createProductDiscovery({ modelClient, modelIdentity, readTranscr
       // artifact. They are never exported as a fresh local AI judgment.
       if (!run || run.sharedRef || run.historicalRef) return null;
       const input = await inputFor(root, sourceId);
-      const prompt = input.contractHash && run.contractHash === input.contractHash ? DISCOVERY_PROMPT
-        : input.previousContracts?.find(item => item.hash === run.contractHash)?.prompt ?? null;
-      if (!prompt || input.inputHash !== run.inputHash) throw new HttpError(409, '原拆品请求的提示词契约、来源或转写无法确认；已有结果保留，请核查后再补存，不会重新请求模型');
-      return { model: textResultCacheIdentity(input.modelConfiguration), prompt: hash(prompt), version: DISCOVERY_VERSION, maxBytes, contextCues };
+      const matched = input.contractHash && run.contractHash === input.contractHash
+        ? { prompt: DISCOVERY_PROMPT, policy: activePolicy }
+        : input.previousContracts?.find(item => item.hash === run.contractHash) ?? null;
+      if (!matched || input.inputHash !== run.inputHash) throw new HttpError(409, '原拆品请求的提示词契约、来源或转写无法确认；已有结果保留，请核查后再补存，不会重新请求模型');
+      return { model: textResultCacheIdentity(input.modelConfiguration), prompt: hash(matched.prompt), version: DISCOVERY_VERSION, ...discoverySharedContractFields(matched.policy) };
     },
-    sharedContract: async () => ({ model: textResultCacheIdentity(await publicConfiguration()), prompt: hash(DISCOVERY_PROMPT), version: DISCOVERY_VERSION, maxBytes, contextCues }),
+    sharedContract: async () => ({ model: textResultCacheIdentity(await publicConfiguration()), prompt: hash(DISCOVERY_PROMPT), version: DISCOVERY_VERSION, ...discoverySharedContractFields(activePolicy) }),
     exportShared: async (root, sourceId, draftKey) => {
       const state = await load(root, sourceId), run = draftKey ? state.runs.findLast(run => run.draftKey === draftKey) : state.runs.at(-1);
       if (run?.status !== 'complete' || !run.proposal || run.sharedRef) throw new HttpError(409, '没有可共享的原始 AI 拆品结果');
-      return { completed: structuredClone(run.completed), maxBytes: run.maxBytes, contextCues: run.contextCues, version: run.proposal.version };
+      return { completed: structuredClone(run.completed), maxBytes: run.maxBytes, contextCues: run.contextCues, ...(run.cueEncoding && run.cueEncoding !== LEGACY_DISCOVERY_CUE_ENCODING ? { cueEncoding: run.cueEncoding } : {}), version: run.proposal.version };
     },
     importShared: async (root, sourceId, payload, sharedRef, { adopt = false } = {}) => {
       const input = await inputFor(root, sourceId), state = await load(root, sourceId), id = `shared-${sharedRef.sha256}`;
@@ -242,19 +254,26 @@ export function createProductDiscovery({ modelClient, modelIdentity, readTranscr
       }
       if (!adopt && (state.runs.some(run => run.status === 'complete') || hasLocalResults(input.analysis, sourceId))) return view(root, sourceId);
       if (payload.version !== DISCOVERY_VERSION || !Array.isArray(payload.completed)) throw new HttpError(409, '共享拆品格式不兼容，已有结果未改动');
-      const windows = discoveryWindows(validateDiscoveryCues(input.cues, input.durationMs), { maxBytes: payload.maxBytes, contextCues: payload.contextCues });
+      const importedCueEncoding = payload.cueEncoding ?? LEGACY_DISCOVERY_CUE_ENCODING;
+      const importedPolicy = {
+        maxBytes: payload.maxBytes ?? (payload.cueEncoding ? DEFAULT_DISCOVERY_MAX_BYTES : LEGACY_DISCOVERY_MAX_BYTES),
+        contextCues: payload.contextCues,
+        cueEncoding: importedCueEncoding,
+      };
+      const windows = discoveryWindows(validateDiscoveryCues(input.cues, input.durationMs), importedPolicy);
       if (windows.length !== payload.completed.length) throw new HttpError(409, '共享拆品窗口不完整');
-      const proposal = await discoverProducts({ sourceId, runId: id, durationMs: input.durationMs, cues: input.cues, completed: payload.completed, maxBytes: payload.maxBytes, contextCues: payload.contextCues, client: async () => { throw Error('Shared import cannot call a model'); } });
-      state.runs.push({ id, status: 'complete', sourceId, createdAt: new Date().toISOString(), inputHash: input.inputHash, contractHash: input.contractHash, baseHash: effectiveHash(input.analysis), modelIdentity: input.publicModelHash, windows: windows.length, completed: payload.completed, proposal, sharedRef });
+      const proposal = await discoverProducts({ sourceId, runId: id, durationMs: input.durationMs, cues: input.cues, completed: payload.completed, ...importedPolicy, client: async () => { throw Error('Shared import cannot call a model'); } });
+      state.runs.push({ id, status: 'complete', sourceId, createdAt: new Date().toISOString(), inputHash: input.inputHash, contractHash: input.contractHash, baseHash: effectiveHash(input.analysis), modelIdentity: input.publicModelHash, maxBytes: payload.maxBytes, contextCues: payload.contextCues, ...(importedCueEncoding !== LEGACY_DISCOVERY_CUE_ENCODING ? { cueEncoding: importedCueEncoding } : {}), windows: windows.length, completed: payload.completed, proposal, sharedRef });
       await save(root, state); return view(root, sourceId);
     },
     plan: async (root, sourceId, { retry = false, rerun = false } = {}) => {
       const input = await inputFor(root, sourceId), state = await load(root, sourceId), run = state.runs.at(-1);
       const matches = savedInputMatches(run, input);
       const cached = matches && run?.status === 'complete' && !rerun;
-      const totalRequests = discoveryWindows(validateDiscoveryCues(input.cues, input.durationMs), { maxBytes, contextCues }).length;
+      const plannedWindows = discoveryWindows(validateDiscoveryCues(input.cues, input.durationMs), activePolicy);
+      const totalRequests = plannedWindows.length;
       const reusedRequests = cached ? totalRequests : retry && matches && run?.baseHash === effectiveHash(input.analysis) ? run.completed.length : 0;
-      return { generation: run ? { id: run.confirmationId ?? run.id, status: run.status } : null, inputIdentity: hash({ inputHash: input.inputHash, contractHash: input.contractHash, baseHash: effectiveHash(input.analysis) }), cached, totalRequests, reusedRequests, transcriptSegments: input.cues.length, windows: discoveryWindows(validateDiscoveryCues(input.cues, input.durationMs), { maxBytes, contextCues }).map(({ index, firstCue, lastCue, coreFirst, coreLast, bytes }) => ({ index, firstCue, lastCue, coreFirst, coreLast, bytes })), retryRequired: !!run && ['running', 'failed'].includes(run.status), rerunRequired: !!run && !matches, status: run?.status ?? 'idle' };
+      return { generation: run ? { id: run.confirmationId ?? run.id, status: run.status } : null, inputIdentity: hash({ inputHash: input.inputHash, contractHash: input.contractHash, baseHash: effectiveHash(input.analysis) }), cached, totalRequests, reusedRequests, transcriptSegments: input.cues.length, windows: plannedWindows.map(({ index, firstCue, lastCue, coreFirst, coreLast, bytes }) => ({ index, firstCue, lastCue, coreFirst, coreLast, bytes })), retryRequired: !!run && ['running', 'failed'].includes(run.status), rerunRequired: !!run && !matches, status: run?.status ?? 'idle' };
     },
     available: async () => typeof modelClient === 'function' && Boolean(await publicIdentity()),
     wait: async (root, sourceId) => { const key = `${root}\0${sourceId}`; await starting.get(key)?.promise; await completions.get(key); },

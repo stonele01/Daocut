@@ -554,8 +554,7 @@ test('Items 5 & 6: 01 bridges chitchat across windows, autofills missing evidenc
     runId: 'r1',
     durationMs: 40000,
     cues,
-    maxBytes: 420,
-    contextCues: 1,
+    maxBytes: 420, contextCues: 1, cueEncoding: 'json-cues-v1',
     client: async ({ input }) => {
       const parsed = JSON.parse(input);
       seenInputs.push(parsed);

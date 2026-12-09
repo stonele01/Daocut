@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { DISCOVER_PRODUCTS_PROMPT, PREVIOUS_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V5_DISCOVER_PRODUCTS_PROMPT } from './approved-prompts.mjs';
+import { DISCOVER_PRODUCTS_PROMPT, PREVIOUS_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V5_DISCOVER_PRODUCTS_PROMPT, PREVIOUS_V6_DISCOVER_PRODUCTS_PROMPT } from './approved-prompts.mjs';
 import { extractSpokenPrices } from './spoken-price.mjs';
 import { extractCurrentPriceAmount } from './product-final-price.mjs';
-
+import { DEFAULT_DISCOVERY_CONTEXT_CUES, DEFAULT_DISCOVERY_MAX_BYTES, DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_MAX_BYTES, buildDiscoveryRequestInput, compatibleDiscoveryWindowPolicies, discoveryCueByteSize, discoverySharedContractFields, discoveryWindowPolicyIdentity, formatCompactDiscoveryCue, normalizeDiscoveryCueEncoding } from './product-discovery-encoding.mjs';
+export { DEFAULT_DISCOVERY_CONTEXT_CUES, DEFAULT_DISCOVERY_MAX_BYTES, DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_CUE_ENCODING, LEGACY_DISCOVERY_MAX_BYTES, buildDiscoveryRequestInput, compatibleDiscoveryWindowPolicies, discoverySharedContractFields, discoveryWindowPolicyIdentity, formatCompactDiscoveryCue };
 export const DISCOVERY_VERSION = 'product-discovery-v1';
 export const PREVIOUS_DISCOVERY_PROMPT = `你只检查直播转写，没有检查原音或画面。识别完整商品讲解，不将简短提及、闲聊、过渡、混讲当作完整讲解。相同商品返场保留独立范围，不包住中间其他商品。不同规格或套装、证据不足的别名不能强行合并。时间由程序按原片 cue 恢复，只输出输入中的全局 cue 索引。跨窗口可以引用上下文，不能臆造窗口外索引。已知商品只供核对：复用 key 必须同名同规格；不同叫法合并必须给 matchKey、matchEvidence 和 matchReason，规格不明则 identityUncertain:true。所有 evidence 是输入中的 cue 索引。输出 JSON {products:[{key,name,variant:"",aliases:[{name,evidence:[0]}],evidence:[0],identityUncertain:false,matchKey?,matchEvidence?:[0],matchReason?:""}],ranges:[{key:"商品key或null",firstCue:0,lastCue:1,kind:"lecture|mixed|mention|uncertain|transition",reason:"依据",evidence:[0]}],issues:["问题"]}。lecture 才可关联商品，其他内容 key 必须 null。每个范围至少有一句证据。名称不明确或身份存疑可保留待确认商品，但必须说明。不得声称看到了画面或确认了画面内容。`;
 export const PREVIOUS_CONTEXT_DISCOVERY_PROMPT = PREVIOUS_DISCOVER_PRODUCTS_PROMPT;
@@ -10,6 +11,7 @@ export const PREVIOUS_CHAT_DISCOVERY_PROMPT = PREVIOUS_CHAT_DISCOVER_PRODUCTS_PR
 export const PREVIOUS_BOUNDARY_DISCOVERY_PROMPT = PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT;
 export const PREVIOUS_V4_DISCOVERY_PROMPT = PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT;
 export const PREVIOUS_V5_DISCOVERY_PROMPT = PREVIOUS_V5_DISCOVER_PRODUCTS_PROMPT;
+export const PREVIOUS_V6_DISCOVERY_PROMPT = PREVIOUS_V6_DISCOVER_PRODUCTS_PROMPT;
 export const DISCOVERY_PROMPT = DISCOVER_PRODUCTS_PROMPT;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const id = (kind, value) => `${kind}-${hash(value).slice(0, 24)}`;
@@ -45,9 +47,10 @@ export function validateDiscoveryCues(cues, durationMs) {
 }
 
 // UTF-8 bytes are a deterministic payload budget, not a claim about tokenizer counts.
-export function discoveryWindows(cues, { maxBytes = 24000, contextCues = 3 } = {}) {
+export function discoveryWindows(cues, { maxBytes = DEFAULT_DISCOVERY_MAX_BYTES, contextCues = DEFAULT_DISCOVERY_CONTEXT_CUES, cueEncoding = DISCOVERY_CUE_ENCODING } = {}) {
   if (!Number.isInteger(maxBytes) || maxBytes < 256 || !Number.isInteger(contextCues) || contextCues < 0 || contextCues > 20) throw new Error('无效分窗设置');
-  const size = cue => Buffer.byteLength(JSON.stringify(cue), 'utf8') + 1;
+  const encoding = normalizeDiscoveryCueEncoding(cueEncoding);
+  const size = cue => discoveryCueByteSize(cue, encoding);
   if (cues.some(cue => size(cue) > maxBytes)) invalid('单条字幕超过文字窗口预算，需要先人工检查字幕边界');
   const windows = [];
   for (let first = 0; first < cues.length;) {
@@ -640,9 +643,8 @@ export function combineDiscoveryWindows({ sourceId, runId, durationMs, cues, win
   return { runId, sourceId, version: DISCOVERY_VERSION, products: finalProducts, intervals, unassigned: pending.sort((a, b) => a.startMs - b.startMs), ...(silentChitchat.length ? { chitchat: silentChitchat.sort((a, b) => a.startMs - b.startMs) } : {}), issues: [...new Set([...issues, '仅检查转写，未检查原音及画面'])], windows: windows.length };
 }
 
-export async function discoverProducts({ sourceId, runId, durationMs, cues: input, client, maxBytes, contextCues, completed = [], onWindow = async () => {} }) {
-  const cues = validateDiscoveryCues(input, durationMs);
-  const windows = discoveryWindows(cues, { maxBytes, contextCues });
+export async function discoverProducts({ sourceId, runId, durationMs, cues: input, client, maxBytes, contextCues, cueEncoding = DISCOVERY_CUE_ENCODING, completed = [], onWindow = async () => {} }) {
+  const cues = validateDiscoveryCues(input, durationMs), encoding = normalizeDiscoveryCueEncoding(cueEncoding), windows = discoveryWindows(cues, { maxBytes, contextCues, cueEncoding: encoding });
   if (typeof client !== 'function') throw new Error('商品识别服务未启用');
   const results = [...completed];
   if (results.length > windows.length) invalid('保存的分窗状态不匹配');
@@ -659,18 +661,13 @@ export async function discoverProducts({ sourceId, runId, durationMs, cues: inpu
     }
     let previousWindowTrailingProduct;
     if (n > 0 && partial) {
-      const prevWin = windows[n - 1];
-      const prevRanges = partial.intervals.filter(r => r.windowIndices?.at(-1) === n - 1 && r.scopeStatus === 'confirmed').sort((a, b) => a.lastCue - b.lastCue);
-      const lastRange = prevRanges.at(-1);
-      if (lastRange
-        && lastRange.lastCue >= prevWin.coreFirst
-        && !partial.intervals.some(r => r.firstCue > lastRange.lastCue)
-        && !partial.unassigned.some(u => u.firstCue > lastRange.lastCue && u.firstCue <= prevWin.coreLast)) {
+      const prevWin = windows[n - 1], lastRange = partial.intervals.filter(r => r.windowIndices?.at(-1) === n - 1 && r.scopeStatus === 'confirmed').sort((a, b) => a.lastCue - b.lastCue).at(-1);
+      if (lastRange && lastRange.lastCue >= prevWin.coreFirst && !partial.intervals.some(r => r.firstCue > lastRange.lastCue) && !partial.unassigned.some(u => u.firstCue > lastRange.lastCue && u.firstCue <= prevWin.coreLast)) {
         const p = validatedProducts.find(prod => prod.id === lastRange.productId);
         if (p) previousWindowTrailingProduct = { key: p.key, name: p.name, variant: p.variant, lastCue: lastRange.lastCue };
       }
     }
-    const result = await client({ system: DISCOVERY_PROMPT, input: JSON.stringify({ sourceId, durationMs, coreFirst: window.coreFirst, coreLast: window.coreLast, cues: window.cues, knownProducts, ...(previousWindowTrailingProduct ? { previousWindowTrailingProduct } : {}) }) });
+    const result = await client({ system: DISCOVERY_PROMPT, input: buildDiscoveryRequestInput({ sourceId, durationMs, window, knownProducts, previousWindowTrailingProduct, cueEncoding: encoding }) });
     // Validate each reply before persisting it as a completed paid window.
     combineDiscoveryWindows({ sourceId, runId, durationMs, cues, windows: [window], results: [result] });
     results.push(result);

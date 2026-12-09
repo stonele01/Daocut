@@ -8,6 +8,7 @@ export const PREVIOUS_CHAT_DISCOVER_PRODUCTS_PROMPT = await read('01-discover-pr
 export const PREVIOUS_BOUNDARY_DISCOVER_PRODUCTS_PROMPT = await read('01-discover-products-v3.txt');
 export const PREVIOUS_V4_DISCOVER_PRODUCTS_PROMPT = await read('01-discover-products-v4.txt');
 export const PREVIOUS_V5_DISCOVER_PRODUCTS_PROMPT = await read('01-discover-products-v5.txt');
+export const PREVIOUS_V6_DISCOVER_PRODUCTS_PROMPT = await read('01-discover-products-v6.txt');
 export const PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT = await read('02-analyze-speech-curated-v1.txt');
 export const PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT = await read('02-analyze-speech-curated-v2.txt');
 export const DISCOVER_PRODUCTS_PROMPT = await read('01-discover-products.txt');

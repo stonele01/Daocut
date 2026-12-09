@@ -14,7 +14,11 @@ const probe = async () => ({ duration: 10 });
 const transcript = { cues: [{ text: '这是模拟甲的完整讲解', startMs: 100, endMs: 2000 }, { text: '模拟甲今天十元', startMs: 2100, endMs: 4000 }] };
 const initial = { version: 1, sources: [{ id: 's', assetPath: 'assets/a.mp4', durationMs: 10000 }], products: [{ id: 'placeholder', name: '导入的视频', sourceIds: ['s'] }], intervals: [], candidates: [] };
 const response = ({ input }) => {
-  const value = JSON.parse(input), indices = value.cues.filter(c => c.index >= value.coreFirst && c.index <= value.coreLast).map(c => c.index);
+  const value = JSON.parse(input);
+  const all = typeof value.transcript === 'string'
+    ? [...value.transcript.matchAll(/^\[(\d+)\]\s/gm)].map(m => Number(m[1]))
+    : (value.cues ?? []).map(c => c.index);
+  const indices = all.filter(i => i >= value.coreFirst && i <= value.coreLast);
   return { products: [{ key: 'a', name: '模拟甲', variant: '', aliases: [], evidence: [indices[0]] }], ranges: [{ key: 'a', firstCue: indices[0], lastCue: indices.at(-1), kind: 'lecture', reason: '模拟完整讲解', evidence: [indices[0]] }], issues: [] };
 };
 async function setup(t) {
