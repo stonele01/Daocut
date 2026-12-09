@@ -6,18 +6,33 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。阶段 E 已在本地完成 5 个主题提交（`b992b36`、`2afff6b`、`b374741`、`b68fa30` + 本交接提交），**尚未推送 `origin`（按纪律待用户授权再推）**；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已累计完成阶段 E（5 个主题提交：`b992b36`、`2afff6b`、`b374741`、`b68fa30`、`483f857`）与阶段 F（本交接提交，共 6 个本地提交领先 `origin/feat/whole-live-pipeline-0.2.91`），**均尚未推送 `origin`（按纪律待用户授权再推）**；`main` 与标签 `v0.2.107` 保持与远端同步。
 - **架构门禁与测试状态**：
   - 架构门禁 `npx pnpm@9.15.9 check:arch`（`--strict`）已接入 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 且全绿（0 违规、0 冗余白名单；基线已收紧：`prodPathCounts: 14 -> 11`、`stage.js: 1649 -> 1644`、`production-0286-fixes.test.mjs: 949 -> 948`）。
   - 新增零浏览器、零 FFmpeg、零公司服务独立安装的快测套件 `npx pnpm@9.15.9 test:fast`（[`scripts/run-fast-tests.mjs`](../scripts/run-fast-tests.mjs)），已接入 CI 并在 `FFMPEG_ON_PATH=False` / `FFPROBE_ON_PATH=False` / 空浏览器环境下实测 358 个文件 0 失败（101.3s）。
-  - 全仓原有失败测试已清零（4 处真实生产 bug 修复、同步非浏览器与 29 个浏览器测试、清理 5 个已淘汰旧界面测试；`exports.test.mjs` 原生软链接子用例在 Windows 非开发者模式下显式 skip）；独立只读 Codex 三轮审查均已关闭全部 P1/P2 并获 `APPROVED`。
+  - Top 9 巨石业务文件模块拆解蓝图已落盘 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md)，[`docs/ARCHITECTURE.md`](ARCHITECTURE.md#L73-L86) 第 7 节偏差已修正，经独立只读 Codex 审查获 `APPROVED`。
 - **审计与未验证项**：
-  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 1300 文件 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
+  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 1301 文件 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
   2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**。
 - **下一步路线**：
-  - **阶段 F**：为 Top 9 巨石业务文件制定模块拆解蓝图，随业务按童子军法则增量拆分（如需先同步阶段 E 到远端，经用户确认后再 `git push`）。
+  - **防屎山治理 A–F 全部收官**。后续按需选择：(1) 经用户确认后将阶段 E + F 本地提交推送至 `origin`；(2) 进入日常业务开发，触及 Top 9 巨石文件时按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 以童子军法则增量拆分（推荐首批低风险样板：`ProjectsView.tsx`、`speech-granularity.mjs`、`ExportCenter.tsx`）；(3) 拍板并实机验证 `scripts/daily-live/`。
 
 ## 最近阶段记录
+
+### 2026-12-08 阶段 F（方案 A）：Top 9 巨石文件拆解蓝图与架构地图纠偏
+
+- **文档交付**（只读 Codex 独立审查 `APPROVED`，未改动生产源码）：
+  - 新增 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md)：基于真实源码对 Top 9 巨石文件（`Timeline.tsx`、`ProjectView.tsx`、`FilmStageSelect.tsx`、`FilmInspector.tsx`、`speech-granularity.mjs`、`exports.mjs`、`stage.js`、`ExportCenter.tsx`、`ProjectsView.tsx`）逐一完成行号解剖、对外导出契约、调用方清单、红线暗坑、分级拆解切片（全员 `<=400L`）与验收测试清单。
+  - 同步修正 [`docs/ARCHITECTURE.md`](ARCHITECTURE.md#L73-L86) 第 7 节历史误记（修正 `FilmStageSelect.tsx`、`FilmInspector.tsx`、`stage.js`、`ExportCenter.tsx`、`ProjectsView.tsx` 的真实职责与 `stage.js` `1644` 行基线）。
+- **审查阶段提前排雷的关键工程暗坑**：
+  - `ProjectView.tsx` 的 `server/ops.mjs` 导入属于历史白名单 `layerAllow`，新建前端子文件不可复制该导入，且 `use-project-stage-edits.tsx` / `use-project-clip-io.tsx` 含图标 JSX 必须用 `.tsx`；
+  - `stage.js` 被 `pages.mjs` 与 `stage.test.mjs` 原文读取并内联进 `<script>`，拆前须先建 `stage-bundle.mjs` 拼接加载器且 `ops.js` 止于 L1643 避免双重闭合 IIFE；
+  - `exports.mjs` 共 23 个具名导出，拆入 `server/exports/` 子目录时须同步修正 `burnFilm`（`../film-subtitle.mjs`）与 `render`/`drawer`（`../render-worker.mjs`）的 `import.meta.url` 相对路径；
+  - `speech-granularity.mjs` 共 68 个具名导出，将 51 处顶层常量/正则与 `cleanSpan` 统一沉入 `constants.mjs` 并抽离 `acoustics.mjs` / `price-signals.mjs`，经全符号依赖图与内存重建验证 11 个子模块 **0 循环依赖且最大仅 328 行**。
+- **本阶段实测结果**：
+  - `node scripts/check-arch.mjs --strict`：0 违规、0 冗余白名单；
+  - `node scripts/audit-public.mjs --no-secrets`：1301 文件 0 告警；
+  - `npx pnpm@9.15.9 typecheck`：3/3 工程全部通过。
 
 ### 2026-12-08 阶段 E：CI 门禁接入、`test:fast` 落地与全仓测试清零
 

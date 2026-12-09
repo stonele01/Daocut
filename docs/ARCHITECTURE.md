@@ -72,17 +72,17 @@ flowchart LR
 
 ## 7. 巨石文件清单（>1,000 行源码，现行基线，只减不涨）
 
-注：`i18n/*.ts` 与 `whats-new.ts` 为多语词典/发行日志，不作拆分要求；业务巨石目标如下（详细拆解留待后续专项阶段）：
+注：`i18n/*.ts` 与 `whats-new.ts` 为多语词典/发行日志，不作拆分要求；Top 9 业务巨石的逐文件真实解剖、不可破坏契约与按童子军法则渐进拆分的切片蓝图见 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md)：
 
-1. [`Timeline.tsx`](../packages/daocut/studio/ui/src/components/Timeline.tsx)（4995 行）→ 拆出轨道渲染、刻度/拖拽、悬浮操作条子组件
-2. [`ProjectView.tsx`](../packages/daocut/studio/ui/src/components/ProjectView.tsx)（3917 行）→ 拆出工程状态 hooks、顶栏/侧栏、弹窗区
-3. [`FilmStageSelect.tsx`](../packages/daocut/studio/ui/src/components/FilmStageSelect.tsx)（3296 行）→ 拆出方案筛选列表、批量选择状态、预览联动
-4. [`FilmInspector.tsx`](../packages/daocut/studio/ui/src/components/FilmInspector.tsx)（2310 行）→ 拆出字幕/片段/导出参数属性面板
-5. [`speech-granularity.mjs`](../packages/daocut/studio/server/speech-granularity.mjs)（2289 行）→ 按声纹分桶、边界裁切、标签/价格规则拆独立纯函数模块
-6. [`exports.mjs`](../packages/daocut/studio/server/exports.mjs)（2282 行）→ 拆出剪映草稿拼装、媒体缓存/探测、导出任务管理
-7. [`stage.js`](../packages/daocut/studio/server/stage.js)（1649 行）→ 拆出阶段路由处理器与工程状态持久化
-8. [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx)（1648 行）→ 拆出单条/合并导出配置、队列状态与历史面板
-9. [`ProjectsView.tsx`](../packages/daocut/studio/ui/src/components/ProjectsView.tsx)（1584 行）→ 拆出工程卡片、NAS/共享状态检查、新建/恢复弹窗
+1. [`Timeline.tsx`](../packages/daocut/studio/ui/src/components/Timeline.tsx)（4995 行）→ 拆出底部控件、播放头/预览条、纯几何与类型、工具栏、合成器缩放 hook、菜单/浮动条及片段行/轨头渲染
+2. [`ProjectView.tsx`](../packages/daocut/studio/ui/src/components/ProjectView.tsx)（3917 行）→ 拆出缩略图派生、播放传输、媒体 I/O、工程/拆品/画布/片段编辑 hooks、宿主桥接、快捷键与顶栏/预览/检查器/底栏布局（注意保留 `server/ops.mjs` 跨层豁免）
+3. [`FilmStageSelect.tsx`](../packages/daocut/studio/ui/src/components/FilmStageSelect.tsx)（3296 行）→ 拆出画布纯覆盖层（`Box`/`Guide`/`CropOverlay`/`Measures`）、几何与 `Latest` 队列、裁剪/测距/聊天选区/改字/拖放 hooks（拆 8 模式指针状态机前先补浏览器烟测）
+4. [`FilmInspector.tsx`](../packages/daocut/studio/ui/src/components/FilmInspector.tsx)（2310 行）→ 拆出纯适配器、共享头部控件、影片/转场/编组面板、时序与滑移裁切条、单/多片段面板及图层位置/文本面板（保 `[data-film-inspector]` 契约）
+5. [`speech-granularity.mjs`](../packages/daocut/studio/server/speech-granularity.mjs)（2289 行）→ 按常量、20 分钟分桶说话人、文本谓词、句/词边界裁切与精修、物理切点校验、分级合并、主播抢救与呼吸块自愈拆纯函数子模块（原文件保留 barrel 门面）
+6. [`exports.mjs`](../packages/daocut/studio/server/exports.mjs)（2282 行）→ 拆出画幅与参数校验、文件系统/工程打包统计、`nle-cut-v1` 切段缓存、FFmpeg 辅助管线、渲染进程池、各类媒体导出器与瘦身后的 `exportNle`
+7. [`stage.js`](../packages/daocut/studio/server/stage.js)（1644 行）→ 先建无构建依赖的纯脚本拼接加载器（替代 `pages.mjs` / `stage.test.mjs` 单文件读取），再按内置 11 段拆为 `core-dom`、`style-read`、`inspect-hit`、`drafts-text`、`layout-hold`、`ops`
+8. [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx)（1648 行）→ 拆出纯模型与估算、基础表单原语、批量结构与重复确认弹窗、音视频/NLE 表单、素材/工程表单与底栏（保 `storage-migration.ts` 顺序与 `batchSession` 防污染）
+9. [`ProjectsView.tsx`](../packages/daocut/studio/ui/src/components/ProjectsView.tsx)（1584 行）→ 拆出纯格式化工具、排序/视图/海报控件、`FolderPicker`、文件夹项、新建/导入项、工程卡片/列表项与底部多选栏（保 `Escape` 捕获优先级）
 10. 其余超千行待逐步拆分：`MediaPool.tsx`、`server.mjs`、`inspector-look.tsx`、`agents.mjs`、`local-agent-run.ts`、`text-structure.mjs`、`ai-structure-plans.mjs`、`structure-plans.mjs`、`ai-structure-order.mjs`、`live-analysis.mjs`（由 `scripts/arch-baseline.json` 锁住各自上限）。
 
 ---
