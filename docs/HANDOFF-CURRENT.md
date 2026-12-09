@@ -6,22 +6,25 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E、阶段 F、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序、步骤 03 `v13`（`c3c15f4`）、步骤 02/03 源头加固（`33e68cf`）、测试基线对齐（`d866895`）、步骤 01 拆品紧凑行编码 + `120 KB` 大窗 + 精简提示词（`4a18aaa`、`1a06bc5`），以及本轮 **步骤 03 拼结构提示词瘦身升级 `v14`（`fdc7e0c`，保持 `medium` 档与 `v13` 零 API 复用）**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E、阶段 F、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序、步骤 03 `v13`（`c3c15f4`）、步骤 02/03 源头加固（`33e68cf`）、测试基线对齐（`d866895`）、步骤 01 拆品紧凑行编码 + `120 KB` 大窗 + 精简提示词（`4a18aaa`、`1a06bc5`）、步骤 03 拼结构 `v14` 提示词瘦身（`fdc7e0c`、`38f66a7`），以及 **导出弹窗精简（`51c11b2`）**；即将推送至远端 `origin` 并发布 `0.2.108`；`main` 与标签 `v0.2.107` 保持与远端同步。
 - **架构门禁与测试状态**：
-  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；[`03-compose-structure-v13.txt`](../packages/daocut/studio/server/prompts/03-compose-structure-v13.txt) 与 `v1`–`v12`、`structure-export-history.mjs` 与 `DEEPSEEK_COMPOSITION_POLICY`（`medium`）均保持原样）。
-  - 最终编辑后全仓实测：[`03-compose-structure-v14.txt`](../packages/daocut/studio/server/prompts/03-compose-structure-v14.txt) 终稿 `5,360 B`（较 `v13` `12,739 B` 瘦身 **57.9%**）；全仓 `npx pnpm@9.15.9 test:fast` **365 文件（95.5s，packages/daocut 1991 pass / 0 fail）**、`npx pnpm@9.15.9 typecheck`（3/3 工程通过）、`npx pnpm@9.15.9 build`（UI + 桌面 Shell 通过）、`check-arch --strict`（0 违规）；独立只读审查 **NO BLOCKING FINDINGS**（仅 1 条非阻断 JSDoc `v13/v14` 注释微注，未改代码以保持门禁实测有效）。
-  - 隔离 `12.3` `羊毛保暖裤`（119 条话术，`deepseek-flash`）A/B 实测（于终稿微调第 24 行去掉 `30～40 秒` 字样前完成，`.tmp/v14-live-trial/`）：
-    - 老 `v13` 缓存零 API 复用通过（`status: complete`、`version: ai-structure-plans-v13`、`currentRulesVersion: ai-structure-plans-v14`、`plansCount: 31`、`apiCalls: 0`）；
-    - `v13 (medium)` vs `v14 (medium)` vs `v14 (low)`：`1555.0s -> 1615.6s -> 1096.7s`（均 10 轮 `0` 报错），总思考 token **`335,743 -> 294,667（-12.2%）-> 180,417`**、单轮峰值思考 **`59,664 -> 45,985（-22.9%）-> 31,024`**、出片数 `31 -> 33 -> 27` 条、使用开头数 **`11/34 -> 16/34（+45%）-> 12/34`**（`low` 出现 2 次交白卷且 Top 1 混入半截句 `里面添加的全部都是。`），用户拍板保留 `medium` 档并删去 `v14` 提示词第 24 行与 `rules` 重叠的 `30～40 秒` 约束。
-  - 自动包装技能双风格展示导出实测通过（`兰花油_技能高燃炸场版` 与 `光颜御肌精华露_技能测评种草版`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
+  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；[`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 收紧至 `1120` 行，`upgrade-02100.test.mjs` 收紧至 `1202` 行）。
+  - 最终编辑后全仓实测：全仓 `npx pnpm@9.15.9 test:fast` **365 文件（96.8s，packages/daocut 1991 pass / 0 fail）**、6 套导出浏览器回归 **6/6 通过**、`npx pnpm@9.15.9 typecheck`（3/3 工程通过）、`npx pnpm@9.15.9 build`（UI + 桌面 Shell 通过）、`check-arch --strict`（0 违规）；独立只读审查 **NO BLOCKING FINDINGS**。
+  - 步骤 03 `v14` 实测基线（`.tmp/v14-live-trial/`，`12.3` `羊毛保暖裤`，`deepseek-flash`）：老 `v13` 缓存零 API 复用（`plansCount: 31`、`apiCalls: 0`）；`v14 (medium)` 10 轮 `0` 报错，总思考 `-12.2%`、峰值 `-22.9%`（`59,664 -> 45,985`）、`33` 条方案覆盖 `16/34` 个开头；用户拍板保持 `medium` 档。
 - **审计与未验证项**：
-  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已在先前阶段验过 0 告警，本轮新增纯功能/测试文件未涉密钥）；
-  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**；
-  3. 自动包装双草稿与新版 `羊毛保暖裤` Top 1–3 成片尚待用户在剪映/播放器核对效果。
+  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已在先前阶段验过 0 告警）；
+  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前线上版本不兼容，待拍板放宽或升级**。
 - **下一步路线**：
-  - 用户审看新版 `羊毛保暖裤` Top 1–3 成片与剪映包装双草稿效果；按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 并挂接自动包装 UI 开关；全部审完待授权后统一推送。
+  - 发布 `0.2.108` 并修订 `11.29` `p-47 积雪草的淡纹舒缓精华液` NAS 共享缓存；后续新开专项对话优化剪映批量导出内核提速（`0.2.109`）。
 
 ## 最近阶段记录
+
+### 2026-12-09 导出弹窗精简（仅保留导出视频与剪映工程）
+
+- **精简与向后兼容（`51c11b2`）**：
+  - 清理 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx)（`1648L -> 1120L`，`-528` 行，纯 LF），仅保留 `video`（导出视频）与 `nle`（剪映/NLE 工程）出口，移除 8 个未用出口（社媒预设、透明通道、GIF、音频、字幕、图片、幻灯片、工程打包）及其状态、请求、估算与表单代码；同步收紧 [`scripts/arch-baseline.json`](../scripts/arch-baseline.json)。
+  - 保留 `storage-migration.ts` 首行副作用导入、`ExportCenterProps` 签名、`batchSession` 防污染、`StructureExportSelectionChangedError` 静默关窗与 `[data-export-reason]`；`loadSettings()` 自动将旧本地存储中的已移除 `dest` 回退至 `video`。
+- **实测与审查闭环**：`check-arch --strict`（0 违规）、`typecheck`（3/3）、`build`、6 套导出浏览器回归 **6/6 通过**、`test:fast`（**365 文件，96.8s，0 失败**）与只读独立审查（`NO BLOCKING FINDINGS`）。
 
 ### 2026-12-09 步骤 03 拼结构提示词瘦身升级（`v13 -> v14`）与 `medium`/`low` 实测对照
 
