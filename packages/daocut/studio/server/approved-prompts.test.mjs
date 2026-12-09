@@ -34,8 +34,11 @@ test('all three runtime prompts preserve the complete reviewed judgment requirem
   assert.equal(ai.aiStructurePrompt('ai-structure-plans-v6'), await curated('03-compose-structure-v6.txt'));
   assert.equal(ai.aiStructurePrompt('ai-structure-plans-v7'), await required('03-compose-structure-v7.txt'));
   assert.equal(ai.aiStructurePrompt('ai-structure-plans-v8'), await required('03-compose-structure-v8.txt'));
-  assert.equal(ai.AI_STRUCTURE_VERSION, 'ai-structure-plans-v13');
+  assert.equal(ai.AI_STRUCTURE_VERSION, 'ai-structure-plans-v14');
   assert.match(ai.aiStructurePrompt('ai-structure-plans-v12'), /只用units已有编号整条取用/);
+  assert.equal(ai.aiStructurePrompt('ai-structure-plans-v13'), (await readFile(new URL('./prompts/03-compose-structure-v13.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim());
+  assert.match(ai.aiStructurePrompt('ai-structure-plans-v13'), /包装裂了/);
+  assert.equal(ai.aiStructurePrompt('ai-structure-plans-v14'), ai.AI_STRUCTURE_PROMPT);
   assert.equal(text.PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, await required('02-analyze-speech-curated-v3.txt'));
   assert.notEqual(text.textStructureCachePrompt(text.TEXT_STRUCTURE_PROMPT), text.textStructureCachePrompt(text.PREVIOUS_TEXT_STRUCTURE_PROMPT));
 });
@@ -99,7 +102,10 @@ test('current rules prioritize sentence-sized complete material and price-compar
   const current = ai.createAiStructureRequest(input);
   assert.match(current.system, /每个指定开头累计最多3条/);
   assert.match(current.system, /黄金5段式/);
-  assert.match(current.system, /只用已有单元短编号整条取用/);
+  assert.match(current.system, /逻辑兑现/);
+  assert.match(current.system, /禁语义车轱辘复述/);
+  assert.match(current.system, /ai-structure-plans-v14/);
+  assert.doesNotMatch(current.system, /包装裂了|老款卖68|发两瓶|<= 48%|<= 75%/);
 });
 test('shared child ranges retain their locally mapped parent provenance', () => {
   const output = localize([{ candidateId: 'public', parentCandidateId: 'public', sourceId: 'remote', startMs: 10, endMs: 20 }], {

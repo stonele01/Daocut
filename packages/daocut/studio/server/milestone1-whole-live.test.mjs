@@ -212,7 +212,7 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
       }
       const priceEntry = entries.find(u => u.roles.includes('price'));
       return {
-        schema: 'ai-structure-plans-v13',
+        schema: 'ai-structure-plans-v14',
         prices: priceEntry ? [{ id: priceEntry.id, kind: 'current', evidence: [9] }] : [],
         plans: [entries.map(u => u.id)],
       };
@@ -255,7 +255,7 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
       }
       const priceUnit = entries.find(u => u.roles.includes('price'));
       return {
-        schema: 'ai-structure-plans-v13',
+        schema: 'ai-structure-plans-v14',
         prices: priceUnit ? [{ id: priceUnit.id, kind: 'current', evidence: [priceUnit.cue] }] : [],
         plans: [entries.map(u => u.id)],
       };

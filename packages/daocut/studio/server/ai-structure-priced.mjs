@@ -9,7 +9,7 @@ import { applyPostVisualPlanGate } from './plan-visual-gate.mjs';
 import { buildGlobalMaterialRotation, buildSiblingExclusionPool, computeCrossOpeningBodyOverlapLimit, CROSS_OPENING_MAX_BODY_OVERLAP_LONG, CROSS_OPENING_MAX_BODY_OVERLAP_SHORT, isRescuableAdvisoryPendingPrice, validateSiblingVariantExclusion, SIBLING_SUFFICIENT_CANDIDATES, SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL, SIBLING_MAX_POST_HOOK_OVERLAP_SHORT } from './structure-composition.mjs';
 import { classifyCoreTiers, hasNumericPriceDigit, isHostConfirmedSpeech, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation, isVisualTagRejected } from './speech-granularity.mjs';
 import { isPureRestoreOriginalPriceQuote } from './spoken-price.mjs';
-import { INLINE_TRANSCRIPT_VERSION, INLINE_TRANSCRIPT_PROMPT, encodeInlineStructureRequest, decodeInlineStructureValue, decodeInlinePriceAudit } from './ai-structure-inline.mjs';
+import { INLINE_TRANSCRIPT_V13_VERSION, INLINE_TRANSCRIPT_V13_PROMPT, INLINE_TRANSCRIPT_VERSION, INLINE_TRANSCRIPT_PROMPT, isInlineTranscriptVersion, encodeInlineStructureRequest, decodeInlineStructureValue, decodeInlinePriceAudit } from './ai-structure-inline.mjs';
 
 export const AI_STRUCTURE_PRICED_VERSION = 'ai-structure-plans-v8';
 export const AI_STRUCTURE_PRICED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v8.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
@@ -21,8 +21,8 @@ export const WHOLE_LIVE_VERSION = 'ai-structure-plans-v11';
 export const WHOLE_LIVE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v11.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
 export const EDITOR_GRADE_VERSION = 'ai-structure-plans-v12';
 export const EDITOR_GRADE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v12.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
-export { INLINE_TRANSCRIPT_VERSION, INLINE_TRANSCRIPT_PROMPT };
-export const isEditorGradeVersion = version => version === EDITOR_GRADE_VERSION || version === INLINE_TRANSCRIPT_VERSION;
+export { INLINE_TRANSCRIPT_V13_VERSION, INLINE_TRANSCRIPT_V13_PROMPT, INLINE_TRANSCRIPT_VERSION, INLINE_TRANSCRIPT_PROMPT, isInlineTranscriptVersion };
+export const isEditorGradeVersion = version => version === EDITOR_GRADE_VERSION || isInlineTranscriptVersion(version);
 export const isFlexibleVersion = version => version === FLEXIBLE_VERSION || version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION || isEditorGradeVersion(version);
 export function flexibleInput(input, version = FLEXIBLE_VERSION) {
   return {
@@ -34,7 +34,7 @@ export function flexibleInput(input, version = FLEXIBLE_VERSION) {
       wholeLiveRules: version === WHOLE_LIVE_VERSION || isEditorGradeVersion(version),
       optionalIntro: isEditorGradeVersion(version),
       editorGradeRules: isEditorGradeVersion(version),
-      inlineTranscript: version === INLINE_TRANSCRIPT_VERSION,
+      inlineTranscript: isInlineTranscriptVersion(version) ? version : false,
     },
   };
 }
@@ -80,7 +80,7 @@ export function canPromoteReferenceToCurrent(cand, decision, range, vt = null) {
 }
 
 function pricedVersion(engineInput) {
-  if (engineInput.inlineTranscript) return INLINE_TRANSCRIPT_VERSION;
+  if (engineInput.inlineTranscript) return typeof engineInput.inlineTranscript === 'string' ? engineInput.inlineTranscript : INLINE_TRANSCRIPT_VERSION;
   if (engineInput.editorGradeRules) return EDITOR_GRADE_VERSION;
   if (engineInput.wholeLiveRules) return WHOLE_LIVE_VERSION;
   if (engineInput.allowAdditionalCores) return MULTI_CORE_VERSION;
@@ -244,7 +244,7 @@ export function createAiPricedRequest(input, options = {}) {
     }
   }
   const request = input.engineInput.inlineTranscript
-    ? encodeInlineStructureRequest({ rules, units, transcript, variable, engineInput: input.engineInput })
+    ? encodeInlineStructureRequest({ rules, units, transcript, variable, engineInput: input.engineInput, version: pricedVersion(input.engineInput) })
     : { system: input.engineInput.editorGradeRules ? EDITOR_GRADE_PROMPT : input.engineInput.wholeLiveRules ? WHOLE_LIVE_PROMPT : input.engineInput.allowAdditionalCores ? MULTI_CORE_PROMPT : input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT, input: JSON.stringify({ rules, units, transcript, ...variable }) };
   if (Buffer.byteLength(request.system + request.input, 'utf8') > 128000) {
     const error = Object.assign(Error('完整话术及报价上下文超过本轮输入预算，未截断素材或发送请求'), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });

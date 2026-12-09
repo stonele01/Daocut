@@ -83,30 +83,35 @@ function richFixture() {
   };
 }
 
-test('v13 encodes single annotated timeline with short IDs while keeping v12 unchanged', () => {
+test('v14 encodes single annotated timeline with short IDs while keeping v13 and v12 distinct', () => {
   assert.equal(AI_STRUCTURE_VERSION, INLINE_TRANSCRIPT_VERSION);
-  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v13');
+  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v14');
   const input = richFixture();
 
-  const v13Req = createAiStructureRequest(input, {
+  const v14Req = createAiStructureRequest(input, {
     previous: [['cand-old-price', 'cand-core-trimmed', 'cand-new-price', 'cand-buy']],
   });
-  const v13Body = JSON.parse(v13Req.input);
+  const v14Body = JSON.parse(v14Req.input);
+  assert.equal(v14Req.system, aiStructurePrompt('ai-structure-plans-v14'));
+  assert.notEqual(v14Req.system, aiStructurePrompt('ai-structure-plans-v13'));
+  assert.equal(Object.hasOwn(v14Body, 'units'), false);
+  assert.equal(Object.hasOwn(v14Body, 'transcript'), false);
+  assert.equal(typeof v14Body.timeline, 'string');
+  assert.match(v14Body.timeline, /=== I0 ===/);
+  assert.match(v14Body.timeline, /=== I1 ===/);
+  assert.match(v14Body.timeline, /10\|原价一百二十九，今天破价只要五十九。/);
+  assert.match(v14Body.timeline, /<U0 10s @0 hook,price emo cmp pr=superseded\(10\)->U3 open=\{"followup":"交代现价与材质"\} cond=\{"规格":"单双"\} note=\["检查价格承接"\] c=10>/);
+  assert.match(v14Body.timeline, /<U1 10s @11 intro,core [PS] req=U0 vt=closeup,act,cu,wb\(explicit_whiteboard_price:39:39元两瓶\)> :: 头层牛皮防滑大底。/);
+  assert.match(v14Body.timeline, /<U2 10s @21 core [PS] excl=U0 c=12-13>/);
+  assert.match(v14Body.timeline, /<U3 10s @31 price,offer pr=current\(14\) c=14>/);
+  assert.doesNotMatch(v14Body.timeline, /<U4 [^>]*\bc=/);
+  assert.deepEqual(v14Body.openingIds, ['U0']);
+  assert.deepEqual(v14Body.previous, [['U0', 'U1', 'U3', 'U4']]);
+  assert.deepEqual(decodeInlineRequestMeta(input.engineInput, v14Body).openingIds, ['cand-old-price']);
+
+  const v13Req = createAiStructureRequest(input, { version: 'ai-structure-plans-v13' });
   assert.equal(v13Req.system, aiStructurePrompt('ai-structure-plans-v13'));
-  assert.equal(Object.hasOwn(v13Body, 'units'), false);
-  assert.equal(Object.hasOwn(v13Body, 'transcript'), false);
-  assert.equal(typeof v13Body.timeline, 'string');
-  assert.match(v13Body.timeline, /=== I0 ===/);
-  assert.match(v13Body.timeline, /=== I1 ===/);
-  assert.match(v13Body.timeline, /10\|原价一百二十九，今天破价只要五十九。/);
-  assert.match(v13Body.timeline, /<U0 10s @0 hook,price emo cmp pr=superseded\(10\)->U3 open=\{"followup":"交代现价与材质"\} cond=\{"规格":"单双"\} note=\["检查价格承接"\] c=10>/);
-  assert.match(v13Body.timeline, /<U1 10s @11 intro,core [PS] req=U0 vt=closeup,act,cu,wb\(explicit_whiteboard_price:39:39元两瓶\)> :: 头层牛皮防滑大底。/);
-  assert.match(v13Body.timeline, /<U2 10s @21 core [PS] excl=U0 c=12-13>/);
-  assert.match(v13Body.timeline, /<U3 10s @31 price,offer pr=current\(14\) c=14>/);
-  assert.doesNotMatch(v13Body.timeline, /<U4 [^>]*\bc=/);
-  assert.deepEqual(v13Body.openingIds, ['U0']);
-  assert.deepEqual(v13Body.previous, [['U0', 'U1', 'U3', 'U4']]);
-  assert.deepEqual(decodeInlineRequestMeta(input.engineInput, v13Body).openingIds, ['cand-old-price']);
+  assert.equal(JSON.parse(v13Req.input).timeline, v14Body.timeline);
 
   const v12Req = createAiStructureRequest(input, { version: 'ai-structure-plans-v12' });
   const v12Body = JSON.parse(v12Req.input);
@@ -123,10 +128,10 @@ test('alias map shifts prefix to avoid collision when candidate IDs match U\\d+'
   assert.equal(map.toReal('U0'), 'U0');
 });
 
-test('v13 response and cross-round priceAudits decode short IDs cleanly to canonical IDs', () => {
+test('v14 response and cross-round priceAudits decode short IDs cleanly to canonical IDs (and v13 stays strict)', () => {
   const input = richFixture();
   const res = validateAiStructureResponse(input, {
-    schema: 'ai-structure-plans-v13',
+    schema: 'ai-structure-plans-v14',
     prices: [
       { id: 'U0', kind: 'superseded', evidence: [10, 14], replacedBy: ['U3'] },
       { id: 'U3', kind: 'current', evidence: [14] },
@@ -139,13 +144,19 @@ test('v13 response and cross-round priceAudits decode short IDs cleanly to canon
     ]],
   });
   assert.equal(res.plans.length, 1);
-  assert.equal(res.plans[0].version, 'ai-structure-plans-v13');
+  assert.equal(res.plans[0].version, 'ai-structure-plans-v14');
   assert.deepEqual(res.sequences, [['cand-old-price', 'cand-core-trimmed', 'cand-new-price', 'cand-buy']]);
   assert.deepEqual(res.plans[0].clips.map(c => c.candidateId), ['cand-old-price', 'cand-core-trimmed', 'cand-new-price', 'cand-buy']);
   assert.deepEqual(res.plans[0].priceReview.map(p => p.id), ['cand-old-price', 'cand-new-price']);
+  const resV13 = validateAiStructureResponse(input, {
+    schema: 'ai-structure-plans-v13',
+    prices: [{ id: 'U0', kind: 'superseded', evidence: [10, 14], replacedBy: ['U3'] }, { id: 'U3', kind: 'current', evidence: [14] }],
+    plans: [['U0', 'U1', 'U3', 'U4']],
+  });
+  assert.equal(resV13.plans[0].version, 'ai-structure-plans-v13');
 });
 
-test('createAiStructurePlans executes v13 retry feedback and reuses saved v12 local task with 0 calls', async t => {
+test('createAiStructurePlans executes v14 retry feedback and reuses saved v12 & v13 local tasks with 0 calls', async t => {
   await mkdir(base, { recursive: true });
   const root = await mkdtemp(join(base, 'case-'));
   t.after(async () => { assert.ok(resolve(root).startsWith(base + sep)); await rm(root, { recursive: true, force: true }); });
@@ -158,7 +169,7 @@ test('createAiStructurePlans executes v13 retry feedback and reuses saved v12 lo
       const body = JSON.parse(req.input);
       requests.push(body);
       return {
-        schema: 'ai-structure-plans-v13',
+        schema: 'ai-structure-plans-v14',
         prices: requests.length === 1
           ? [{ id: 'U3', kind: 'current', evidence: [14] }]
           : [{ id: 'U0', kind: 'superseded', evidence: [10, 14], replacedBy: ['U3'] }, { id: 'U3', kind: 'current', evidence: [14] }],
@@ -178,7 +189,7 @@ test('createAiStructurePlans executes v13 retry feedback and reuses saved v12 lo
   assert.deepEqual(requests[1].feedback.at(-1).missingIds, ['U0']);
   const done = await service.status(root, input.scope);
   assert.equal(done.status, 'complete');
-  assert.equal(done.version, 'ai-structure-plans-v13');
+  assert.equal(done.version, 'ai-structure-plans-v14');
   assert.deepEqual(done.plans[0].clips.map(c => c.candidateId), ['cand-old-price', 'cand-core-trimmed', 'cand-new-price', 'cand-buy']);
 
   // Seed a v12 result in another clean dir and confirm zero-call reuse
@@ -212,8 +223,37 @@ test('createAiStructurePlans executes v13 retry feedback and reuses saved v12 lo
   const reused = await readerV13.status(rootV12, input.scope);
   assert.equal(reused.status, 'complete');
   assert.equal(reused.version, 'ai-structure-plans-v12');
-  assert.equal(reused.currentRulesVersion, 'ai-structure-plans-v13');
+  assert.equal(reused.currentRulesVersion, 'ai-structure-plans-v14');
   assert.equal(reused.plans.length, 1);
+
+  // Saved v13 task also reuses with 0 calls and preserves exact v13 version under default v14 reader
+  const rootV13 = await mkdtemp(join(base, 'v13-'));
+  t.after(() => rm(rootV13, { recursive: true, force: true }));
+  const v13Input = flexibleInput(input, 'ai-structure-plans-v13');
+  const v13Key = sharedHash({
+    kind: 'ai-structure-plans-v13',
+    prompt: aiStructurePrompt('ai-structure-plans-v13'),
+    analysis: v13Input.analysisVersion,
+    semantic: v13Input.semanticVersion,
+    input: inspectAiPricedInput(v13Input.engineInput).inputHash,
+    visibility: v13Input.visibility,
+  });
+  const v13Req = createAiStructureRequest(v13Input, { version: 'ai-structure-plans-v13' });
+  const v13Value = {
+    schema: 'ai-structure-plans-v13',
+    prices: [{ id: 'U0', kind: 'superseded', evidence: [10, 14], replacedBy: ['U3'] }, { id: 'U3', kind: 'current', evidence: [14] }],
+    plans: [['U0', 'U1', 'U3', 'U4']],
+  };
+  await mkdir(join(rootV13, '.film/ai-structure-plans'), { recursive: true });
+  await writeFile(join(rootV13, '.film/ai-structure-plans', `${v13Key}.json`), JSON.stringify({
+    key: v13Key, version: 'ai-structure-plans-v13', sourceId: input.source.id,
+    rounds: [{ status: 'complete', submitted: true, request: v13Req, response: v13Value, result: validateAiStructureResponse(v13Input, v13Value) }],
+  }));
+  const reusedV13 = await readerV13.status(rootV13, input.scope);
+  assert.equal(reusedV13.status, 'complete');
+  assert.equal(reusedV13.version, 'ai-structure-plans-v13');
+  assert.equal(reusedV13.currentRulesVersion, 'ai-structure-plans-v14');
+  assert.equal(reusedV13.plans.length, 1);
 });
 
 test('scoped-live-cache validates and adopts both saved v12 and new v13 snapshots', async t => {
@@ -261,7 +301,7 @@ test('scoped-live-cache validates and adopts both saved v12 and new v13 snapshot
   const defaultOpen = await readerSvc.status(destRoot, cacheScope);
   assert.equal(defaultOpen.status, 'complete');
   assert.equal(defaultOpen.version, 'ai-structure-plans-v12');
-  assert.equal(defaultOpen.currentRulesVersion, 'ai-structure-plans-v13');
+  assert.equal(defaultOpen.currentRulesVersion, 'ai-structure-plans-v14');
   assert.deepEqual(defaultOpen.savedVersions, [{ version: 'ai-structure-plans-v12', taskKey: defaultOpen.taskKey }]);
   assert.equal(defaultOpen.plans[0].id, adopted.plans[0].id);
   const explicitReopen = await readerSvc.status(destRoot, { ...cacheScope, rulesVersion: defaultOpen.version, taskKey: defaultOpen.taskKey });
@@ -333,7 +373,7 @@ test('codex regressions: exhaustive alias prefix, ms precision, grouped plans, f
   sharedInp.engineInput.semanticReview = { version: 1, entries: richFixture().engineInput.candidates.map(c => ({ ...c.details.composition, excludes: [], candidateId: c.id })) };
   const shReq = createAiStructureRequest(sharedInp);
   const shReply = { schema: 'ai-structure-plans-v13', prices: [{ id: 'U0', kind: 'superseded', evidence: [10, 14], replacedBy: ['U3'] }, { id: 'U3', kind: 'current', evidence: [14] }], plans: [['U0', 'U1', 'U2', 'U3', 'U4']] };
-  const shResult = validateAiStructureResponse(sharedInp, shReply);
+  const shResult = validateAiStructureResponse(sharedInp, shReply, { expectedVersion: 'ai-structure-plans-v13' });
   const shKey = 'c'.repeat(64);
   const round = { status: 'complete', descriptor: { taskKey: 't-shared' }, request: shReq, response: shReply, result: shResult };
   await writeFile(join(remote, 'reviewed-structures', `${shKey}.json`), JSON.stringify({
@@ -374,7 +414,7 @@ test('codex regressions: exhaustive alias prefix, ms precision, grouped plans, f
       const body = JSON.parse(args.input);
       calls.push(body);
       return {
-        schema: 'ai-structure-plans-v13',
+        schema: 'ai-structure-plans-v14',
         prices: [
           { id: 'U0', kind: 'superseded', evidence: [10, 14], replacedBy: ['U3'] },
           { id: 'U3', kind: 'current', evidence: [calls.length === 1 ? 15 : 14] },

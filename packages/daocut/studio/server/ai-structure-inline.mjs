@@ -1,9 +1,15 @@
-/** Single inline-tagged chronological transcript format and deterministic short-ID codec (v13). */
+/** Single inline-tagged chronological transcript format and deterministic short-ID codec (v13/v14). */
 import { readFile } from 'node:fs/promises';
 import { normalizeVariantPlans } from './ai-structure-variants.mjs';
 
-export const INLINE_TRANSCRIPT_VERSION = 'ai-structure-plans-v13';
-export const INLINE_TRANSCRIPT_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v13.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
+export const INLINE_TRANSCRIPT_V13_VERSION = 'ai-structure-plans-v13';
+export const INLINE_TRANSCRIPT_V13_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v13.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
+export const INLINE_TRANSCRIPT_V14_VERSION = 'ai-structure-plans-v14';
+export const INLINE_TRANSCRIPT_V14_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v14.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
+export const INLINE_TRANSCRIPT_VERSION = INLINE_TRANSCRIPT_V14_VERSION;
+export const INLINE_TRANSCRIPT_PROMPT = INLINE_TRANSCRIPT_V14_PROMPT;
+export const isInlineTranscriptVersion = version => version === INLINE_TRANSCRIPT_V14_VERSION || version === INLINE_TRANSCRIPT_V13_VERSION;
+export const inlineTranscriptPrompt = version => (version === INLINE_TRANSCRIPT_V13_VERSION ? INLINE_TRANSCRIPT_V13_PROMPT : INLINE_TRANSCRIPT_V14_PROMPT);
 
 const ALIAS_PREFIXES = ['U', 'X', 'K', 'U_', 'X_'];
 const ALIAS_RE_BY_PREFIX = prefix => new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}\\d+$`, 'u');
@@ -160,8 +166,8 @@ function transformVariableFields(variable, mapFn, idMap) {
   return out;
 }
 
-/** Encode Step 03 v13 request using a single inline-tagged chronological transcript and short unit IDs. */
-export function encodeInlineStructureRequest({ rules, units, transcript, variable, engineInput }) {
+/** Encode Step 03 v13/v14 request using a single inline-tagged chronological transcript and short unit IDs. */
+export function encodeInlineStructureRequest({ rules, units, transcript, variable, engineInput, version = INLINE_TRANSCRIPT_VERSION }) {
   const map = buildInlineUnitAliasMap(engineInput?.candidates ?? units);
   const byFirstCue = new Map();
   const intervalLabels = new Map();
@@ -206,7 +212,7 @@ export function encodeInlineStructureRequest({ rules, units, transcript, variabl
   }
   const remappedVariable = transformVariableFields(variable, map.toAlias, map.realToAlias);
   return {
-    system: INLINE_TRANSCRIPT_PROMPT,
+    system: inlineTranscriptPrompt(version),
     input: JSON.stringify({ rules, timeline: lines.join('\n'), ...remappedVariable }),
   };
 }
