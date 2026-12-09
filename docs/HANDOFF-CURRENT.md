@@ -6,19 +6,30 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序，以及本次 **步骤 03 单份带标记原文与短 ID 编解码（`ai-structure-plans-v13`）**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序、步骤 03 `v13` 单份带标记原文与短 ID 编解码（`6fe27d3` / `c3c15f4`），以及本轮 **步骤 02/03 源头加固（口癖碎片守卫、`02` 旧版 `v7` 提示词冻结与杂句拦截、`v13` 报价单元 `c=` 标注与 `AI_PRICE_SELF_EVIDENCE` 精准纠偏重试）**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
 - **架构门禁与测试状态**：
-  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；收紧基线：`ai-structure-plans.mjs: 1087`、`ai-structure-priced.mjs: 876`、`product-final-price.mjs: 569`、`upgrade-02100.test.mjs: 1203`、`production-0286-fixes.test.mjs: 948`、`text-structure.mjs: 1223`、`StructureWorkspace.tsx: 839`）。`npx pnpm@9.15.9 audit:public --no-secrets`（1325 文件 0 告警）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）；`npx pnpm@9.15.9 build` 通过。
-  - 定向核心服务端单测、`7/7` 浏览器套件与全仓快测 `npx pnpm@9.15.9 test:fast` 实测 **364 个文件全部通过（109.2s，0 失败）**；`12.3` 26 份真实历史请求 `519,099 -> 312,072` 字节（省 **39.88%**）；只读 Codex CLI 独立审查（10 项）已全部闭环。
+  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；收紧基线：`speech-granularity.mjs: 2287`、`ai-structure-priced.mjs: 863`、`text-structure.mjs: 1221`、`ai-structure-plans.mjs: 1087`、`product-final-price.mjs: 569`、`upgrade-0294.test.mjs: 3086`、`upgrade-02100.test.mjs: 1203`、`production-0286-fixes.test.mjs: 948`、`StructureWorkspace.tsx: 839`）；新增 [`speech-fragment-guard.mjs`](../packages/daocut/studio/server/speech-fragment-guard.mjs)（`53L`）与 [`speech-fragment-guard.test.mjs`](../packages/daocut/studio/server/speech-fragment-guard.test.mjs)（`213L`）。
+  - 最新改动后实测：8 套核心与回归单测 **94/94 全部通过**（`speech-fragment-guard`、`ai-structure-inline`、`ai-structure-priced`、`approved-prompts`、`upgrade-0294`、`upgrade-02105`、`rescue-0299`、`text-structure`）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）；`npx pnpm@9.15.9 build` 通过；只读独立 diff 审查 `NO BLOCKING FINDINGS`。（先前在 `6fe27d3` 提交阶段另已通过 `test:fast` 364/364、`7/7` 浏览器套件与 `audit:public --no-secrets`。）
+  - 隔离在线真实复验（`12.3` `羊毛保暖裤`，`deepseek-flash`）：步骤 02 候选 `151 -> 119`（「裤子的外」「你可以，哎呀」「让我吃点雪糕…大姨妈…拼手速」全部清零，合法「里面，这裤子的里面」正常保留）；步骤 03 `v13` **10/10 轮零报错完跑**（此前第 6 轮报错卡停），覆盖 **34/34 个开头**、产出 **31 条成片方案**（此前 19 条 / 12 个开头）。
   - 自动包装技能双风格展示导出实测通过（`兰花油_技能高燃炸场版` 与 `光颜御肌精华露_技能测评种草版`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
 - **审计与未验证项**：
   1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
   2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**；
-  3. 自动包装双草稿尚待用户在剪映打开核对听感与花字/卡片效果；`ai-structure-plans-v13` 已完成离线实测与 0 API 复用验证，尚未跑真机在线 DeepSeek API 端到端压测。
+  3. 自动包装双草稿尚待用户在剪映打开核对听感与花字/卡片效果；本轮加固后仅跑了 8 套定向服务端核心单测，尚未复跑全仓 `pnpm test:fast` 与 D 盘余量预警（此前剩 ~180 KB，临时清理 aborted `render-work` 与 `test-fast` 释放 ~589 MB）。
 - **下一步路线**：
-  - 用户剪映验片后按实测反馈微调参数，按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 先拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 再挂「自动包装」UI 预设开关，并择机在测试品上实跑 `v13` 在线拼结构对比成片质量。
+  - 用户审看新版 `羊毛保暖裤` Top 1–3 成片与剪映包装双草稿效果；按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 并挂接自动包装 UI 开关；择机补跑一次全仓 `pnpm test:fast` 并清理过期 `.tmp/` 释放 D 盘空间后统一推送。
 
 ## 最近阶段记录
+
+### 2026-12-09 步骤 02/03 源头加固与 `羊毛保暖裤` 真机复验
+
+- **三大根因按真实出错环节精准收口**：
+  1. **步骤 02 口癖切分碎片守卫**：新增 [`speech-fragment-guard.mjs`](../packages/daocut/studio/server/speech-fragment-guard.mjs)（`isAbortedSplitFragment`）并接入 [`speech-granularity.mjs`](../packages/daocut/studio/server/speech-granularity.mjs)（`2287L`，抽共 `formatGroupText` 并按 `origIndices` 对称维护 `hasDroppedBefore` / `hasDroppedAfter` 前后气口补偿与逗号清理），过滤 `split-and-excised` 切出的 0.7–0.9 秒废碎片（如 `"裤子的外"`、`"你可以，哎呀"`），同时放行价/促单/规格补丁/动作演示与长句（如 `"加羊毛的"`、`"发两瓶"`、`"看版型"`、`"直接拍"`）。
+  2. **步骤 02 提示词冻结与杂句规则升级**：冻结 `0.2.100`–`v0.2.107` 提示词至 [`02-analyze-speech-curated-v7.txt`](../packages/daocut/studio/server/prompts/02-analyze-speech-curated-v7.txt) 并在 [`approved-prompts.mjs`](../packages/daocut/studio/server/approved-prompts.mjs)、[`text-structure.mjs`](../packages/daocut/studio/server/text-structure.mjs)（`1221L`）与 [`live-analysis.mjs`](../packages/daocut/studio/server/live-analysis.mjs)（`1032L`）注册 `PREVIOUS_V7_*`，确保老缓存零重跑 `stale: false`；在现网 [`02-analyze-speech-curated.txt`](../packages/daocut/studio/server/prompts/02-analyze-speech-curated.txt#L25) 明确禁标「大段回复弹幕私事/生活闲聊 + 末尾顺嘴带催单」的混杂句。
+  3. **步骤 03 `v13` 报价单元定位与精准重试**：[`ai-structure-inline.mjs`](../packages/daocut/studio/server/ai-structure-inline.mjs) 过滤超出 `cueIdSet` 的旧局部 `pr` 编号，并对单行报价单元显式保留 `c=<cue>`（同步写入 [`03-compose-structure-v13.txt`](../packages/daocut/studio/server/prompts/03-compose-structure-v13.txt#L6)）；[`ai-structure-priced.mjs`](../packages/daocut/studio/server/ai-structure-priced.mjs)（`863L`）与 [`ai-structure-plans.mjs`](../packages/daocut/studio/server/ai-structure-plans.mjs) 将缺自身依据改为聚合抛出 `AI_PRICE_SELF_EVIDENCE` `retryFeedback`，保持不自动付费重发前提下支持点重试精准纠偏。
+- **本阶段实测结果（`.tmp/` 隔离目录，未触碰 `D:\OpenFilm\` 或公司库）**：
+  - 8 套核心与回归套件 **94/94 通过**（含新增 [`speech-fragment-guard.test.mjs`](../packages/daocut/studio/server/speech-fragment-guard.test.mjs)、[`ai-structure-inline.test.mjs`](../packages/daocut/studio/server/ai-structure-inline.test.mjs) 扩展、[`ai-structure-priced.test.mjs`](../packages/daocut/studio/server/ai-structure-priced.test.mjs)、[`approved-prompts.test.mjs`](../packages/daocut/studio/server/approved-prompts.test.mjs) 及 [`upgrade-0294.test.mjs`](../packages/daocut/studio/server/upgrade-0294.test.mjs) 补齐显式 `v12`/`v13` 版本断言）、`check-arch --strict` **0 违规**、`typecheck` **3/3 通过**、`build` 通过、只读 `research` diff 审查 **NO BLOCKING FINDINGS**。
+  - `12.3` `羊毛保暖裤` 真机重跑对比：步骤 02 `151 -> 119` 候选（`244.0s`），3 类问题碎片与闲聊 `0` 命中；步骤 03 `v13` **10/10 轮（`1555.0s`）全量成功、0 批报错**，覆盖 **34/34 个开头**、有效成片方案 **`19 -> 31` 条**（round-0 同输入请求体积 `49,714 -> 28,618` 字节，省 **42.4%**）。
 
 ### 2026-12-09 步骤 03 单份带标记原文与短 ID 编解码（`ai-structure-plans-v13`）
 
