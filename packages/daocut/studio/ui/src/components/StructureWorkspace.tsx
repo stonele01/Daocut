@@ -11,6 +11,8 @@ import { ProjectView } from './ProjectView';
 import { VirtualList } from './VirtualList';
 import { StructureExportBatches } from './StructureExportBatches';
 import { selectedStructurePlanIds, toggleStructurePlan, StructureExportSelectionChangedError, type StructureBatchExportSelection, type StructureBatchExportOptions } from '@/lib/structure-export-selection';
+import { nextExpandedOpenings, readStructurePlanSortMode, writeStructurePlanSortMode, rankStructureOpeningGroups, type StructurePlanSortMode } from '@/lib/structure-plan-rank';
+import { StructurePlanToolbar } from './StructurePlanToolbar';
 
 export interface StructureEditorBridge {
   ownerId: string; scope: StructureScope | null; rightWidth: number; preview: StructurePlan | null; previewFolder: string;
@@ -96,6 +98,8 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
   const [error, setError] = React.useState(''), [working, setWorking] = React.useState(false), [switching, setSwitching] = React.useState(false);
   const [plansOpen, setPlansOpen] = React.useState(true);
   const [openingTypeFilter, setOpeningTypeFilter] = React.useState('');
+  const [sortMode, setSortMode] = React.useState<StructurePlanSortMode>(() => readStructurePlanSortMode());
+  const changeSortMode = React.useCallback((next: StructurePlanSortMode) => { setSortMode(next); writeStructurePlanSortMode(next); }, []);
   const [expandedOpenings, setExpandedOpenings] = React.useState<Set<string>>(() => new Set());
   const [selectedPlans, setSelectedPlans] = React.useState<Set<string>>(() => new Set());
   const [batchRevision, setBatchRevision] = React.useState(0);
@@ -406,9 +410,16 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
     }
     finally { switchLock.current = false; setSwitching(false); }
   };
-  const groups = React.useMemo(() => groupStructurePlansByOpening(plans?.plans ?? []), [plans?.plans]);
-  React.useEffect(() => { setExpandedOpenings(new Set(groups[0] ? [groups[0].key] : [])); }, [plans?.taskKey, groups[0]?.key]);
-  const openingTypes = [...new Set(groups.map(group => structurePlanCard(group.plans[0]!).openingType))];
+  const rawGroups = React.useMemo(() => groupStructurePlansByOpening(plans?.plans ?? []), [plans?.plans]);
+  const { groups, rankByPlanId } = React.useMemo(() => rankStructureOpeningGroups(rawGroups, plans, sortMode), [rawGroups, plans, sortMode]);
+  const expandedScopeRef = React.useRef('');
+  React.useEffect(() => {
+    const key = `${scopeKey(scope)}:${plans?.taskKey ?? ''}:${plans?.version ?? ''}`;
+    const reset = expandedScopeRef.current !== key;
+    expandedScopeRef.current = key;
+    setExpandedOpenings(prev => nextExpandedOpenings(prev, groups, reset));
+  }, [scope, plans?.taskKey, plans?.version, groups]);
+  const openingTypeCounts = React.useMemo(() => { const counts = new Map<string, number>(); for (const group of groups) { const type = structurePlanCard(group.plans[0]!).openingType; counts.set(type, (counts.get(type) ?? 0) + 1); } return [...counts.entries()].map(([type, count]) => ({ type, count })); }, [groups]);
   const shownGroups = openingTypeFilter ? groups.filter(group => structurePlanCard(group.plans[0]!).openingType === openingTypeFilter) : groups;
   const localPlans = plans?.context?.visibility === 'local';
   const planTitle = localPlans ? '本机方案' : '公共方案';
@@ -700,20 +711,8 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
         </>}
         {error && <p role="alert" className="text-[var(--warn)]">{error}</p>}
         {(error || ['failed', 'unavailable', 'publish-pending'].includes(plans?.status ?? '')) && <button className={button} onClick={() => requestFeedback([error || '结构方案未完成', ...(plans?.issues ?? []).map(issue => issue.message)].join('\n'), 'structure')}>反馈问题</button>}
-        {scope && (() => {
-          const speedHint = plans?.plans.length && plans.plans.every(plan => plan.speed === 1) ? '原速 · 保留完整表达' : '1.3 倍速 · 30～40 秒';
-          return <div className="flex min-w-0 items-center justify-between gap-2 text-[11px] leading-4 text-[var(--text-muted)]">
-            <span className="min-w-0 flex-1 truncate" title={speedHint}>{speedHint}</span>
-            <button type="button" className={`${button} shrink-0 whitespace-nowrap`} disabled={working} onClick={() => void refreshPlans(scope)}>刷新读取</button>
-          </div>;
-        })()}
-        {openingTypes.length > 1 && <select aria-label="按开头类型筛选" className="w-full rounded bg-[var(--surface)] p-1 transition" value={openingTypeFilter} onChange={event => setOpeningTypeFilter(event.target.value)}><option value="">全部开头 · {groups.length} 组</option>{openingTypes.map(type => <option key={type} value={type}>{type} · {groups.filter(group => structurePlanCard(group.plans[0]!).openingType === type).length} 组</option>)}</select>}
       </div>
-      {!!plans?.plans.length && <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 py-2 text-[11px]">
-        <button className={button} disabled={switching || !autoSelectPlans.length} onClick={() => setSelectedPlans(new Set(autoSelectPlans.map(plan => plan.id)))}>全选全部方案</button>
-        {openingTypeFilter && <button className={button} disabled={switching || !autoSelectShown.length} onClick={() => setSelectedPlans(previous => new Set([...previous, ...autoSelectShown.map(plan => plan.id)]))}>全选筛选结果</button>}
-        <button className={button} disabled={switching || !selectedIds.length} onClick={() => setSelectedPlans(new Set())}>清空选择</button>
-      </div>}
+      <StructurePlanToolbar buttonClass={button} hasScope={!!scope} working={working} switching={switching} sortMode={sortMode} speedHint={plans?.plans.length && plans.plans.every(plan => plan.speed === 1) ? '原速 · 保留完整表达' : '1.3 倍速 · 30～40 秒'} totalGroups={groups.length} totalPlans={plans?.plans.length ?? 0} openingTypeFilter={openingTypeFilter} openingTypeCounts={openingTypeCounts} canSelectAll={!!autoSelectPlans.length} canSelectFiltered={!!autoSelectShown.length} hasSelection={!!selectedIds.length} onRefresh={() => scope && void refreshPlans(scope)} onOpeningTypeFilter={setOpeningTypeFilter} onSortMode={changeSortMode} onSelectAll={() => setSelectedPlans(new Set(autoSelectPlans.map(plan => plan.id)))} onSelectFiltered={() => setSelectedPlans(previous => new Set([...previous, ...autoSelectShown.map(plan => plan.id)]))} onClearSelection={() => setSelectedPlans(new Set())} />
       <div ref={listContainer} className="min-h-0 flex-1 overflow-hidden px-3 pb-3">
         <VirtualList label="结构方案列表" items={rows} itemKey={row => row.key} estimateHeight={row => row.kind === 'opening' ? 62 : 190} gap={8} maxHeight={listHeight} renderItem={row => {
           if (row.kind === 'opening') {
@@ -730,7 +729,7 @@ export function StructureWorkspace({ projectId, onProject, onLeave }: { projectI
           return <article data-structure-plan={plan.id} className={`ml-3 flex min-h-[176px] flex-col rounded-lg border p-2.5 transition-all duration-200 animate-in fade-in slide-in-from-top-1 ${selected ? 'border-[var(--accent)]' : 'border-[var(--border)] hover:border-[var(--text-dim)]'}`} style={{ background: selected ? 'color-mix(in srgb, var(--accent) 12%, var(--dock-pane))' : 'var(--surface)' }}>
             <label className="mb-2 flex cursor-pointer items-center gap-2 text-[11px]">
               <input type="checkbox" aria-label={`选择方案 ${number} 导出`} checked={selectedIds.includes(plan.id)} disabled={switching || !isSavedStructurePlanUsable(plans, plan.id)} onChange={() => setSelectedPlans(previous => toggleStructurePlan(previous, plan.id))} className="h-3.5 w-3.5 accent-[var(--accent)] transition" />
-              <span className="flex-1">方案 {String(number).padStart(3, '0')}</span><span className="font-semibold tabular-nums">{card.durationLabel}</span>
+              <span className="flex-1">方案 {String(number).padStart(3, '0')}</span>{sortMode === 'recommended' && rankByPlanId.get(plan.id)?.tier === 'top' && <span data-plan-rank="top" title={rankByPlanId.get(plan.id)!.highlights.join(' · ') || '综合评分靠前'} className="rounded bg-[var(--accent)]/15 px-1 py-0.5 text-[9.5px] font-medium text-[var(--accent)]">推荐</span>}<span className="font-semibold tabular-nums">{card.durationLabel}</span>
             </label>
             {exported && <div className="mb-1.5 flex max-w-full flex-wrap items-center gap-1.5">
               <div data-plan-exported="true" title={exportTitle} className="inline-flex min-w-0 max-w-full items-center gap-1 rounded bg-[var(--accent)]/12 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">

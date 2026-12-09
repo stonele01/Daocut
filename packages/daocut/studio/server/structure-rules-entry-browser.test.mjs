@@ -146,6 +146,12 @@ test('completed plans have no experiment controls; reopening or clicking compose
   await panel.getByRole('checkbox',{name:'选择方案 2 导出',exact:true}).check();
   await panel.getByText('已选 2 条',{exact:true}).waitFor();
   await panel.getByRole('combobox',{name:'按开头类型筛选'}).selectOption('');
+  await panel.getByRole('button',{name:'默认顺序',exact:true}).click();
+  assert.equal(await first.getAttribute('aria-expanded'),'true');
+  assert.equal(await panel.locator('[data-opening-group="opening-1"]').getAttribute('aria-expanded'),'true');
+  await panel.getByRole('button',{name:'好片优先',exact:true}).click();
+  assert.equal(await first.getAttribute('aria-expanded'),'true');
+  assert.equal(await panel.locator('[data-opening-group="opening-1"]').getAttribute('aria-expanded'),'true');
   await panel.getByRole('button',{name:'全选全部方案',exact:true}).click();
   await panel.getByText('已选 70 条',{exact:true}).waitFor();
   await panel.getByRole('button',{name:'清空选择',exact:true}).click();
