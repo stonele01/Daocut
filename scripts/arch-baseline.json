@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T03:35:09.128Z",
+  "generatedAt": "2026-12-09T03:48:09.378Z",
   "limits": {
     "source": 400,
     "test": 800
@@ -39,7 +39,7 @@
     "packages/daocut/studio/server/audio-speaker-anchor.mjs": 493,
     "packages/daocut/studio/server/captions.mjs": 481,
     "packages/daocut/studio/server/closure.mjs": 407,
-    "packages/daocut/studio/server/exports.mjs": 2129,
+    "packages/daocut/studio/server/exports.mjs": 2126,
     "packages/daocut/studio/server/exports.test.mjs": 1480,
     "packages/daocut/studio/server/fetch-repo.mjs": 405,
     "packages/daocut/studio/server/files.mjs": 666,
@@ -68,7 +68,7 @@
     "packages/daocut/studio/server/shared-media.mjs": 423,
     "packages/daocut/studio/server/speech-granularity.mjs": 2289,
     "packages/daocut/studio/server/stage.js": 1644,
-    "packages/daocut/studio/server/structure-batch-exports.mjs": 420,
+    "packages/daocut/studio/server/structure-batch-exports.mjs": 418,
     "packages/daocut/studio/server/structure-composition.mjs": 950,
     "packages/daocut/studio/server/structure-export-media.mjs": 417,
     "packages/daocut/studio/server/structure-plans.mjs": 1071,

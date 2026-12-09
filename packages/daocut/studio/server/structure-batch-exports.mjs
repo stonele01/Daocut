@@ -1,5 +1,4 @@
 /** Selected structure plans become immutable export snapshots; only one is handed to the existing queue at a time. */
-import { createHash } from 'node:crypto';
 import { isSavedStructurePlanUsable } from './structure-plan-availability.mjs';
 import { mkdir, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -9,18 +8,12 @@ import { exportDirectory, exportBaseName } from './exports.mjs';
 import { captureCombinedExport, materializeCombinedExport } from './structure-export-combined.mjs';
 import { createLimiter } from './structure-export-media.mjs';
 import { recordPlanExports } from './structure-export-history.mjs';
-import { completionReceipts, draftsFolderOf, pending, terminal, totals, view, within } from './structure-batch-receipts.mjs';
+import { batchHash as hash, completionReceipts, draftsFolderOf, pending, readBatchJson as readJson, storageFolderOf, terminal, totals, validBatchId as validId, view, within } from './structure-batch-receipts.mjs';
+import { isValidPackagingOption } from './packaging/index.mjs';
 
-const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const validId = id => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id);
 const pause = ms => new Promise(done => setTimeout(done, ms));
 const captureDefault = async (...args) => (await import('./structure-export-snapshot.mjs')).captureStructureExport(...args);
 const materializeDefault = async (...args) => (await import('./structure-export-snapshot.mjs')).materializeStructureExport(...args);
-const readJson = async path => {
-  try { return JSON.parse(await readFile(path, 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return null; throw new HttpError(409, '批量导出记录无法读取，原记录已保留'); }
-};
-const storageFolderOf = (root, id, destination) => destination === 'jianying' ? join(root, '.daocut-structure-batches', id) : join(root, `结构视频-${id}`);
 
 export function createStructureBatchExports({
   plans,
@@ -227,6 +220,7 @@ export function createStructureBatchExports({
         const exportName = item.exportName ?? `${project.name} ${item.label}`;
         const job = exports.startSnapshot({ id: project.id, name: exportName, path: prepared?.exportRoot ?? item.snapshot.root },
           { kind: 'nle', format: 'jianying', media: 'link', ...(item.exportName ? { name: exportName } : {}), subtitles: true, fps: item.snapshot.fps ?? 30, folder: draftsFolderOf(batch),
+            ...(batch.packaging ? { packaging: batch.packaging } : {}),
             ...(prepared?.cues ? { cues: prepared.cues } : {}), receipt: { batchId: batch.id, itemId: item.id, revision: item.revision } });
         item.jobId = job.id;
         await persist(project, batch);
@@ -293,6 +287,8 @@ export function createStructureBatchExports({
     let chosenFolder;
     try { if (request.folder !== undefined && request.folder !== null && request.folder !== '') chosenFolder = exportDirectory(request.folder); }
     catch (error) { return Promise.reject(new HttpError(400, error.message)); }
+    if (!isValidPackagingOption(request.packaging)) return Promise.reject(new HttpError(400, '自动包装参数无效'));
+    const packaging = request.packaging ? request.packaging : undefined;
     const chosenName = request.name?.trim() || undefined;
     const id = hash([project.id, request.requestId]).slice(0, 24), key = keyOf(project, id);
     const scope = Object.fromEntries(['sourceId', 'productId', 'intervalId', 'startMs', 'endMs'].filter(k => request[k] !== undefined).map(k => [k, request[k]]));
@@ -300,6 +296,7 @@ export function createStructureBatchExports({
     const inputs = [scope, request.taskKey, [...request.planIds].sort()];
     if (chosenName || chosenFolder || destination === 'jianying') inputs.push({ name: chosenName, folder: chosenFolder, ...(destination === 'jianying' ? { destination } : {}) });
     if (mode === 'combined') inputs.push({ mode });
+    if (packaging) inputs.push({ packaging });
     const inputHash = hash(inputs);
     if (creating.has(key)) return creating.get(key).then(batch => {
       if (cached.get(key).inputHash !== inputHash) throw new HttpError(409, '同一次导出请求不能更换方案、名称或目录');
@@ -325,6 +322,7 @@ export function createStructureBatchExports({
       const name = chosenName ?? project.name;
       const exporter = await resolveExporter(request.exporterName, request.exporterAccount);
       const batch = { version: 1, id, projectId: project.id, requestId: request.requestId, inputHash, taskKey: request.taskKey, name, exporter, teamKey: await historyBinding(project.path, selected[0]?.plan.clips?.[0]?.assetPath),
+        ...(packaging ? { packaging } : {}),
         createdAt: new Date().toISOString(), outputBase, folder, destination, mode, planCount: selected.length, draftsFolder: destination === 'jianying' ? outputBase : folder, cancelRequested: false,
         items: mode === 'combined' ? [{ id: '000', planId: selected.map(({ plan }) => plan.id).join(','), planIds: selected.map(({ plan }) => plan.id), label: `合并 ${selected.length} 条方案`,
           exportName: exportBaseName(name), status: 'preparing', progress: 0, outputs: [], retryable: false }] : selected.map(({ plan, ordinal }) => {
@@ -341,7 +339,7 @@ export function createStructureBatchExports({
         try {
           const itemRoot = join(folder, '_snapshots', item.id);
           const snapshot = mode === 'combined' ? await captureCombinedExport(project, { selected, itemRoot, capture, captureCache })
-            : await capture(project, { plan: selected[index].plan, itemRoot, captureCache });
+            : await capture(project, { plan: selected[index].plan, itemRoot, captureCache, ...(packaging ? { packaging } : {}) });
           if (resolve(snapshot.root) !== resolve(folder, '_snapshots', item.id) || !snapshot.revision) throw new Error('导出快照身份无效');
           Object.assign(item, { snapshot, revision: snapshot.revision, origin: snapshot.origin, sourceProjectId: snapshot.sourceProjectId, status: 'waiting', retryable: true });
         } catch (error) { item.status = 'failed'; item.error = error instanceof Error ? error.message : String(error); item.retryable = false; }

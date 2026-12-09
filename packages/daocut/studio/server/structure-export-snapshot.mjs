@@ -13,6 +13,7 @@ import { frameRateOf } from './project-settings.mjs';
 import { transcriptPath, translationsOf } from './transcripts.mjs';
 import { savedStructureTranscriptVtt } from './structure-transcript.mjs';
 import { materializeSelectedMedia } from './structure-export-media.mjs';
+import { resolveProductFinalPrice } from './product-final-price.mjs';
 
 const SNAPSHOT = '.film/structure-export-snapshot.json';
 const STATIC_MEDIA = /\.(mp4|mov|mkv|avi|m4v|webm|wmv|flv|ts|mts|m2ts|wav|m4a|mp3|aac|ogg|flac|png|jpe?g|webp|gif|bmp|tiff?)$/i;
@@ -81,7 +82,7 @@ function publicFilm(plan, analysis, parentFilm) {
 }
 
 /** Captures small documents only. All returned fields can be persisted as JSON. */
-export async function captureStructureExport(project, { plan, itemRoot, captureCache }) {
+export async function captureStructureExport(project, { plan, itemRoot, captureCache, packaging = false }) {
   const parent = await fs.realpath(project.path), output = resolve(itemRoot);
   if (await optional(output)) fail('导出快照目录已经存在，未覆盖已有内容');
   const guards = new Map(), files = new Map();
@@ -109,6 +110,22 @@ export async function captureStructureExport(project, { plan, itemRoot, captureC
     const analysisBytes = await small(parent, '.film/product-analysis.json', true);
     analysis = JSON.parse(analysisBytes.toString('utf8'));
     film = Buffer.from(publicFilm(plan, analysis, parsed.value));
+  } else if (packaging) {
+    const analysisBytes = await small(parent, '.film/product-analysis.json', false);
+    analysis = analysisBytes ? JSON.parse(analysisBytes.toString('utf8')) : null;
+  }
+  if (packaging && plan) {
+    const prodId = plan?.scope?.productId;
+    const prodObj = prodId && Array.isArray(analysis?.products) ? analysis.products.find((/** @type {any} */ p) => p?.id === prodId) : null;
+    const relevantIds = new Set((plan.clips ?? []).flatMap((/** @type {any} */ c) => [c?.candidateId, ...(c?.candidateIds ?? [])]).filter(Boolean));
+    const relCands = Array.isArray(analysis?.candidates) ? analysis.candidates.filter((/** @type {any} */ c) => relevantIds.has(c?.id) || (prodId && c?.productId === prodId)) : [];
+    const finalPrice = prodId ? (/** @type {(...a: any[]) => any} */ (resolveProductFinalPrice))({ productId: prodId, candidates: relCands, scopedPlans: [plan], productName: prodObj?.name ?? '' }) : null;
+    files.set('.film/packaging-context.json', Buffer.from(JSON.stringify({
+      productName: prodObj?.name ?? plan.productName ?? plan.title ?? null,
+      finalPrice,
+      plan,
+      analysis: analysis ? { products: prodObj ? [prodObj] : [], candidates: relCands } : null,
+    })));
   }
   files.set('film.html', film);
   const chosen = readFilmFile(film.toString('utf8')).value;

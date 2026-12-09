@@ -2,13 +2,23 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import { HttpError } from './http.mjs';
 
+export const batchHash = (/** @type {unknown} */ value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const validBatchId = (/** @type {unknown} */ id) => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id);
 export const pending = (/** @type {string} */ status) => ['preparing', 'waiting', 'running'].includes(status);
 export const terminal = (/** @type {string} */ status) => ['done', 'failed', 'cancelled'].includes(status);
 export const within = (/** @type {string} */ root, /** @type {string} */ path) => {
   const part = relative(root, path);
   return part === '' || (!isAbsolute(part) && part !== '..' && !part.startsWith(`..${sep}`));
 };
+
+export const readBatchJson = async (/** @type {string} */ path) => {
+  try { return JSON.parse(await readFile(path, 'utf8')); }
+  catch (/** @type {any} */ error) { if (error.code === 'ENOENT') return null; throw new HttpError(409, '批量导出记录无法读取，原记录已保留'); }
+};
+export const storageFolderOf = (/** @type {string} */ root, /** @type {string} */ id, /** @type {string} */ destination) =>
+  destination === 'jianying' ? join(root, '.daocut-structure-batches', id) : join(root, `结构视频-${id}`);
 
 const receiptName = '.daocut-structure-export.json';
 const draftFiles = ['draft_info.json', 'draft_content.json', 'draft_meta_info.json'];

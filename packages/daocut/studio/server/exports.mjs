@@ -64,7 +64,8 @@ import { homedir, setPriority, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { ExportError, LEFT, freeFile, partialOf, projectFiles, projectSizes, renameSafely, safeName, sweep, tidy, writableFolder } from './exports/export-fs.mjs';
+import { ExportError, LEFT, folderOf, freeFile, partialOf, projectFiles, projectSizes, renameSafely, safeName, sweep, tidy, writableFolder } from './exports/export-fs.mjs';
+import { applyExportPackaging, isValidPackagingOption } from './packaging/index.mjs';
 import { createProjectBackup } from './project-backup.mjs';
 import { FilmPage, launch } from '../../src/host.mjs';
 import { broken, encoders, FRAMES_709, hardwareEncoder, hardwareOptions, hardwarePixelFormat, onTheChip, prores709, proresOptions } from '../../src/encoders.mjs';
@@ -169,7 +170,7 @@ export { exportsRoot };
  * @typedef {Framing & { kind: 'poster', format?: 'png' | 'jpg', shortEdge?: number, at?: number }} PosterAsk
  * @typedef {{ kind: 'subtitles', format?: 'srt' | 'vtt' | 'txt' }} SubtitlesAsk
  * @typedef {Framing & { kind: 'slides', format?: 'pptx' | 'pdf', shortEdge?: number, at?: number[] }} SlidesAsk
- * @typedef {{ kind: 'nle', format?: 'xml' | 'fcpxml' | 'jianying' | 'capcut', fps?: number, audio?: 'clips' | 'stems', media?: 'copy' | 'link', subtitles?: boolean, alpha?: 'auto' | 'png' | 'prores' | 'prores4444' }} NleAsk
+ * @typedef {{ kind: 'nle', format?: 'xml' | 'fcpxml' | 'jianying' | 'capcut', fps?: number, audio?: 'clips' | 'stems', media?: 'copy' | 'link', subtitles?: boolean, alpha?: 'auto' | 'png' | 'prores' | 'prores4444', packaging?: boolean | Record<string, any> }} NleAsk
  * @typedef {{ kind: 'project', parts?: ProjectPart[], as?: 'zip' | 'folder', backup?: boolean }} ProjectAsk
  * @typedef {typeof PROJECT_PARTS[number]} ProjectPart
  * @typedef {VideoAsk | GifAsk | AudioAsk | StillsAsk | PosterAsk | SubtitlesAsk | SlidesAsk | NleAsk | ProjectAsk} ExportSpec
@@ -381,6 +382,8 @@ function checked(/** @type {ExportAsk} */ ask) {
         const can = ask.format === 'fcpxml' ? ['prores4444'] : draft ? ['auto', 'png', 'prores'] : ['prores4444', 'png'];
         if (!can.includes(ask.alpha)) throw new ExportError(`alpha for ${ask.format ?? 'xml'}: ${can.join(', ')}`);
       }
+      if (ask.packaging !== undefined && !isValidPackagingOption(ask.packaging)) throw new ExportError('packaging: boolean or configuration object');
+      if (ask.packaging && ask.format !== 'jianying' && ask.format !== 'capcut') throw new ExportError('packaging is only supported for jianying or capcut exports');
       break;
     case 'project':
       if (ask.range !== undefined) throw new ExportError('a project is exported whole: no range');
@@ -393,16 +396,7 @@ function checked(/** @type {ExportAsk} */ ask) {
   return ask;
 }
 
-/** Where to write: the folder asked (absolute, or under ~), else the exports folder. */
-function folderOf(/** @type {unknown} */ folder) {
-  if (folder === undefined || folder === null || folder === '') return exportsRoot();
-  if (typeof folder !== 'string') throw new ExportError('folder: a path');
-  const path = folder === '~' ? homedir() : folder.startsWith('~/') ? join(homedir(), folder.slice(2)) : folder;
-  if (!isAbsolute(path)) throw new ExportError('folder: a full path, like ~/Movies/Exports');
-  if (existsSync(path) && !statSync(path).isDirectory()) throw new ExportError('folder: that is a file, not a folder');
-  return resolve(path);
-}
-
+/* folderOf moved to ./exports/export-fs.mjs */
 // Structure batches use the same path validation and filename rules as ordinary exports.
 export { folderOf as exportDirectory, safeName as exportBaseName };
 
@@ -1699,6 +1693,9 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
       if (app) {
         /* the app on Windows reads draft_content.json, on a Mac draft_info.json: the same draft in both */
         const draft = jianyingDraft(timeline, { app, name: basename(final), folder: final, root: dir, cues });
+        if (ask.packaging) {
+          await applyExportPackaging({ draft, timeline, projectRoot: root, stagingDir: staging, finalDir: final, ask, signal, launchBrowser: launch });
+        }
         const info = JSON.stringify(draft.info);
         await writeFile(join(staging, 'draft_info.json'), info, 'utf8');
         await writeFile(join(staging, 'draft_content.json'), info, 'utf8');

@@ -1,8 +1,10 @@
 // @ts-check
 import { existsSync, statSync } from 'node:fs';
 import { mkdtemp, readdir, rename, rm, rmdir, stat } from 'node:fs/promises';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { PROJECT_PARTS, TOOL_DIR } from '../projects.mjs';
+import { exportsRoot } from '../../../src/locations.mjs';
 import { mediaReferences, prepareMediaReferences, resolveMediaReference } from '../../../src/shared-media-reference.mjs';
 
 export class ExportError extends Error {
@@ -148,6 +150,16 @@ export async function projectSizes(root) {
     sizes[part] = sum((await projectFiles(root, [part])).filter((f) => f.name.startsWith(`${TOOL_DIR}/${part}/`)));
   }
   return sizes;
+}
+
+/** Where to write: the folder asked (absolute, or under ~), else the exports folder. @param {unknown} folder */
+export function folderOf(folder) {
+  if (folder === undefined || folder === null || folder === '') return exportsRoot();
+  if (typeof folder !== 'string') throw new ExportError('folder: a path');
+  const path = folder === '~' ? homedir() : folder.startsWith('~/') ? join(homedir(), folder.slice(2)) : folder;
+  if (!isAbsolute(path)) throw new ExportError('folder: a full path, like ~/Movies/Exports');
+  if (existsSync(path) && !statSync(path).isDirectory()) throw new ExportError('folder: that is a file, not a folder');
+  return resolve(path);
 }
 
 /**
