@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { AI_STRUCTURE_VERSION, validateAiStructureResponse } from './ai-structure.mjs';
+import { decodeInlineRequestMeta } from './ai-structure-inline.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
 import { createAiPricedRequest, flexibleInput, validateAiPricedResponse } from './ai-structure-priced.mjs';
 import { alignSpeakersAcrossSegments, verifyAcousticSpeakerConsistency } from './audio-speaker-anchor.mjs';
@@ -370,10 +371,8 @@ test('Item 3: cross-opening unordered overlap rejects pure reorder while cooling
   assert.equal(rotCooled.overheatedBodyIds.includes('c1'), false, 'c1 should cool down once share drops and average rises');
 
   // Request includes materialRotation metadata
-  const reqBody = JSON.parse(createAiPricedRequest(input, { previous: hotPrior }).input);
-  assert.ok(reqBody.materialRotation);
-  assert.ok(reqBody.materialRotation.freshBodyIds.includes('c6'));
-  assert.ok(reqBody.materialRotation.overheatedBodyIds.includes('c1'));
+  const reqBody = decodeInlineRequestMeta(input.engineInput, JSON.parse(createAiPricedRequest(input, { previous: hotPrior }).input));
+  assert.ok(reqBody.materialRotation && reqBody.materialRotation.freshBodyIds.includes('c6') && reqBody.materialRotation.overheatedBodyIds.includes('c1'));
 
   // Short-lecture cross-opening overlap control (< 20 candidates, <= 60%)
   const shortBodyOnly = eligible.filter(item => ['h1', 'h2', 'c1', 'c2', 'c3', 'c4', 'c5', 'p_cur1', 'cta1'].includes(item.candidateId));

@@ -77,11 +77,12 @@ test('the current prompt supplies complete speech and applicable checks without 
   assert.match(AI_STRUCTURE_PROMPT, /开头.*后文|后文.*开头/); assert.match(AI_STRUCTURE_PROMPT, /价格对比/);
   assert.match(AI_STRUCTURE_PROMPT, /每个指定开头累计最多3条/); assert.match(AI_STRUCTURE_PROMPT, /JSON/);
   const body = JSON.parse(request.input);
-  assert.equal(Object.hasOwn(body, 'transcript'), true); assert.equal(body.units.length, 6);
-  assert.deepEqual(body.openingIds, ['c0', 'c1', 'c2', 'c3']);
-  assert.ok(body.units.every(unit => typeof unit.id === 'string' && Array.isArray(unit.roles) && unit.durationMs === 9000));
-  assert.match(request.input, /完整卖点甲及必要上下文/); assert.match(request.input, /模拟画面见产品/);
+  assert.equal(Object.hasOwn(body, 'timeline'), true); assert.equal(Object.hasOwn(body, 'units'), false);
+  assert.deepEqual(body.openingIds, ['U0', 'U1', 'U2', 'U3']);
+  assert.match(body.timeline, /<U0 9s @0/); assert.match(body.timeline, /完整卖点甲及必要上下文/); assert.match(body.timeline, /模拟画面见产品/);
   assert.ok(!request.input.includes('assets/')); assert.ok(!request.input.includes('apiKey'));
+  const legacyReq = JSON.parse(createAiStructureRequest(f, { version: 'ai-structure-plans-v12' }).input);
+  assert.equal(Object.hasOwn(legacyReq, 'transcript'), true); assert.equal(legacyReq.units.length, 6);
 });
 
 test('public AI input stays the same across personal names and supplemental visual checks', () => {
@@ -363,7 +364,7 @@ test('a colleague discovers an existing v1 public task even without any local re
   acquire: async () => { claims++; throw Error('Must not claim'); } };
   const state = await f.make({ sharedAnalysis: shared }).status(f.root, f.material.scope);
   assert.equal(state.status, 'complete'); assert.equal(state.taskKey, old.key); assert.equal(state.plans[0].speed, 1); assert.equal(reads, 1); assert.equal(claims, 0); assert.equal(f.calls(), 0);
-  assert.deepEqual(probes, ['ai-structure-plans-v11', 'ai-structure-plans-v10', 'ai-structure-plans-v9', 'ai-structure-plans-v8', 'ai-structure-plans-v7', 'ai-structure-plans-v6', 'ai-structure-plans-v5', 'ai-structure-plans-v4', 'ai-structure-plans-v3', 'ai-structure-plans-v2', old.version]);
+  assert.deepEqual(probes, ['ai-structure-plans-v12', 'ai-structure-plans-v11', 'ai-structure-plans-v10', 'ai-structure-plans-v9', 'ai-structure-plans-v8', 'ai-structure-plans-v7', 'ai-structure-plans-v6', 'ai-structure-plans-v5', 'ai-structure-plans-v4', 'ai-structure-plans-v3', 'ai-structure-plans-v2', old.version]);
 });
 
 test('an uncertain or unreadable old public task blocks a new paid request and reports the recovery gap', async t => {
@@ -625,7 +626,7 @@ async function seedRange(f, version, status = 'complete', complete = true) {
 }
 
 for (const version of ['ai-structure-plans-v2', 'ai-structure-plans-v3']) test(`v5 keeps exact ${version} task, input and plan identities beside v1 without implicit upgrade`, async t => {
-  assert.equal(aiStructure.AI_STRUCTURE_VERSION, 'ai-structure-plans-v12');
+  assert.equal(aiStructure.AI_STRUCTURE_VERSION, 'ai-structure-plans-v13');
   const f = await currentFixture(t, async () => orderResponse()), v1 = await seedLegacy(f, 'complete'), v2 = await seedRange(f, version), service = f.make();
   const before = await readFile(v2.path, 'utf8'), initial = await service.status(f.root, f.material.scope);
   assert.equal(initial.version, v2.version); assert.equal(initial.taskKey, v2.key); assert.equal(initial.plans[0].inputHash, v2.inputHash);
@@ -670,7 +671,7 @@ for (const version of ['ai-structure-plans-v2', 'ai-structure-plans-v3']) test(`
   const probes = [];
   const shared = { validateSource: async () => {}, prepareExisting: async (_root, _source, artifact) => {
     probes.push(artifact.payload.kind);
-    if (['ai-structure-plans-v4', 'ai-structure-plans-v5', 'ai-structure-plans-v6', 'ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9', 'ai-structure-plans-v10', 'ai-structure-plans-v11'].includes(artifact.payload.kind)) return { mode: 'publish', taskKey: 'no-saved-v4' };
+    if (['ai-structure-plans-v4', 'ai-structure-plans-v5', 'ai-structure-plans-v6', 'ai-structure-plans-v7', 'ai-structure-plans-v8', 'ai-structure-plans-v9', 'ai-structure-plans-v10', 'ai-structure-plans-v11', 'ai-structure-plans-v12'].includes(artifact.payload.kind)) return { mode: 'publish', taskKey: 'no-saved-v4' };
     if (artifact.payload.kind === 'ai-structure-plans-v3' && old.version === 'ai-structure-plans-v2') return { mode: 'publish', taskKey: 'no-saved-v3' };
     assert.equal(artifact.payload.kind, old.version); assert.equal(artifact.payload.key, old.key);
     assert.equal(artifact.payload.requestHash, sharedHash(old.request)); return { mode: 'reuse', taskKey: 'saved-v2-public' };
@@ -678,7 +679,7 @@ for (const version of ['ai-structure-plans-v2', 'ai-structure-plans-v3']) test(`
   acquire: async () => { throw Error('Do not claim'); } };
   const done = await f.make({ sharedAnalysis: shared }).status(f.root, f.material.scope);
   assert.equal(done.status, 'complete'); assert.equal(done.taskKey, old.key); assert.equal(done.plans[0].version, old.version); assert.equal(f.calls(), 0);
-  assert.deepEqual(probes, version === 'ai-structure-plans-v2' ? ['ai-structure-plans-v11', 'ai-structure-plans-v10', 'ai-structure-plans-v9', 'ai-structure-plans-v8', 'ai-structure-plans-v7', 'ai-structure-plans-v6', 'ai-structure-plans-v5', 'ai-structure-plans-v4', 'ai-structure-plans-v3', version] : ['ai-structure-plans-v11', 'ai-structure-plans-v10', 'ai-structure-plans-v9', 'ai-structure-plans-v8', 'ai-structure-plans-v7', 'ai-structure-plans-v6', 'ai-structure-plans-v5', 'ai-structure-plans-v4', version]);
+  assert.deepEqual(probes, version === 'ai-structure-plans-v2' ? ['ai-structure-plans-v12', 'ai-structure-plans-v11', 'ai-structure-plans-v10', 'ai-structure-plans-v9', 'ai-structure-plans-v8', 'ai-structure-plans-v7', 'ai-structure-plans-v6', 'ai-structure-plans-v5', 'ai-structure-plans-v4', 'ai-structure-plans-v3', version] : ['ai-structure-plans-v12', 'ai-structure-plans-v11', 'ai-structure-plans-v10', 'ai-structure-plans-v9', 'ai-structure-plans-v8', 'ai-structure-plans-v7', 'ai-structure-plans-v6', 'ai-structure-plans-v5', 'ai-structure-plans-v4', version]);
 });
 
 for (const version of ['ai-structure-plans-v2', 'ai-structure-plans-v3']) test(`pending ${version} publication retains its original response and request hash after v5 upgrade`, async t => {

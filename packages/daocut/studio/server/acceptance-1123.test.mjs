@@ -19,6 +19,17 @@ import { AI_STRUCTURE_VERSION } from './ai-structure.mjs';
 import { confirmProductTranscript } from './product-transcription.mjs';
 
 let scratch, oldEnv;
+const cueToUnitId = (body, idx) => {
+  if (body?.units) return body.units.find(u => Array.isArray(u.cueRange) && u.cueRange[0] === idx)?.id;
+  let curCue = null;
+  for (const line of String(body?.timeline ?? '').split('\n')) {
+    const cm = /^(\d+)\|/u.exec(line);
+    if (cm) { curCue = Number(cm[1]); continue; }
+    const um = /^\s*<([^\s>]+)/u.exec(line);
+    if (um && curCue === idx) return um[1];
+  }
+  return undefined;
+};
 const probe = async () => ({ duration: 120 });
 const modelIdentity = { provider: 'deepseek', model: 'deepseek-chat', endpoint: 'https://api.deepseek.com/responses' };
 
@@ -118,8 +129,7 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
     modelClient: async req => {
       const parsed = JSON.parse(req.input);
       sentBatches.push(parsed.openingIds);
-      const units = parsed.units;
-      const byCue = idx => units.find(u => Array.isArray(u.cueRange) && u.cueRange[0] === idx)?.id;
+      const byCue = idx => cueToUnitId(parsed, idx);
       const oUsed = byCue(0);
       const oRej = byCue(2);
       const oUnsub = byCue(3);
@@ -182,7 +192,7 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
   const savedDoc = JSON.parse(await readFile(spFile, 'utf8'));
   const r0 = savedDoc.rounds[0];
   const r0Input = JSON.parse(r0.request.input);
-  const byCueId = idx => r0Input.units.find(u => Array.isArray(u.cueRange) && u.cueRange[0] === idx).id;
+  const byCueId = idx => cueToUnitId(r0Input, idx);
   const coreId = byCueId(4);
   const coreId2 = byCueId(5);
   const coreId3 = byCueId(6);
@@ -190,19 +200,26 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
   const publicO2Id = byCueId(1);
   const publicO3Id = byCueId(2);
   const publicO4Id = byCueId(3);
+  const toCanonicalOpening = aliasId => {
+    const idx = (r0Input.openingIds ?? []).indexOf(aliasId);
+    return idx >= 0 && Array.isArray(r0.openingIds) ? r0.openingIds[idx] : aliasId;
+  };
+  const canonO2Id = toCanonicalOpening(publicO2Id);
+  const canonO3Id = toCanonicalOpening(publicO3Id);
+  const canonO4Id = toCanonicalOpening(publicO4Id);
   const usedId = byText['开头一原话一'].openingId;
-  // Convert oUnsub into genuinely unsubmitted by removing publicO4Id/o4Id from every saved round + pass
+  // Convert oUnsub into genuinely unsubmitted by removing publicO4Id/canonO4Id/o4Id from every saved round + pass
   const o4Id = oUnsub.openingId;
   for (const r of savedDoc.rounds) {
     const parsedReq = JSON.parse(r.request.input);
-    r.openingIds = (r.openingIds ?? []).filter(id => id !== publicO4Id && id !== o4Id);
-    r.request = { ...r.request, input: JSON.stringify({ ...parsedReq, openingIds: (parsedReq.openingIds ?? []).filter(id => id !== publicO4Id && id !== o4Id) }) };
+    r.openingIds = (r.openingIds ?? []).filter(id => id !== canonO4Id && id !== publicO4Id && id !== o4Id);
+    r.request = { ...r.request, input: JSON.stringify({ ...parsedReq, openingIds: (parsedReq.openingIds ?? []).filter(id => id !== publicO4Id && id !== canonO4Id && id !== o4Id) }) };
     if (r.result) {
-      r.result.plans = (r.result.plans ?? []).filter(p => p.clips[0].candidateId !== publicO4Id && p.clips[0].candidateId !== o4Id);
-      r.result.sequences = (r.result.sequences ?? []).filter(s => s[0] !== publicO4Id && s[0] !== o4Id);
+      r.result.plans = (r.result.plans ?? []).filter(p => ![canonO4Id, publicO4Id, o4Id].includes(p.clips[0].candidateId));
+      r.result.sequences = (r.result.sequences ?? []).filter(s => ![canonO4Id, publicO4Id, o4Id].includes(s[0]));
     }
   }
-  savedDoc.pass.processedOpeningIds = savedDoc.pass.processedOpeningIds.filter(id => id !== publicO4Id && id !== o4Id);
+  savedDoc.pass.processedOpeningIds = savedDoc.pass.processedOpeningIds.filter(id => id !== canonO4Id && id !== publicO4Id && id !== o4Id);
   await writeFile(spFile, JSON.stringify(savedDoc, null, 2));
 
   // Verify now: used (`开头一`), model_empty (`开头二`), rule_rejected (`开头三`), unsubmitted (`开头四`)!
@@ -216,14 +233,14 @@ test('6 opening statuses include original quote/time/reason, prioritize unsubmit
   // Test request_failed + submitted_pending + 0-cost auto-reuse on interrupted saved reply:
   savedDoc.rounds.push({
     status: 'failed',
-    openingIds: [publicO2Id],
+    openingIds: [canonO2Id],
     error: '上游 504 超时',
     request: { ...r0.request, input: JSON.stringify({ ...r0Input, openingIds: [publicO2Id] }) },
   });
   savedDoc.rounds.push({
     status: 'running',
     submitted: true,
-    openingIds: [publicO3Id],
+    openingIds: [canonO3Id],
     request: { ...r0.request, input: JSON.stringify({ ...r0Input, openingIds: [publicO3Id] }) },
     response: { schema: AI_STRUCTURE_VERSION, prices: [], plans: [[publicO3Id, coreId, coreId2, coreId3, buyId]] },
   });
@@ -312,7 +329,7 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
             issues: [],
           };
         }
-        const byCue = idx => parsed.units.find(u => Array.isArray(u.cueRange) && u.cueRange[0] === idx)?.id;
+        const byCue = idx => cueToUnitId(parsed, idx);
         if (byCue(0)) {
           return {
             schema: AI_STRUCTURE_VERSION,
@@ -321,11 +338,11 @@ test('11.23 all 7 acceptance rows end-to-end + overview counters + manual export
           };
         }
         if (byCue(6)) {
-          const hookUnit = parsed.units.find(u => Array.isArray(u.cueRange) && u.cueRange[0] === 6);
+          const hookId = byCue(6);
           return {
             schema: AI_STRUCTURE_VERSION,
-            prices: [{ id: hookUnit.id, kind: 'current', evidence: [6] }],
-            plans: [[hookUnit.id, byCue(7), byCue(8)]],
+            prices: [{ id: hookId, kind: 'current', evidence: [6] }],
+            plans: [[hookId, byCue(7), byCue(8)]],
           };
         }
         coatComposeCalls += 1;

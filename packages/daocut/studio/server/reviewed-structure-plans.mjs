@@ -2,12 +2,13 @@ import { readFile, realpath } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { sharedHash } from './shared-analysis.mjs';
 import { localize } from './structure-plans.mjs';
-import { getAiPricedCoverage } from './ai-structure-priced.mjs';
+import { getAiPricedCoverage, inspectAiPricedInput } from './ai-structure-priced.mjs';
 import { reviewedCoreSequences } from './ai-structure-order.mjs';
+import { buildInlineUnitAliasMap, decodeInlineRequestMeta } from './ai-structure-inline.mjs';
 
 // Review records reference a published model row. All clip text, timing, price
 // evidence and dependencies still come from the authenticated original input.
-function retainedRow(edit, round, reply) {
+function retainedRow(edit, round, reply, m) {
   if (!reply || sharedHash(reply) !== edit.responseHash || !Number.isInteger(edit.row)) return;
   const original = reply.plans?.[edit.row], kept = edit.retained;
   if (!Array.isArray(original) || !Array.isArray(kept) || !kept.length || kept.length >= original.length) return;
@@ -15,12 +16,24 @@ function retainedRow(edit, round, reply) {
   if (ids.size !== kept.length || kept[0] !== original[0] || kept.at(-1) !== original.at(-1)) return;
   const ordered = original.filter(id => ids.has(id));
   if (ordered.length !== kept.length || ordered.some((id, index) => id !== kept[index])) return;
-  const { units } = JSON.parse(round.request.input);
-  const byId = new Map(units.map(unit => [unit.id, unit]));
-  for (const id of original) {
-    const unit = byId.get(id);
-    if (!unit || unit.requires?.some(required => !ids.has(required))) return;
-    if (!ids.has(id) && (!unit.roles.includes('core') || unit.roles.some(role => ['intro','price','offer','purchase'].includes(role)))) return;
+  const parsed = JSON.parse(round.request.input);
+  if (Array.isArray(parsed.units)) {
+    const byId = new Map(parsed.units.map(unit => [unit.id, unit]));
+    for (const id of original) {
+      const unit = byId.get(id);
+      if (!unit || unit.requires?.some(required => !ids.has(required))) return;
+      if (!ids.has(id) && (!unit.roles.includes('core') || unit.roles.some(role => ['intro','price','offer','purchase'].includes(role)))) return;
+    }
+    return kept;
+  }
+  const { toReal } = buildInlineUnitAliasMap(m.input.engineInput?.candidates ?? []);
+  const canonKept = new Set(kept.map(toReal));
+  const itemById = new Map(inspectAiPricedInput(m.input.engineInput).reviewItems.map(item => [item.candidateId, item]));
+  for (const rawId of original) {
+    const id = toReal(rawId), item = itemById.get(id), roles = item?.review.roles ?? [];
+    if (!item || item.issues.length || item.review.requires?.some(required => !canonKept.has(required))) return;
+    const isPrice = roles.includes('price') || (m.input.engineInput.flexibleClosing && item.tags?.includes('价格机制'));
+    if (!canonKept.has(id) && (!roles.includes('core') || isPrice || roles.some(role => ['intro','offer','purchase'].includes(role)))) return;
   }
   return kept;
 }
@@ -78,13 +91,14 @@ export async function withReviewedStructurePlans(m, state, shared, previous, ver
           if (originals) {
             if (!Array.isArray(edit.rows) || !edit.rows.every(i => Number.isSafeInteger(i) && i >= 0 && Array.isArray(reply.plans?.[i]))) continue;
             rows = edit.rows.map(i => reply.plans[i]);
-            for (const row of rows) allowed.add(JSON.stringify(row));
+            const { toReal } = buildInlineUnitAliasMap(m.input.engineInput?.candidates ?? []);
+            for (const row of rows) allowed.add(JSON.stringify(row.map(toReal)));
           } else {
-            const kept = retainedRow(edit, round, reply);
+            const kept = retainedRow(edit, round, reply, m);
             if (!kept) continue;
             rows = [kept];
           }
-          const originalHistory = JSON.parse(round.request.input).previous ?? [];
+          const originalHistory = decodeInlineRequestMeta(m.input.engineInput, JSON.parse(round.request.input)).previous ?? [];
           const result = validate(originals ? { ...m, input: reviewedInput } : m, { ...reply, plans: rows }, round.request, [...originalHistory, ...history]);
           for (const [i, plan] of result.plans.entries()) {
             history.push(result.sequences[i]);

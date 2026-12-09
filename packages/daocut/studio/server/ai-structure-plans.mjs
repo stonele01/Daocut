@@ -11,7 +11,8 @@ import { AI_STRUCTURE_ORDER_VERSION, inspectAiOrderInput, getAiOrderCoverage, va
 import { AI_STRUCTURE_VARIANTS_VERSION, inspectAiVariantsInput, getAiVariantsCoverage, planAiVariantBatches } from './ai-structure-variants.mjs';
 import { AI_STRUCTURE_CURATED_VERSION, inspectAiCuratedInput, getAiCuratedCoverage } from './ai-structure-curated.mjs';
 import { AI_STRUCTURE_REQUIRED_VERSION, inspectAiRequiredInput, getAiRequiredCoverage } from './ai-structure-required.mjs';
-import { checkAiPricedPreflight, EDITOR_GRADE_VERSION, FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
+import { checkAiPricedPreflight, isEditorGradeVersion, FLEXIBLE_VERSION, isFlexibleVersion, flexibleInput, AI_STRUCTURE_PRICED_VERSION, inspectAiPricedInput, getAiPricedCoverage, MAX_OPENING_VARIANTS } from './ai-structure-priced.mjs';
+import { decodeInlineRequestMeta, decodeInlineStructureValue } from './ai-structure-inline.mjs';
 import { isPartialRecovery, recoverDeepSeekTextResponse, runWithRateLimitBackoff } from './text-structure.mjs';
 import { AI_STRUCTURE_VERSION, AI_STRUCTURE_VERSIONS, PREVIOUS_AI_STRUCTURE_VERSION, aiStructurePrompt, createAiStructureRequest, validateAiStructureResponse } from './ai-structure.mjs';
 import { readScopedLiveCache } from './scoped-live-cache.mjs';
@@ -34,14 +35,8 @@ function canRecoverReply(round) {
 }
 const OPENING_BATCH_ATTEMPTS = 2;
 const PRICE_AUDIT_FEEDBACK_CODES = new Set(['AI_PRICE_AUDIT_INCOMPLETE', 'AI_PRICE_REPLACEMENT_EVIDENCE']);
-const SIBLING_REFINEMENT_CODES = new Set([
-  'AI_VARIANT_SUBSET_DUPLICATE',
-  'AI_VARIANT_OVERLAP_EXCEEDED',
-  'AI_VARIANT_SIBLING_POOL_CONFLICT',
-  'AI_VARIANT_CLOSING_DUPLICATE',
-  'AI_VARIANT_CROSS_OPENING_OVERLAP',
-  'AI_FISSION_QUOTA_MISMATCH',
-]);
+const SIBLING_REFINEMENT_CODES = new Set(['AI_VARIANT_SUBSET_DUPLICATE', 'AI_VARIANT_OVERLAP_EXCEEDED', 'AI_VARIANT_SIBLING_POOL_CONFLICT', 'AI_VARIANT_CLOSING_DUPLICATE', 'AI_VARIANT_CROSS_OPENING_OVERLAP', 'AI_FISSION_QUOTA_MISMATCH']);
+const parseReq = (m, req) => decodeInlineRequestMeta(m.input.engineInput, JSON.parse(req.input));
 const isPriced = version => isFlexibleVersion(version) || version === AI_STRUCTURE_PRICED_VERSION;
 const isCurated = m => isPriced(m.version) || [AI_STRUCTURE_CURATED_VERSION, AI_STRUCTURE_REQUIRED_VERSION].includes(m.version);
 const isVariants = m => m.version === AI_STRUCTURE_VARIANTS_VERSION || isCurated(m);
@@ -197,8 +192,8 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
   const materialHashes = new WeakMap();
   function priceMaterial(request) {
     if (!materialHashes.has(request)) {
-      const { units, transcript } = JSON.parse(request.input);
-      materialHashes.set(request, sharedHash([request.system, units, transcript]));
+      const { units, transcript, timeline } = JSON.parse(request.input);
+      materialHashes.set(request, sharedHash(timeline !== undefined ? [request.system, timeline] : [request.system, units, transcript]));
     }
     return materialHashes.get(request);
   }
@@ -255,12 +250,9 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     rule_rejected: '提案被规则拒绝',
   };
   const OPENING_REFILL_PRIORITY = { unsubmitted: 0, retry_pending: 1, request_failed: 2, model_empty: 3, rule_rejected: 4, submitted_pending: 5, used: 6 };
-  function openingRoundMatch(round, openingId) {
+  function openingRoundMatch(m, round, openingId) {
     if (Array.isArray(round.openingIds)) return round.openingIds.includes(openingId);
-    try {
-      const parsed = round.request?.input ? JSON.parse(round.request.input) : null;
-      return Array.isArray(parsed?.openingIds) && parsed.openingIds.includes(openingId);
-    } catch { return false; }
+    try { const parsed = round.request?.input ? parseReq(m, round.request) : null; return Array.isArray(parsed?.openingIds) && parsed.openingIds.includes(openingId); } catch { return false; }
   }
   function enrichOpeningStates(m, coverage) {
     if (!coverage?.perOpening) return coverage;
@@ -270,7 +262,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     const perOpening = coverage.perOpening.map(item => {
       const candidate = candidatesById.get(item.openingId);
       const localIntervalId = m.input.localIntervalIds?.[item.openingId] ?? m.input.context.intervalId;
-      const targeting = rounds.filter(r => openingRoundMatch(r, item.openingId));
+      const targeting = rounds.filter(r => openingRoundMatch(m, r, item.openingId));
       const lastRound = targeting.at(-1);
       let status, reason;
       if (item.distinctCount > 0) {
@@ -291,8 +283,9 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         reason = lastRound.error || '服务请求失败';
       } else {
         const resultIssues = (effectiveResult(m, lastRound)?.issues ?? lastRound.result?.issues ?? []).filter(i => i.openingId === item.openingId);
-        const rawProposals = Array.isArray(lastRound.response?.plans)
-          ? lastRound.response.plans.filter(seq => Array.isArray(seq) && seq[0] === item.openingId)
+        const decodedResponse = decodeInlineStructureValue(m.input.engineInput, lastRound.response);
+        const rawProposals = Array.isArray(decodedResponse?.plans)
+          ? decodedResponse.plans.filter(seq => Array.isArray(seq) && seq[0] === item.openingId)
           : [];
         if (rawProposals.length > 0 || resultIssues.length > 0) {
           status = 'rule_rejected';
@@ -388,7 +381,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     return { ...planned, maxTargetVariantsPerRequest, basis: perPlan ? 'observed-output' : 'first-opening', observedTokensPerOpening: perPlan };
   }
   function validateRound(m, response, request, history) {
-    const options = isVariants(m) ? JSON.parse(request.input) : {};
+    const options = isVariants(m) ? parseReq(m, request) : {};
     return validateAiStructureResponse(m.input, response, { expectedVersion: m.version,
       openingIds: options.openingIds, previous: history ?? options.previous, priceAudits: otherAudits(m, request), targetVariants: options.targetVariants, targetCounts: options.targetCounts });
   }
@@ -434,7 +427,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
           : []
     );
     const priorSequences = previousFor(m);
-    const previousPrices = m.version === EDITOR_GRADE_VERSION && priorSequences.length
+    const previousPrices = isEditorGradeVersion(m.version) && priorSequences.length
       ? options?.previousPrices ?? [...(m.saved?.rounds ?? [])].reverse().find(r => Array.isArray(r?.result?.prices) && r.result.prices.length)?.result?.prices
       : undefined;
     let request, lookupOnly = false;
@@ -494,12 +487,12 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     initializeSaved(m);
     if (isVariants(m)) {
       if (!m.saved.pass || m.saved.pass.number < prepared.passNumber) m.saved.pass = { number: prepared.passNumber, openingIds: m.inspected.openingIds, processedOpeningIds: [] };
-      if (m.saved.pass.number === prepared.passNumber) markProcessed(m, JSON.parse(prepared.request.input).openingIds);
+      if (m.saved.pass.number === prepared.passNumber) markProcessed(m, parseReq(m, prepared.request).openingIds);
     }
     const round = { status: 'complete', request: prepared.request, descriptor: prepared.descriptor, response, result,
       verifiedImportHash: sharedHash([prepared.request, response]),
       ...(budgetSample?.outputTokens > 0 ? { model: budgetSample.model, receipt: { usage: { output_tokens: budgetSample.outputTokens } } } : {}),
-      ...(isVariants(m) ? { passNumber: prepared.passNumber, correction: prepared.correction === true, openingIds: JSON.parse(prepared.request.input).openingIds } : {}) };
+      ...(isVariants(m) ? { passNumber: prepared.passNumber, correction: prepared.correction === true, openingIds: parseReq(m, prepared.request).openingIds } : {}) };
     m.saved.rounds.splice(prepared.insertAfter === undefined ? m.saved.rounds.length : prepared.insertAfter + 1, 0, round);
     await persist(m.root, m.key, m.saved);
     delete m.prepared;
@@ -541,7 +534,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
       // possible contiguous next group against its saved input hash.
       const choices = [];
       const add = (openingIds, passNumber, correction = false, feedback = [], prior = previousFor(m), insertAfter, previousPrices) => {
-        const resolvedPrices = previousPrices ?? (m.version === EDITOR_GRADE_VERSION && prior.length
+        const resolvedPrices = previousPrices ?? (isEditorGradeVersion(m.version) && prior.length
           ? [...(m.saved?.rounds ?? [])].reverse().find(r => Array.isArray(r?.result?.prices) && r.result.prices.length)?.result?.prices
           : undefined);
         let request;
@@ -557,7 +550,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         if (round.status !== 'complete' || round.correction === true) continue;
         const prior = [...(m.seed?.sequences ?? []), ...previous({ rounds: m.saved.rounds.slice(0, index + 1) })];
         const missing = new Set(getAiVariantsCoverage(m.input, prior, { targetVariants: 1 }).remainingIds);
-        const refinementIds = m.version === EDITOR_GRADE_VERSION
+        const refinementIds = isEditorGradeVersion(m.version)
           ? new Set((round.result?.issues ?? []).filter(i => SIBLING_REFINEMENT_CODES.has(i.code) && i.openingId).map(i => i.openingId))
           : new Set();
         const pricedCov = refinementIds.size
@@ -565,7 +558,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
           : null;
         const targets = (round.openingIds ?? []).filter(id => missing.has(id)
           || (refinementIds.has(id) && (pricedCov?.get(id)?.distinctCount ?? 0) < MAX_OPENING_VARIANTS));
-        if (targets.length) add(targets, round.passNumber, true, round.result?.issues ?? [], prior, index, m.version === EDITOR_GRADE_VERSION ? round.result?.prices : undefined);
+        if (targets.length) add(targets, round.passNumber, true, round.result?.issues ?? [], prior, index, isEditorGradeVersion(m.version) ? round.result?.prices : undefined);
       }
       const remaining = requestCoverage(m).remainingIds;
       const passNumber = m.saved?.pass ? m.saved.pass.number + (finished(m) ? 1 : 0) : 1;
@@ -577,7 +570,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
         const feedback = selected.snapshot.payload.retryFeedback;
         if (!Array.isArray(feedback)) continue;
         for (const choice of baseChoices) {
-          const body = JSON.parse(choice.request.input);
+          const body = parseReq(m, choice.request);
           add(body.openingIds, choice.passNumber, choice.correction, feedback, body.previous, choice.insertAfter, choice.previousPrices);
         }
       }
@@ -621,17 +614,18 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     : state;
   async function status(root, request) {
     const { sourceId, productId, intervalId } = request ?? {};
-    if (sourceId && productId && intervalId && (!request.rulesVersion || request.rulesVersion === AI_STRUCTURE_VERSION)) {
+    if (sourceId && productId && intervalId) {
       const cache = await readScopedLiveCache(root, sourceId);
       if (cache?.productIds.includes(productId)) {
         const all = intervalId === '__all__' || request.includeAllIntervals === true;
         const plans = cache.plans.filter(plan => plan.scope.productId === productId
           && (all || plan.scope.intervalId === intervalId || plan.scope.intervalId === '__all__' && plan.clips.every(clip => clip.intervalId === intervalId)));
+        const cachedVersion = plans.find(p => AI_STRUCTURE_VERSIONS.includes(p?.version))?.version ?? AI_STRUCTURE_VERSION;
         // Include the actual imported plan revision in the task identity used by private drafts and export.
         const taskKey = sharedHash({ kind: 'scoped-live-cache', sourceId, productId, intervalId, plans });
-        if (!request.taskKey || request.taskKey === taskKey) return {
-          status: 'complete', taskKey, version: AI_STRUCTURE_VERSION, currentRulesVersion: AI_STRUCTURE_VERSION,
-          savedVersions: [{ version: AI_STRUCTURE_VERSION, taskKey }], generationMethod: 'ai', plans,
+        if ((!request.rulesVersion || request.rulesVersion === cachedVersion) && (!request.taskKey || request.taskKey === taskKey)) return {
+          status: 'complete', taskKey, version: cachedVersion, currentRulesVersion: AI_STRUCTURE_VERSION,
+          savedVersions: [{ version: cachedVersion, taskKey }], generationMethod: 'ai', plans,
           complete: true, allValidCombinationsEnumerated: false, materialComplete: true,
           context: { sourceId, productId, intervalId, visibility: 'shared' },
           issues: [], canContinue: false, recoverable: false, retryable: false, requestCount: 0,
@@ -690,7 +684,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     if (isPartialRecovery(response)) round.partialRecovery = true;
     round.response = response; await persist(m.root, m.key, m.saved);
     round.result = validateRound(m, response, round.request);
-    if (isVariants(m)) markProcessed(m, JSON.parse(round.request.input).openingIds);
+    if (isVariants(m)) markProcessed(m, parseReq(m, round.request).openingIds);
     round.status = m.input.visibility === 'shared' && round.descriptor && round.attemptId ? 'publish-pending' : 'complete';
     delete round.error; delete round.rateLimited;
     await persist(m.root, m.key, m.saved);
@@ -862,7 +856,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
           const covById = new Map(currentCov.perOpening.map(item => [item.openingId, item]));
           const uncovered = new Set(getAiVariantsCoverage(m.input, previousFor(m), { targetVariants: 1 }).remainingIds);
           const prevIssues = m.saved.rounds.at(-1)?.result?.issues ?? [];
-          const refinementIds = m.version === EDITOR_GRADE_VERSION
+          const refinementIds = isEditorGradeVersion(m.version)
             ? new Set(prevIssues.filter(i => SIBLING_REFINEMENT_CODES.has(i.code) && i.openingId).map(i => i.openingId))
             : new Set();
           const targets = attempt === 0
@@ -945,7 +939,7 @@ export function createAiStructurePlans({ readInput = createStructurePlanInputRea
     if (jobs.has(key)) return view(m, 'running');
     const interrupted = last?.status === 'running';
     if (m.blocked || !isVariants(m) || !last || !(last.status === 'failed' || interrupted) || request.taskKey !== m.key) throw new HttpError(409, '没有可重试的失败批次，请刷新当前方案');
-    const body = JSON.parse(last.request.input);
+    const body = parseReq(m, last.request);
     const options = { openingIds: body.openingIds, passNumber: last.passNumber, correction: last.correction === true, feedback: body.feedback ?? [], retry: true };
     let prepared = await nextRound(m, options);
     const existing = savedReply(last);

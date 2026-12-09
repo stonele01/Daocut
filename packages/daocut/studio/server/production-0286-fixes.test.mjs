@@ -779,9 +779,8 @@ test('Bug 6b: reviewedFrom trimmed/original plans and recovered cards stay concu
 });
 
 test('Bug 6d: v10 accepts native 3-core plans, applies reviewed trims safely on status/recover, and survives null review JSON', async t => {
-  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v12');
-  assert.ok(AI_STRUCTURE_VERSIONS.includes('ai-structure-plans-v11'));
-  assert.ok(AI_STRUCTURE_VERSIONS.includes('ai-structure-plans-v10'));
+  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v13');
+  for (const v of ['ai-structure-plans-v12', 'ai-structure-plans-v11', 'ai-structure-plans-v10']) assert.ok(AI_STRUCTURE_VERSIONS.includes(v));
   const dir = await makeTempDir(t, 'bug6-v10-');
   const root = join(dir, 'project');
   const remote = join(dir, 'remote');
@@ -897,7 +896,8 @@ test('Bug 6c: recovered product card with 10 saved plans retains full concurrent
     sharedAnalysis: shared,
     modelIdentity: async () => ({ provider: 'mock', model: 'mock-ai', endpoint: 'https://mock.invalid' }),
     modelClient: async args => {
-      const unitIds = JSON.parse(args.input).units.map(u => u.id);
+      const parsed = JSON.parse(args.input);
+      const unitIds = parsed.units ? parsed.units.map(u => u.id) : [...parsed.timeline.matchAll(/^\s*<([^\s>]+)/gm)].map(m => m[1]);
       const reply = { schema: AI_STRUCTURE_VERSION, prices: [], plans: [unitIds] };
       const rawText = JSON.stringify(reply);
       await args.onReceipt?.({

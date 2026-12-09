@@ -40,7 +40,7 @@ function makeCandidate({ id, sourceId = 's1', productId = 'p1', intervalId = 'i1
 }
 
 test('2.1 cross-interval soy milk composition allows joining return segments while enforcing buy-gift condition', () => {
-  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v12');
+  assert.equal(AI_STRUCTURE_VERSION, 'ai-structure-plans-v13');
   const cues = [
     { startMs: 0, endMs: 14000, text: '豆浆口感特别丝滑顺口' }, // interval 1 (0-14s)
     { startMs: 14000, endMs: 28000, text: '防脱洗发水插播不属豆浆' }, // interleaved shampoo!
@@ -81,7 +81,11 @@ test('2.1 cross-interval soy milk composition allows joining return segments whi
 
   const req = createAiStructureRequest(input, { version: AI_STRUCTURE_VERSION });
   const body = JSON.parse(req.input);
-  assert.ok(body.units.every(u => Number.isFinite(u.startMs) && Number.isFinite(u.endMs)));
+  assert.equal(typeof body.timeline, 'string');
+  const tags = [...body.timeline.matchAll(/^\s*<([^>]+)>/gmu)].map(m => m[1]);
+  assert.ok(tags.length > 0 && tags.every(tag => /@\d+(?:\.\d+)?/u.test(tag)));
+  const v12Body = JSON.parse(createAiStructureRequest(input, { version: 'ai-structure-plans-v12' }).input);
+  assert.ok(v12Body.units.every(u => Number.isFinite(u.startMs) && Number.isFinite(u.endMs)));
 
   const valid = validateAiStructureResponse(input, {
     schema: AI_STRUCTURE_VERSION,

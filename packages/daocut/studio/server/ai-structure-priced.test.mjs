@@ -107,7 +107,7 @@ test('missing price retry sends precise feedback once, preserves raw history, an
   const submitted = { ...request, confirmed: true, confirmationId: preview.confirmation.id };
   await Promise.all([service.retry(root, submitted), service.retry(root, submitted)]); await service.wait();
   assert.equal(calls.length, 2); assert.equal(calls[1].system, calls[0].system);
-  const feedback = calls[1].body.feedback.at(-1); assert.equal(feedback.code, 'AI_PRICE_AUDIT_INCOMPLETE'); assert.deepEqual(feedback.missingIds, ['c2']);
+  const feedback = calls[1].body.feedback.at(-1); assert.equal(feedback.code, 'AI_PRICE_AUDIT_INCOMPLETE'); assert.deepEqual(feedback.missingIds, ['U2']);
   const { feedback: _feedback, ...retryBody } = calls[1].body, { feedback: _oldFeedback, ...oldBody } = calls[0].body;
   assert.deepEqual(retryBody, oldBody, 'only validation feedback changes; material, targets and prior plans remain identical');
   const after = JSON.parse(await readFile(file, 'utf8')); assert.deepEqual(after.rounds.slice(0, 1), before.rounds);
@@ -136,9 +136,11 @@ test('old current labels do not override the contextual price review, and a pric
     return true;
   });
   const request = JSON.parse(createAiStructureRequest(input).input);
-  assert.deepEqual(request.transcript[4], [124, input.engineInput.cues[4].text]);
+  assert.match(request.timeline, new RegExp(`124\\|${input.engineInput.cues[4].text}`));
   assert.equal(request.rules.maxVariantsPerOpening, 3);
-  assert.deepEqual(request.units.find(unit => unit.id === 'c2').cueRange, [122, 122]);
+  const v12Req = JSON.parse(createAiStructureRequest(input, { version: 'ai-structure-plans-v12' }).input);
+  assert.deepEqual(v12Req.transcript[4], [124, input.engineInput.cues[4].text]);
+  assert.deepEqual(v12Req.units.find(unit => unit.id === 'c2').cueRange, [122, 122]);
 });
 
 test('v12 discards a price-audit row for an eligible ordinary unit without changing its normal use', () => {
@@ -279,7 +281,7 @@ test('v9 references exact transcript text, preserves differing wording, and v8 r
   const input = fixture();
   const legacy = JSON.parse(createAiStructureRequest(input, {version: 'ai-structure-plans-v8'}).input);
   assert.ok(legacy.units.every(unit => typeof unit.text === 'string'));
-  const modern = JSON.parse(createAiStructureRequest(input).input);
+  const modern = JSON.parse(createAiStructureRequest(input, { version: 'ai-structure-plans-v9' }).input);
   assert.ok(modern.units.length > 0 && modern.units.every(unit => !Object.hasOwn(unit, 'text')));
   assert.deepEqual(modern.transcript, legacy.transcript);
   const changed = input.engineInput.candidates[0];
@@ -289,8 +291,10 @@ test('v9 references exact transcript text, preserves differing wording, and v8 r
   input.engineInput.cueIndices.unshift(119);
   changed.cueRange = [119, 120];
   changed.text = 'Brand Name';
-  const revised = JSON.parse(createAiStructureRequest(input).input);
+  const revised = JSON.parse(createAiStructureRequest(input, { version: 'ai-structure-plans-v9' }).input);
   assert.equal(revised.units.find(unit => unit.id === changed.id).text, changed.text);
+  const v13Revised = JSON.parse(createAiStructureRequest(input).input);
+  assert.match(v13Revised.timeline, /:: Brand Name/);
 });
 
 test('v9 applies the input limit to the compact request including the full transcript', () => {
@@ -298,7 +302,8 @@ test('v9 applies the input limit to the compact request including the full trans
   first.text = engine.cues[0].text = '衣'.repeat(11000);
   for (let i = 0; i < 6; i++) engine.candidates.push({ ...first, id: 'overlap-' + i });
   assert.throws(() => createAiStructureRequest(input, { version: 'ai-structure-plans-v8' }), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });
-  assert.ok(JSON.parse(createAiStructureRequest(input).input).units.length >= 6);
+  assert.ok(JSON.parse(createAiStructureRequest(input, { version: 'ai-structure-plans-v9' }).input).units.length >= 6);
+  assert.match(JSON.parse(createAiStructureRequest(input).input).timeline, /<U\d+/);
   first.text = engine.cues[0].text = '衣'.repeat(45000);
   assert.throws(() => createAiStructureRequest(input), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });
 });

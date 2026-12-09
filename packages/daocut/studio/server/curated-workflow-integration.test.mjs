@@ -64,13 +64,24 @@ test('new video prepares, analyzes, composes different-length structures, reopen
   let requestedSequences, requestedTexts;
   const modelClient = async ({ system, input }) => {
     const body = JSON.parse(input);
-    if (body.units) {
+    if (body.units || body.timeline) {
       counts.composition++;
       assert.equal(system, aiStructurePrompt(AI_STRUCTURE_VERSION), 'The production request must carry the current reference examples');
       assert.equal(body.previous, undefined);
-      const id = index => body.units.find(unit => unit.cueRange?.[0] === index)?.id;
+      const id = index => {
+        if (body.units) return body.units.find(unit => unit.cueRange?.[0] === index)?.id;
+        let activeCue = null;
+        for (const line of String(body.timeline ?? '').split('\n')) {
+          const cueMatch = /^(\d+)\|/u.exec(line);
+          if (cueMatch) { activeCue = Number(cueMatch[1]); continue; }
+          const unitMatch = /^\s*<([A-Za-z_]+\d+)\b/u.exec(line);
+          if (unitMatch && activeCue === index) return unitMatch[1];
+        }
+        return undefined;
+      };
       assert.deepEqual(new Set(body.openingIds), new Set([id(0), id(4)]));
-      assert.ok(body.units.every(unit => unit.subject === 'self'));
+      if (body.units) assert.ok(body.units.every(unit => unit.subject === 'self'));
+      else assert.equal(/\bsubj=/u.test(body.timeline), false);
       requestedSequences = [[id(0), id(1), id(5)], [id(4), id(2), id(3), id(5)]];
       requestedTexts = [[0, 1, 5], [4, 2, 3, 5]].map(seq => seq.map(index => cues[index].text));
       return { schema: AI_STRUCTURE_VERSION, prices: [1, 3].map(i => ({ id: id(i), kind: 'current', evidence: [i] })), plans: requestedSequences };

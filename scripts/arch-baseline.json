@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T04:47:20.150Z",
+  "generatedAt": "2026-12-09T05:28:39.786Z",
   "limits": {
     "source": 400,
     "test": 800
@@ -33,8 +33,8 @@
     "packages/daocut/src/timeline.mjs": 1285,
     "packages/daocut/src/timeline.test.mjs": 1061,
     "packages/daocut/studio/server/ai-structure-order.mjs": 1040,
-    "packages/daocut/studio/server/ai-structure-plans.mjs": 1093,
-    "packages/daocut/studio/server/ai-structure-priced.mjs": 883,
+    "packages/daocut/studio/server/ai-structure-plans.mjs": 1087,
+    "packages/daocut/studio/server/ai-structure-priced.mjs": 876,
     "packages/daocut/studio/server/audio-cut-refiner.mjs": 456,
     "packages/daocut/studio/server/audio-speaker-anchor.mjs": 493,
     "packages/daocut/studio/server/captions.mjs": 481,
@@ -54,7 +54,7 @@
     "packages/daocut/studio/server/ops.mjs": 403,
     "packages/daocut/studio/server/plan-visual-gate.mjs": 438,
     "packages/daocut/studio/server/product-discovery.mjs": 680,
-    "packages/daocut/studio/server/product-final-price.mjs": 571,
+    "packages/daocut/studio/server/product-final-price.mjs": 569,
     "packages/daocut/studio/server/product-transcription.mjs": 599,
     "packages/daocut/studio/server/product-workflow.mjs": 683,
     "packages/daocut/studio/server/production-0286-fixes.test.mjs": 948,
@@ -75,7 +75,7 @@
     "packages/daocut/studio/server/subtitle-segments.mjs": 602,
     "packages/daocut/studio/server/text-structure.mjs": 1223,
     "packages/daocut/studio/server/transcripts.mjs": 490,
-    "packages/daocut/studio/server/upgrade-02100.test.mjs": 1204,
+    "packages/daocut/studio/server/upgrade-02100.test.mjs": 1203,
     "packages/daocut/studio/server/upgrade-02106-p1.test.mjs": 1256,
     "packages/daocut/studio/server/upgrade-0294.test.mjs": 3093,
     "packages/daocut/studio/server/whiteboard-ocr.mjs": 558,

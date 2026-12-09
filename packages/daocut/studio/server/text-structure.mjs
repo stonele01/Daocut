@@ -51,7 +51,7 @@ function hasSalvageableContent(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (Array.isArray(value.candidates) && value.candidates.length > 0) return true;
   if (Array.isArray(value.plans) && value.plans.length > 0) {
-    if (typeof value.schema === 'string' && /v(?:8|9|10|11|12)$/u.test(value.schema) && !Array.isArray(value.prices)) return false;
+    if (typeof value.schema === 'string' && /v(?:8|9|10|11|12|13)$/u.test(value.schema) && !Array.isArray(value.prices)) return false;
     return true;
   }
   if (Array.isArray(value.products) && Array.isArray(value.ranges) && (value.products.length > 0 || value.ranges.length > 0)) return true;

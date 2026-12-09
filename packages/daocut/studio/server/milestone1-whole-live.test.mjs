@@ -201,10 +201,20 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
         };
       }
       // Structure composition call for p_ok
+      const timeline = String(parsed.timeline ?? '');
+      const entries = [];
+      let curCue = null;
+      for (const line of timeline.split('\n')) {
+        const cm = /^(\d+)\|/u.exec(line);
+        if (cm) { curCue = Number(cm[1]); continue; }
+        const um = /^\s*<([^\s>]+)\s+\S+\s+\S+\s+([^\s>]+)/u.exec(line);
+        if (um && curCue !== null) entries.push({ id: um[1], cue: curCue, roles: um[2].split(',') });
+      }
+      const priceEntry = entries.find(u => u.roles.includes('price'));
       return {
-        schema: 'ai-structure-plans-v12',
-        prices: [{ id: parsed.units.find(u => u.roles.includes('price')).id, kind: 'current', evidence: [9] }],
-        plans: [parsed.units.map(u => u.id)],
+        schema: 'ai-structure-plans-v13',
+        prices: priceEntry ? [{ id: priceEntry.id, kind: 'current', evidence: [9] }] : [],
+        plans: [entries.map(u => u.id)],
       };
     },
   });
@@ -235,11 +245,19 @@ test('1.3 whole-live pipeline runs products in parallel, isolates failures, and 
     modelIdentity,
     modelClient: async req => {
       const parsed = JSON.parse(req.input);
-      const priceUnit = parsed.units.find(u => u.roles.includes('price'));
+      const entries = [];
+      let curCue = null;
+      for (const line of String(parsed.timeline ?? '').split('\n')) {
+        const cm = /^(\d+)\|/u.exec(line);
+        if (cm) { curCue = Number(cm[1]); continue; }
+        const um = /^\s*<([^\s>]+)\s+\S+\s+\S+\s+([^\s>]+)/u.exec(line);
+        if (um && curCue !== null) entries.push({ id: um[1], cue: curCue, roles: um[2].split(',') });
+      }
+      const priceUnit = entries.find(u => u.roles.includes('price'));
       return {
-        schema: 'ai-structure-plans-v12',
-        prices: priceUnit ? [{ id: priceUnit.id, kind: 'current', evidence: [priceUnit.cueRange[0]] }] : [],
-        plans: [parsed.units.map(u => u.id)],
+        schema: 'ai-structure-plans-v13',
+        prices: priceUnit ? [{ id: priceUnit.id, kind: 'current', evidence: [priceUnit.cue] }] : [],
+        plans: [entries.map(u => u.id)],
       };
     },
   });

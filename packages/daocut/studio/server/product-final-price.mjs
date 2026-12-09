@@ -506,12 +506,10 @@ export async function computeProjectPlanAudit(root, analysis, finalPrices) {
           const found = publicIdToProductId.get(cid);
           if (found) { pid = found; addPlanId(found, plan.id); }
         }
-        if (!pid) {
-          for (const pr of round?.response?.prices ?? round?.result?.prices ?? []) {
-            const found = publicIdToProductId.get(pr?.id);
-            if (found) { pid = found; break; }
-          }
-        }
+        if (!pid) for (const id of [
+          ...(Array.isArray(round?.openingIds) ? round.openingIds : []),
+          ...(Array.isArray(round?.result?.prices) ? round.result.prices : Array.isArray(round?.response?.prices) ? round.response.prices : []).map(pr => pr?.id),
+        ]) { const found = publicIdToProductId.get(id); if (found) { pid = found; break; } }
         if (!pid && typeof round?.request?.input === 'string') {
           try {
             const parsed = JSON.parse(round.request.input);

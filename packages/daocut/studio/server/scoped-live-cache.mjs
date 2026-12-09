@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mediaContentHash, mediaEditingIdentity } from '../../src/shared-media-reference.mjs';
-import { AI_STRUCTURE_VERSION } from './ai-structure.mjs';
+import { AI_STRUCTURE_VERSION, isEditorGradeVersion } from './ai-structure.mjs';
 import { writeAtomic } from './atomic.mjs';
 import { HttpError } from './http.mjs';
 import { withSavedAnalysisSupplements } from './live-analysis.mjs';
@@ -70,7 +70,7 @@ export function validateScopedLiveCache(payload) {
   }
   for (const plan of plans.values()) {
     need(shapeWithOptional(plan, ['id', 'version', 'productId', 'intervalId', 'startMs', 'endMs', 'durationMs', 'sourceDurationMs', 'speed', 'durationVariant', 'clips', 'priceReview', 'coreIds', 'coreLabels'], ['noPriceSeeding', 'hookImmediateReveal']) && /^[a-zA-Z0-9_-]+$/u.test(plan.id)
-      && plan.version === AI_STRUCTURE_VERSION && selected.has(plan.productId) && span(plan, source.durationMs)
+      && isEditorGradeVersion(plan.version) && selected.has(plan.productId) && span(plan, source.durationMs)
       && Number.isFinite(plan.durationMs) && plan.durationMs > 0 && integer(plan.sourceDurationMs) && Number.isFinite(plan.speed) && plan.speed > 0
       && ['short', 'standard', 'long'].includes(plan.durationVariant) && list(plan.coreIds) && object(plan.coreLabels)
       && (plan.noPriceSeeding === undefined || typeof plan.noPriceSeeding === 'boolean')
@@ -261,7 +261,7 @@ export async function buildScopedLiveCache(root, { sourceId, productIds, results
   for (const file of await readdir(journalPath)) {
     if (!/^[a-f0-9]{64}\.json$/u.test(file)) continue;
     const journal = await readJson(join(journalPath, file));
-    if (journal.version !== AI_STRUCTURE_VERSION || journal.sourceId !== sourceId || journal.key !== file.slice(0, -5)) continue;
+    if (!isEditorGradeVersion(journal.version) || journal.sourceId !== sourceId || journal.key !== file.slice(0, -5)) continue;
     for (const round of journal.rounds ?? []) {
       if (round.status !== 'complete' || (round.receipt?.httpStatus !== 200 && !round.response)) continue;
       for (const plan of round.result?.plans ?? []) {

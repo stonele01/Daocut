@@ -76,7 +76,7 @@ export function createAiVariantsRequest(input, { openingIds, targetVariants, tar
 }
 
 const isValidIdSequence = seq => Array.isArray(seq) && seq.length > 0 && seq.every(id => typeof id === 'string' && id.length > 0);
-function normalizeVariantPlans(plans) {
+export function normalizeVariantPlans(plans) {
   if (!Array.isArray(plans)) return plans;
   return plans.flatMap(entry => (Array.isArray(entry) && entry.length > 0 && entry.every(isValidIdSequence) ? entry : [entry]));
 }

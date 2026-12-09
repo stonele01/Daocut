@@ -46,7 +46,10 @@ test('backup restores current and historical AI rule versions, legacy plans and 
   const client = async ({ input }) => {
     calls++;
     const body = JSON.parse(input);
-    if (body.units) return { schema: AI_STRUCTURE_VERSION, plans: [body.units.map(u => u.id)], prices: [{ id: body.units[0].id, kind: 'current', evidence: [0] }] };
+    if (body.units || body.timeline) {
+      const ids = body.units ? body.units.map(u => u.id) : [...body.timeline.matchAll(/^\s*<([^\s>]+)/gmu)].map(m => m[1]);
+      return { schema: AI_STRUCTURE_VERSION, plans: [ids], prices: [{ id: ids[0], kind: 'current', evidence: [0] }] };
+    }
     return { schema: 'complete-speech-v1', candidates: rows.map(([, tags], n) => ({ firstCue: n, lastCue: n, tags,
       subject: { kind: 'self', evidence: [n] }, ...(n === 0 ? { price: { kind: 'current', evidence: [0] }, opening: { group: '饭盒介绍', followup: '说明保温卖点' } } : {}) })), issues: [] };
   };

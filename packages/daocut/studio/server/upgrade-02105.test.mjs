@@ -29,6 +29,7 @@ import {
   flexibleInput,
   validateAiPricedResponse,
 } from './ai-structure-priced.mjs';
+import { AI_STRUCTURE_VERSION } from './ai-structure.mjs';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
 
 const TMP_BASE = join(process.env.TEMP || process.env.TMP || tmpdir(), 'daocut-02105-tests');
@@ -661,7 +662,7 @@ test('0.2.105 P5: preflight blocks zero-current priced pools at 0 model calls, a
   const svcBlocked = createAiStructurePlans({
     readInput: async () => structuredClone(blockedInp),
     modelIdentity: async () => ({ provider: 'mock', model: 'fake', endpoint: 'https://mock.invalid' }),
-    modelClient: async () => { modelCallsBlocked++; return { schema: EDITOR_GRADE_VERSION, prices: [], plans: [] }; },
+    modelClient: async () => { modelCallsBlocked++; return { schema: AI_STRUCTURE_VERSION, prices: [], plans: [] }; },
   });
   const genBlocked = await svcBlocked.generate(rootBlocked, blockedInp.scope);
   assert.equal(genBlocked.status, 'unavailable');
@@ -712,7 +713,7 @@ test('0.2.105 P5: preflight blocks zero-current priced pools at 0 model calls, a
     modelClient: async () => {
       modelCallsEarly++;
       return {
-        schema: EDITOR_GRADE_VERSION,
+        schema: AI_STRUCTURE_VERSION,
         prices: [{ id: 'e2', kind: 'reference', evidence: [4] }, { id: 'e3', kind: 'current', evidence: [5] }],
         plans: [['e0', 'e1', 'e2', 'e4'], ['e0b', 'e1', 'e2', 'e4'], ['e0c', 'e1', 'e2', 'e4']],
       };

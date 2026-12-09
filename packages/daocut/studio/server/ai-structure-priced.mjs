@@ -5,21 +5,11 @@ import { inspectAiRequiredInput, createAiRequiredRequest } from './ai-structure-
 import { AI_STRUCTURE_VARIANTS_VERSION, validateAiStructureVariants, getAiVariantsCoverage } from './ai-structure-variants.mjs';
 import { isStandaloneIsolatedMicroPatch, isSuspenseOrAnchorContrastHook } from './ai-structure-order.mjs';
 import { extractCurrentPriceAmount } from './product-final-price.mjs';
-import {
-  buildGlobalMaterialRotation,
-  buildSiblingExclusionPool,
-  computeCrossOpeningBodyOverlapLimit,
-  CROSS_OPENING_MAX_BODY_OVERLAP_LONG,
-  CROSS_OPENING_MAX_BODY_OVERLAP_SHORT,
-  isRescuableAdvisoryPendingPrice,
-  validateSiblingVariantExclusion,
-  SIBLING_SUFFICIENT_CANDIDATES,
-  SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL,
-  SIBLING_MAX_POST_HOOK_OVERLAP_SHORT,
-} from './structure-composition.mjs';
+import { applyPostVisualPlanGate } from './plan-visual-gate.mjs';
+import { buildGlobalMaterialRotation, buildSiblingExclusionPool, computeCrossOpeningBodyOverlapLimit, CROSS_OPENING_MAX_BODY_OVERLAP_LONG, CROSS_OPENING_MAX_BODY_OVERLAP_SHORT, isRescuableAdvisoryPendingPrice, validateSiblingVariantExclusion, SIBLING_SUFFICIENT_CANDIDATES, SIBLING_MAX_POST_HOOK_OVERLAP_NORMAL, SIBLING_MAX_POST_HOOK_OVERLAP_SHORT } from './structure-composition.mjs';
 import { classifyCoreTiers, hasNumericPriceDigit, isHostConfirmedSpeech, isLiveInteractionPurchaseFiller, isPriceComparisonText, isSoftAudienceRecommendation, isVisualTagRejected } from './speech-granularity.mjs';
 import { isPureRestoreOriginalPriceQuote } from './spoken-price.mjs';
-import { applyPostVisualPlanGate } from './plan-visual-gate.mjs';
+import { INLINE_TRANSCRIPT_VERSION, INLINE_TRANSCRIPT_PROMPT, encodeInlineStructureRequest, decodeInlineStructureValue, decodeInlinePriceAudit } from './ai-structure-inline.mjs';
 
 export const AI_STRUCTURE_PRICED_VERSION = 'ai-structure-plans-v8';
 export const AI_STRUCTURE_PRICED_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v8.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
@@ -31,17 +21,20 @@ export const WHOLE_LIVE_VERSION = 'ai-structure-plans-v11';
 export const WHOLE_LIVE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v11.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
 export const EDITOR_GRADE_VERSION = 'ai-structure-plans-v12';
 export const EDITOR_GRADE_PROMPT = (await readFile(new URL('./prompts/03-compose-structure-v12.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim();
-export const isFlexibleVersion = version => version === FLEXIBLE_VERSION || version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION || version === EDITOR_GRADE_VERSION;
+export { INLINE_TRANSCRIPT_VERSION, INLINE_TRANSCRIPT_PROMPT };
+export const isEditorGradeVersion = version => version === EDITOR_GRADE_VERSION || version === INLINE_TRANSCRIPT_VERSION;
+export const isFlexibleVersion = version => version === FLEXIBLE_VERSION || version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION || isEditorGradeVersion(version);
 export function flexibleInput(input, version = FLEXIBLE_VERSION) {
   return {
     ...input,
     engineInput: {
       ...input.engineInput,
       flexibleClosing: true,
-      allowAdditionalCores: version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION || version === EDITOR_GRADE_VERSION,
-      wholeLiveRules: version === WHOLE_LIVE_VERSION || version === EDITOR_GRADE_VERSION,
-      optionalIntro: version === EDITOR_GRADE_VERSION,
-      editorGradeRules: version === EDITOR_GRADE_VERSION,
+      allowAdditionalCores: version === MULTI_CORE_VERSION || version === WHOLE_LIVE_VERSION || isEditorGradeVersion(version),
+      wholeLiveRules: version === WHOLE_LIVE_VERSION || isEditorGradeVersion(version),
+      optionalIntro: isEditorGradeVersion(version),
+      editorGradeRules: isEditorGradeVersion(version),
+      inlineTranscript: version === INLINE_TRANSCRIPT_VERSION,
     },
   };
 }
@@ -87,6 +80,7 @@ export function canPromoteReferenceToCurrent(cand, decision, range, vt = null) {
 }
 
 function pricedVersion(engineInput) {
+  if (engineInput.inlineTranscript) return INLINE_TRANSCRIPT_VERSION;
   if (engineInput.editorGradeRules) return EDITOR_GRADE_VERSION;
   if (engineInput.wholeLiveRules) return WHOLE_LIVE_VERSION;
   if (engineInput.allowAdditionalCores) return MULTI_CORE_VERSION;
@@ -184,6 +178,10 @@ export function createAiPricedRequest(input, options = {}) {
     const coreIdSet = new Set(eligibleItems.filter(item => item.review.roles.includes('core')).map(item => item.candidateId));
     const singleTarget = body.openingIds.length === 1 ? body.openingIds[0] : null;
     const siblingExclusion = {};
+    const priorPrices = options.previousPrices instanceof Map ? options.previousPrices
+      : Array.isArray(options.previousPrices) && options.previousPrices.length
+        ? new Map(options.previousPrices.filter(p => p && typeof p.id === 'string').map(p => [p.id, p]))
+        : null;
     for (const openingId of body.openingIds) {
       const priorForOpening = (body.previous ?? []).filter(seq => Array.isArray(seq) && seq[0] === openingId);
       if (!priorForOpening.length) continue;
@@ -192,11 +190,6 @@ export function createAiPricedRequest(input, options = {}) {
         const hasPrimary = seq.some(id => coreIdSet.has(id) && coreTiers?.get(id) === 'primary');
         fissionBucket[hasPrimary ? 'primary' : 'secondary'] += 1;
       }
-      const priorPrices = options.previousPrices instanceof Map
-        ? options.previousPrices
-        : Array.isArray(options.previousPrices) && options.previousPrices.length
-          ? new Map(options.previousPrices.filter(p => p && typeof p.id === 'string').map(p => [p.id, p]))
-          : null;
       const pool = buildSiblingExclusionPool({
         openingId,
         previousSequences: priorForOpening,
@@ -220,11 +213,6 @@ export function createAiPricedRequest(input, options = {}) {
       ? options.previous
       : (Array.isArray(body.previous) ? body.previous : []);
     if (allPrevious.length > 0) {
-      const priorPrices = options.previousPrices instanceof Map
-        ? options.previousPrices
-        : Array.isArray(options.previousPrices) && options.previousPrices.length
-          ? new Map(options.previousPrices.filter(p => p && typeof p.id === 'string').map(p => [p.id, p]))
-          : null;
       const rot = buildGlobalMaterialRotation({
         previousSequences: allPrevious,
         eligibleItems,
@@ -255,9 +243,13 @@ export function createAiPricedRequest(input, options = {}) {
       if (original === unit.text) delete unit.text;
     }
   }
-  const system = input.engineInput.editorGradeRules ? EDITOR_GRADE_PROMPT : input.engineInput.wholeLiveRules ? WHOLE_LIVE_PROMPT : input.engineInput.allowAdditionalCores ? MULTI_CORE_PROMPT : input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT;
-  const request = { system, input: JSON.stringify({ rules, units, transcript, ...variable }) };
-  if (Buffer.byteLength(request.system + request.input, 'utf8') > 128000) throw Object.assign(Error('完整话术及报价上下文超过本轮输入预算，未截断素材或发送请求'), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });
+  const request = input.engineInput.inlineTranscript
+    ? encodeInlineStructureRequest({ rules, units, transcript, variable, engineInput: input.engineInput })
+    : { system: input.engineInput.editorGradeRules ? EDITOR_GRADE_PROMPT : input.engineInput.wholeLiveRules ? WHOLE_LIVE_PROMPT : input.engineInput.allowAdditionalCores ? MULTI_CORE_PROMPT : input.engineInput.flexibleClosing ? FLEXIBLE_PROMPT : AI_STRUCTURE_PRICED_PROMPT, input: JSON.stringify({ rules, units, transcript, ...variable }) };
+  if (Buffer.byteLength(request.system + request.input, 'utf8') > 128000) {
+    const error = Object.assign(Error('完整话术及报价上下文超过本轮输入预算，未截断素材或发送请求'), { code: 'AI_STRUCTURE_INPUT_TOO_LARGE' });
+    throw Object.defineProperty(error, 'lookupRequest', { value: request });
+  }
   return request;
 }
 
@@ -634,6 +626,7 @@ function checkedContent(input, sequences, inspected, options = {}) {
 export function validateAiPricedResponse(input, value, options = {}) {
   if (!record(value) || value.schema !== pricedVersion(input.engineInput) || !Array.isArray(value.plans)
     || Object.keys(value).some(key => !['schema', 'prices', 'plans'].includes(key))) invalid('新版拼结构只返回schema、prices报价核对和plans编号数组');
+  if (input.engineInput.inlineTranscript) value = decodeInlineStructureValue(input.engineInput, value);
   const inspected = inspectAiPricedInput(input.engineInput);
   const priceCheck = checkedPrices(input, value.prices, inspected), prices = priceCheck.decisions;
   const checked = checkedContent(input, value.plans, inspected, { ...options, priceDecisions: prices });
@@ -656,7 +649,7 @@ export function validateAiPricedResponse(input, value, options = {}) {
   const cueText = new Map(input.engineInput.cues.map((cue, i) => [input.engineInput.cueIndices?.[i] ?? i, cue.text]));
   const audits = [];
   for (const audit of options.priceAudits ?? []) {
-    try { audits.push(checkedPrices(input, audit, inspected).decisions); }
+    try { audits.push(checkedPrices(input, input.engineInput.inlineTranscript ? decodeInlinePriceAudit(input.engineInput, audit) : audit, inspected).decisions); }
     catch { /* An incomplete audit cannot support another plan. */ }
   }
   const editorGrade = Boolean(input.engineInput.editorGradeRules);

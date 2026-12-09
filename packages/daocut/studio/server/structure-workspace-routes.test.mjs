@@ -47,8 +47,13 @@ async function fixture(t, { semantics = true } = {}) {
     transcribe() { throw Error('No transcription'); }, modelIdentity: { provider: 'mock', model: 'simulated-structure', endpoint: 'https://mock.invalid' },
     modelClient(request) {
       modelRequests.push(request); assert.match(request.system, /openingIds.*最多3条/);
-      const body = JSON.parse(request.input), ids = body.units.map(unit => unit.id);
-      return { schema: AI_STRUCTURE_VERSION, prices: body.units.filter(unit => unit.roles.includes('price')).map(unit => ({ id: unit.id, kind: unit.price.kind, evidence: unit.price.evidence.map(offset => unit.cueRange[0] + offset) })), plans: [[0, 2, 3], [1, 0, 2, 3], [2, 0, 3]].map(row => row.map(unit => ids[unit])).filter(row => body.openingIds.includes(row[0])) };
+      const body = JSON.parse(request.input);
+      if (body.units) {
+        const ids = body.units.map(unit => unit.id);
+        return { schema: AI_STRUCTURE_VERSION, prices: body.units.filter(unit => unit.roles.includes('price')).map(unit => ({ id: unit.id, kind: unit.price.kind, evidence: unit.price.evidence.map(offset => unit.cueRange[0] + offset) })), plans: [[0, 2, 3], [1, 0, 2, 3], [2, 0, 3]].map(row => row.map(unit => ids[unit])).filter(row => body.openingIds.includes(row[0])) };
+      }
+      const ids = [...body.timeline.matchAll(/^\s*<([^\s>]+)/gmu)].map(m => m[1]);
+      return { schema: AI_STRUCTURE_VERSION, prices: [{ id: ids[2], kind: 'current', evidence: [2] }], plans: [[0, 2, 3], [1, 0, 2, 3], [2, 0, 3]].map(row => row.map(unit => ids[unit])).filter(row => body.openingIds.includes(row[0])) };
     },
   } });
   studio = await start();
@@ -116,8 +121,14 @@ test('default Studio routes use the third AI prompt for one lecture, reuse publi
   assert.equal(state.generationMethod, 'ai'); assert.equal(f.claims(), count + 1); assert.equal(f.modelRequests.length, 1);
   assert.deepEqual(state.plans.map(plan => plan.sourceDurationMs), [21000, 21000, 26000]);
   assert.ok(state.plans.every(plan => plan.speed === 1.3 && plan.durationMs >= 15000 && plan.durationMs <= 40000));
-  const aiInput = JSON.parse(f.modelRequests[0].input); assert.equal(aiInput.units.length, 4); assert.equal(Object.hasOwn(aiInput, 'transcript'), true);
-  assert.ok(aiInput.units.every(unit => typeof unit.id === 'string' && Array.isArray(unit.cueRange) && unit.durationMs > 0));
+  const aiInput = JSON.parse(f.modelRequests[0].input);
+  if (aiInput.units) {
+    assert.equal(aiInput.units.length, 4); assert.equal(Object.hasOwn(aiInput, 'transcript'), true);
+    assert.ok(aiInput.units.every(unit => typeof unit.id === 'string' && Array.isArray(unit.cueRange) && unit.durationMs > 0));
+  } else {
+    assert.equal(typeof aiInput.timeline, 'string');
+    assert.equal([...aiInput.timeline.matchAll(/^\s*<[^\s>]+/gmu)].length, 4);
+  }
   assert.ok(!f.modelRequests[0].input.includes('返场'));
   assert.ok(state.plans.every(plan => plan.scope.intervalId === f.request.intervalId && plan.clips.every(c => c.endMs <= 60000 && !c.text.includes('返场'))));
   assert.deepEqual((await f.api(f.planPath(f.request))).plans, state.plans); assert.equal(f.claims(), count + 1);

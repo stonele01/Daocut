@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { createAiStructurePlans } from './ai-structure-plans.mjs';
 import { AI_STRUCTURE_VERSION as currentVersion, aiStructurePrompt, createAiStructureRequest as requestForVersion, validateAiStructureResponse } from './ai-structure.mjs';
+import { decodeInlineRequestMeta } from './ai-structure-inline.mjs';
 import { inspectAiCuratedInput, OPENING_SELECTION_VERSION, getAiCuratedCoverage } from './ai-structure-curated.mjs';
 import { inspectAiVariantsInput, validateAiStructureVariants } from './ai-structure-variants.mjs';
 import { sharedHash } from './shared-analysis.mjs';
@@ -85,7 +86,7 @@ test('v6 accepts only selected opening IDs, restores exact boundaries, and accep
 for (const count of [35, 50]) test(`${count} selected openings are covered in bounded groups; reopen never calls the model`, async t => {
   const root = await rootFor(t), f = fixture(70, count), calls = [];
   const service = createAiStructurePlans({ readInput: async () => f, modelIdentity: { model: 'mock', maxOutputTokens: 65536 }, modelClient: async args => {
-    const body = JSON.parse(args.input); calls.push(body); assert.equal(args.purpose, 'curated-composition');
+    const body = decodeInlineRequestMeta(f.engineInput, JSON.parse(args.input)); calls.push(body); assert.equal(args.purpose, 'curated-composition');
     assert.equal(body.previous, undefined); return currentResponse(body.openingIds.map(id => sequence(f, id)));
   } });
   const state = await service.status(root, f.scope);
@@ -119,7 +120,7 @@ test('saved v5 seeds and results retain their IDs and bytes; explicit new v6 req
   await mkdir(join(root, '.film/ai-structure-plans'), { recursive: true }); const file = join(root, '.film/ai-structure-plans', `${key}.json`), bytes = JSON.stringify(saved);
   await writeFile(file, bytes);
   const calls = [], service = createAiStructurePlans({ readInput: async () => f, modelIdentity: { model: 'mock' }, modelClient: async args => {
-    const body = JSON.parse(args.input); calls.push(body); return currentResponse(body.openingIds.map(id => sequence(f, id)));
+    const body = decodeInlineRequestMeta(f.engineInput, JSON.parse(args.input)); calls.push(body); return currentResponse(body.openingIds.map(id => sequence(f, id)));
   } });
   const old = await service.status(root, f.scope); assert.deepEqual(old.plans.map(p => p.id), [seedPlan.id, result.plans[0].id]);
   const request = { ...f.scope, rulesVersion: currentVersion }, before = await service.status(root, request);

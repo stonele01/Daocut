@@ -25,7 +25,8 @@ test('all three runtime prompts preserve the complete reviewed judgment requirem
   assert.equal(ai.aiStructurePrompt('ai-structure-plans-v6'), await curated('03-compose-structure-v6.txt'));
   assert.equal(ai.aiStructurePrompt('ai-structure-plans-v7'), await required('03-compose-structure-v7.txt'));
   assert.equal(ai.aiStructurePrompt('ai-structure-plans-v8'), await required('03-compose-structure-v8.txt'));
-  assert.equal(ai.AI_STRUCTURE_VERSION, 'ai-structure-plans-v12');
+  assert.equal(ai.AI_STRUCTURE_VERSION, 'ai-structure-plans-v13');
+  assert.match(ai.aiStructurePrompt('ai-structure-plans-v12'), /只用units已有编号整条取用/);
   assert.equal(text.PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, await required('02-analyze-speech-curated-v3.txt'));
   assert.notEqual(text.textStructureCachePrompt(text.TEXT_STRUCTURE_PROMPT), text.textStructureCachePrompt(text.PREVIOUS_TEXT_STRUCTURE_PROMPT));
 });
@@ -89,7 +90,7 @@ test('current rules prioritize sentence-sized complete material and price-compar
   const current = ai.createAiStructureRequest(input);
   assert.match(current.system, /每个指定开头累计最多3条/);
   assert.match(current.system, /黄金5段式/);
-  assert.match(current.system, /只用units已有编号整条取用/);
+  assert.match(current.system, /只用已有单元短编号整条取用/);
 });
 test('shared child ranges retain their locally mapped parent provenance', () => {
   const output = localize([{ candidateId: 'public', parentCandidateId: 'public', sourceId: 'remote', startMs: 10, endMs: 20 }], {
