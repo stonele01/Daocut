@@ -6,19 +6,30 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1（`8aaa8b1`、`a5d4c25`、`585411e`）、v2 导演升级（`c0e607f`、`706354d`）以及本次 **技能级双风格自动包装提交**，**均尚未推送 `origin`（按纪律待用户授权再推）**；工作区内另留有外部并行的 12 项非包装未提交改动（含 `live-analysis.mjs`、`text-structure.mjs`、`StructureWorkspace.tsx` 等），本次未予触碰或混提。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1 / v2 / 技能级双风格（`8aaa8b1`、`a5d4c25`、`585411e`、`c0e607f`、`706354d`、`5a1203a`、`8cf266c`），以及本次 **步骤 02 `96 KB` 单窗扩容（兼 `32 KB` 老缓存复用）+ 前端只读「好片优先」排序**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
 - **架构门禁与测试状态**：
-  - 所有包装模块全部控制在 `<= 391` 行（0 违规）；工作区 `npx pnpm@9.15.9 check:arch` 唯一报红为外部并行改动导致 [`StructureWorkspace.tsx`](../packages/daocut/studio/ui/src/components/StructureWorkspace.tsx) 超基线 +2 行（`842 > 840`）。`npx pnpm@9.15.9 audit:public --no-secrets`（0 告警）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）。
-  - 定向包装与 `0.2.107` 零间隔导出套件：**55/55 通过**；全仓快测 `npx pnpm@9.15.9 test:fast` 实测 **363 个文件全部通过（105.5s，0 失败）**。
+  - 架构门禁 `npx pnpm@9.15.9 check:arch`（`--strict`）全绿（0 违规、0 冗余白名单；收紧基线：`text-structure.mjs: 1223`、`StructureWorkspace.tsx: 839`）。`npx pnpm@9.15.9 audit:public --no-secrets`（1322 文件 0 告警）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）；`npx pnpm@9.15.9 build` 通过。
+  - 定向单测、3 套浏览器界面回归与全仓快测 `npx pnpm@9.15.9 test:fast` 实测 **363 个文件全部通过（105.0s，0 失败）**；`12.3` 隔离实测 `81 -> 40` 窗口且老 `32 KB` 缓存 `40/40` 零请求复用；只读 Codex CLI 独立审查发现已全部关闭。
   - 自动包装技能双风格展示导出实测通过（`兰花油_技能高燃炸场版` 与 `光颜御肌精华露_技能测评种草版`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
 - **审计与未验证项**：
   1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
   2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**；
-  3. 自动包装双草稿尚待用户在剪映打开核对听感与花字/卡片效果，且**当前环境未挂载只读 Codex MCP**；另需等工作区外部并行改动收口 [`StructureWorkspace.tsx`](../packages/daocut/studio/ui/src/components/StructureWorkspace.tsx) `<= 840` 行后恢复 `check:arch` 全绿。
+  3. 自动包装双草稿尚待用户在剪映打开核对听感与花字/卡片效果；另后续若推进「步骤 `03` 单份带标记原文降 token」优化，须按新增规则版本保留 `v12` 兼容。
 - **下一步路线**：
   - 用户剪映验片后按实测反馈微调参数，并按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 先拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 再挂「自动包装」UI 预设开关。
 
 ## 最近阶段记录
+
+### 2026-12-09 步骤 02 `96 KB` 单窗扩容（兼 `32 KB` 老缓存复用）+ 前端只读「好片优先」排序
+
+- **后端窗口扩容与零重跑兼容**：
+  - 新增 [`text-structure-window-policy.mjs`](../packages/daocut/studio/server/text-structure-window-policy.mjs)（`34L`），将步骤 02 默认窗口预算从 `32 KB`（`32768`）放宽到 `96 KB`（`98304`，`contextCues: 2`），并通过 `compatibleTextStructureWindowPolicies` 为默认配置保留对老 `32768`（含 `contextCues: 2`）完成缓存与断点尝试的向后识别（自定义窗口配置仍严格失效）。
+  - 同步收敛 [`text-structure.mjs`](../packages/daocut/studio/server/text-structure.mjs)（`1223L`）与 [`live-analysis.mjs`](../packages/daocut/studio/server/live-analysis.mjs)（`1032L`），确保 `view()`、`startInner()` 断点续跑、[`product-workflow.mjs`](../packages/daocut/studio/server/product-workflow.mjs)（`683L`）在失败后 `retry` 与明确 `rerun` 间各自对齐 `32 KB`/`96 KB` 次数与身份，`existingSharedContract()` 如实上报原窗口契约。
+- **前端只读「好片优先」排序**：
+  - 新增 [`structure-plan-rank.ts`](../packages/daocut/studio/ui/src/lib/structure-plan-rank.ts)（`249L`）与 [`StructurePlanToolbar.tsx`](../packages/daocut/studio/ui/src/components/StructurePlanToolbar.tsx)（`102L`），并接入 [`StructureWorkspace.tsx`](../packages/daocut/studio/ui/src/components/StructureWorkspace.tsx)（`839L`，保持 CRLF）：纯内存对「价格对比/福利开头、合规时长、完整度、待解释承诺/半截句/明显后台杂句/口播重复」打分置顶（不把「把运费取消了」误判为杂句），不改 `.film/` 存档、`plans.plans` 原序、方案编号与导出绑定，切换排序时保留已展开开头分组。
+- **本阶段实测结果（`.tmp/` 隔离目录 + 只读核对 `12.3`）**：
+  - `12.3` 整场 30 品 / 40 讲解段 / 4157 条字幕实测：步骤 02 分窗总数由 **81 降为 40**（全 40 段均单窗打完，最大 89,259 字节），40 个老 `32 KB` 缓存实测 `40/40` `stale: false` 零请求复用；21 组 `12.3` 方案实测排序正常把含半截句方案沉底。
+  - 只读 Codex CLI 独立审查（`v0.172.0`）指出的 `failed 32 KB` + `rerun` 计划身份漂移与切排序折叠展开组两项问题已全修并补齐工作流与浏览器回归；`check:arch --strict`、`typecheck`、`build`、`audit:public --no-secrets`、3 套浏览器回归与 `test:fast`（**363 文件、105.0s、0 失败**）全部通过。
 
 ### 2026-12-09 自动包装技能级双风格扩展（`skill-viral` & `skill-editorial`）
 

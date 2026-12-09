@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T03:48:09.378Z",
+  "generatedAt": "2026-12-09T04:47:20.150Z",
   "limits": {
     "source": 400,
     "test": 800
@@ -73,7 +73,7 @@
     "packages/daocut/studio/server/structure-export-media.mjs": 417,
     "packages/daocut/studio/server/structure-plans.mjs": 1071,
     "packages/daocut/studio/server/subtitle-segments.mjs": 602,
-    "packages/daocut/studio/server/text-structure.mjs": 1226,
+    "packages/daocut/studio/server/text-structure.mjs": 1223,
     "packages/daocut/studio/server/transcripts.mjs": 490,
     "packages/daocut/studio/server/upgrade-02100.test.mjs": 1204,
     "packages/daocut/studio/server/upgrade-02106-p1.test.mjs": 1256,
@@ -99,7 +99,7 @@
     "packages/daocut/studio/ui/src/components/settings/SettingsModal.tsx": 522,
     "packages/daocut/studio/ui/src/components/SkillsLibrary.tsx": 488,
     "packages/daocut/studio/ui/src/components/SourcePreview.tsx": 827,
-    "packages/daocut/studio/ui/src/components/StructureWorkspace.tsx": 840,
+    "packages/daocut/studio/ui/src/components/StructureWorkspace.tsx": 839,
     "packages/daocut/studio/ui/src/components/SubtitleInspector.tsx": 875,
     "packages/daocut/studio/ui/src/components/SubtitleRow.tsx": 420,
     "packages/daocut/studio/ui/src/components/Timeline.tsx": 4995,
