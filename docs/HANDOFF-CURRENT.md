@@ -6,11 +6,13 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E、阶段 F、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序、步骤 03 `v13` 单份带标记原文与短 ID 编解码（`c3c15f4`）、步骤 02/03 源头加固（`33e68cf`），以及本轮 **测试基线对齐（`d866895`）与步骤 01 拆品紧凑行编码 + `120 KB` 大窗 + 精简提示词优化（`4a18aaa`）**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E、阶段 F、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序、步骤 03 `v13`（`c3c15f4`）、步骤 02/03 源头加固（`33e68cf`）、测试基线对齐（`d866895`）、步骤 01 拆品紧凑行编码 + `120 KB` 大窗 + 精简提示词（`4a18aaa`、`1a06bc5`），以及本轮 **步骤 03 拼结构提示词瘦身升级 `v14`（`fdc7e0c`，保持 `medium` 档与 `v13` 零 API 复用）**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
 - **架构门禁与测试状态**：
-  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；收紧基线：`product-discovery.mjs: 677`、`scoped-live-cache.mjs: 473`、`upgrade-02100.test.mjs: 1201`）；新增 [`product-discovery-encoding.mjs`](../packages/daocut/studio/server/product-discovery-encoding.mjs)（`109L`）与冻结提示词 [`01-discover-products-v6.txt`](../packages/daocut/studio/server/prompts/01-discover-products-v6.txt)。
-  - 最新改动后全仓实测：`.tmp/packaging-verify/` 中 7 个临时工程目录已清理（释放 `218.69 MB`，保留 `packaging-verify/out/`、`packaging-assets/`、`v13-live-trial/`、`live-1203-client/`，D 盘可用 `23.81 GB`）；全仓 `npx pnpm@9.15.9 test:fast` **365 文件（97.5s，1991 pass / 0 fail）**、`npx pnpm@9.15.9 typecheck`（3/3 工程通过）、`check-arch --strict`（0 违规）；独立只读审查 **NO BLOCKING FINDINGS**（已关闭审查指出的 P1 JSON 转义字节预算与 P2 缺失 `policy.maxBytes` 回退）。
-  - 隔离验证与 `12.3` 真机复测（`.tmp/discovery-v7-verify/`，`deepseek-flash`）：老 `12.3` `24 KB + v6` 缓存零 API 复用通过（`stale: false`、`cached: true`、`apiCalls: 0`，`existingSharedContract` 保持 `maxBytes: 24000` 且无 `cueEncoding`，17 窗老共享导包 `importShared` 零 API 还原 `30` 品 / `40` 区间）；新版 `120 KB + compact-lines-v1` 实测整场 **`17 -> 2` 窗（`184.6s`）**，输入 token **`169,660 -> 67,247`（-60.4%）**、输出/思考 token **`254,183 -> 41,107`（-83.8%）**、单窗峰值思考 **`22,124`**（远低于 `45,000` 警戒线），产出 `18` 个规范去重商品 / `22` 个实讲区间（消除开场巡览与尾段未谈成价格剧透假卡，合并「小欧包/排骨版羽绒服」等跨窗碎片，`0` 漏品）。
+  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；[`03-compose-structure-v13.txt`](../packages/daocut/studio/server/prompts/03-compose-structure-v13.txt) 与 `v1`–`v12`、`structure-export-history.mjs` 与 `DEEPSEEK_COMPOSITION_POLICY`（`medium`）均保持原样）。
+  - 最终编辑后全仓实测：[`03-compose-structure-v14.txt`](../packages/daocut/studio/server/prompts/03-compose-structure-v14.txt) 终稿 `5,360 B`（较 `v13` `12,739 B` 瘦身 **57.9%**）；全仓 `npx pnpm@9.15.9 test:fast` **365 文件（95.5s，packages/daocut 1991 pass / 0 fail）**、`npx pnpm@9.15.9 typecheck`（3/3 工程通过）、`npx pnpm@9.15.9 build`（UI + 桌面 Shell 通过）、`check-arch --strict`（0 违规）；独立只读审查 **NO BLOCKING FINDINGS**（仅 1 条非阻断 JSDoc `v13/v14` 注释微注，未改代码以保持门禁实测有效）。
+  - 隔离 `12.3` `羊毛保暖裤`（119 条话术，`deepseek-flash`）A/B 实测（于终稿微调第 24 行去掉 `30～40 秒` 字样前完成，`.tmp/v14-live-trial/`）：
+    - 老 `v13` 缓存零 API 复用通过（`status: complete`、`version: ai-structure-plans-v13`、`currentRulesVersion: ai-structure-plans-v14`、`plansCount: 31`、`apiCalls: 0`）；
+    - `v13 (medium)` vs `v14 (medium)` vs `v14 (low)`：`1555.0s -> 1615.6s -> 1096.7s`（均 10 轮 `0` 报错），总思考 token **`335,743 -> 294,667（-12.2%）-> 180,417`**、单轮峰值思考 **`59,664 -> 45,985（-22.9%）-> 31,024`**、出片数 `31 -> 33 -> 27` 条、使用开头数 **`11/34 -> 16/34（+45%）-> 12/34`**（`low` 出现 2 次交白卷且 Top 1 混入半截句 `里面添加的全部都是。`），用户拍板保留 `medium` 档并删去 `v14` 提示词第 24 行与 `rules` 重叠的 `30～40 秒` 约束。
   - 自动包装技能双风格展示导出实测通过（`兰花油_技能高燃炸场版` 与 `光颜御肌精华露_技能测评种草版`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
 - **审计与未验证项**：
   1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已在先前阶段验过 0 告警，本轮新增纯功能/测试文件未涉密钥）；
@@ -20,6 +22,15 @@
   - 用户审看新版 `羊毛保暖裤` Top 1–3 成片与剪映包装双草稿效果；按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 并挂接自动包装 UI 开关；全部审完待授权后统一推送。
 
 ## 最近阶段记录
+
+### 2026-12-09 步骤 03 拼结构提示词瘦身升级（`v13 -> v14`）与 `medium`/`low` 实测对照
+
+- **提示词瘦身与版本并发兼容（`fdc7e0c`）**：
+  - 新增 [`03-compose-structure-v14.txt`](../packages/daocut/studio/server/prompts/03-compose-structure-v14.txt)（`5,360 B`，较 `v13` `12,739 B` 瘦身 **57.9%**）：保持 `v13` 单份带标记原文与短 ID 编解码协议不变，移除过拟合单品原话案例与与本地校验重复的细碎毫秒/重合率算术，并保留 3 条通用底线（悬念/对比价钩子第 2 刀直接揭秘反差价、禁同方案语义车轱辘复述、统一「逻辑兑现」含正片未兑现挖坑/空承诺跳过），删除与 `rules` 重叠的「30～40 秒」文案约束（由请求 `rules` 的倍速后 `20～40` 秒/原片 `26～52` 秒与本地校验兜底）。
+  - 逐字节冻结 [`03-compose-structure-v13.txt`](../packages/daocut/studio/server/prompts/03-compose-structure-v13.txt)（及 `v1`–`v12`）与 `structure-export-history.mjs`；升级 [`ai-structure-inline.mjs`](../packages/daocut/studio/server/ai-structure-inline.mjs)、[`ai-structure-priced.mjs`](../packages/daocut/studio/server/ai-structure-priced.mjs)（`863L`）、[`ai-structure.mjs`](../packages/daocut/studio/server/ai-structure.mjs)、[`text-structure.mjs`](../packages/daocut/studio/server/text-structure.mjs)（`1221L`）、[`structure-plan-availability.mjs`](../packages/daocut/studio/server/structure-plan-availability.mjs)、[`StructureWorkspace.tsx`](../packages/daocut/studio/ui/src/components/StructureWorkspace.tsx)（`839L` CRLF）及 6 套回归单测，按具体版本号（`'ai-structure-plans-v13'` vs `'ai-structure-plans-v14'`）分流系统提示词与版本判定。
+- **实测对照、选型拍板与收尾门禁（`.tmp/v14-live-trial/`，未触碰 `D:\OpenFilm\` 或公司库）**：
+  - `12.3` `羊毛保暖裤`（119 条话术，`deepseek-flash`）：老 `v13` 缓存零 API 复用通过（`31` 方案、`apiCalls: 0`）；`v14 (medium)` 10 轮 `0` 报错，总思考 `294,667`（**-12.2%**）、单轮峰值 `45,985`（**-22.9%**）、`33` 条方案覆盖 `16/34` 个开头（较 `v13` `11/34` **+45%**）；同批素材单变量 `v14 (low)` 对照虽缩至 `1096.7s` / `180,417` 思考，但产出降至 `27` 条（`12/34` 开头）且 Top 1 选入半截句「里面添加的全部都是。」，确认生产默认保持 `medium` 档（[`text-structure.mjs`](../packages/daocut/studio/server/text-structure.mjs#L20-L22)）。
+  - 终稿微调后完整通过 `check-arch --strict`（0 违规）、`typecheck`（3/3）、`build`、`test:fast`（**365 文件，95.5s，0 失败**）及只读独立审查（`NO BLOCKING FINDINGS`），并清理 `.tmp/v14-live-trial/` 中间目录。
 
 ### 2026-12-09 .tmp 清理 + 基线对齐 + 步骤 01 拆品紧凑行编码与 120 KB 大窗优化
 
