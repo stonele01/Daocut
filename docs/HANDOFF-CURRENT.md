@@ -6,20 +6,34 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序、步骤 03 `v13` 单份带标记原文与短 ID 编解码（`6fe27d3` / `c3c15f4`），以及本轮 **步骤 02/03 源头加固（口癖碎片守卫、`02` 旧版 `v7` 提示词冻结与杂句拦截、`v13` 报价单元 `c=` 标注与 `AI_PRICE_SELF_EVIDENCE` 精准纠偏重试）**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E、阶段 F、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序、步骤 03 `v13` 单份带标记原文与短 ID 编解码（`c3c15f4`）、步骤 02/03 源头加固（`33e68cf`），以及本轮 **测试基线对齐（`d866895`）与步骤 01 拆品紧凑行编码 + `120 KB` 大窗 + 精简提示词优化（`4a18aaa`）**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
 - **架构门禁与测试状态**：
-  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；收紧基线：`speech-granularity.mjs: 2287`、`ai-structure-priced.mjs: 863`、`text-structure.mjs: 1221`、`ai-structure-plans.mjs: 1087`、`product-final-price.mjs: 569`、`upgrade-0294.test.mjs: 3086`、`upgrade-02100.test.mjs: 1203`、`production-0286-fixes.test.mjs: 948`、`StructureWorkspace.tsx: 839`）；新增 [`speech-fragment-guard.mjs`](../packages/daocut/studio/server/speech-fragment-guard.mjs)（`53L`）与 [`speech-fragment-guard.test.mjs`](../packages/daocut/studio/server/speech-fragment-guard.test.mjs)（`213L`）。
-  - 最新改动后实测：8 套核心与回归单测 **94/94 全部通过**（`speech-fragment-guard`、`ai-structure-inline`、`ai-structure-priced`、`approved-prompts`、`upgrade-0294`、`upgrade-02105`、`rescue-0299`、`text-structure`）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）；`npx pnpm@9.15.9 build` 通过；只读独立 diff 审查 `NO BLOCKING FINDINGS`。（先前在 `6fe27d3` 提交阶段另已通过 `test:fast` 364/364、`7/7` 浏览器套件与 `audit:public --no-secrets`。）
-  - 隔离在线真实复验（`12.3` `羊毛保暖裤`，`deepseek-flash`）：步骤 02 候选 `151 -> 119`（「裤子的外」「你可以，哎呀」「让我吃点雪糕…大姨妈…拼手速」全部清零，合法「里面，这裤子的里面」正常保留）；步骤 03 `v13` **10/10 轮零报错完跑**（此前第 6 轮报错卡停），覆盖 **34/34 个开头**、产出 **31 条成片方案**（此前 19 条 / 12 个开头）。
+  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；收紧基线：`product-discovery.mjs: 677`、`scoped-live-cache.mjs: 473`、`upgrade-02100.test.mjs: 1201`）；新增 [`product-discovery-encoding.mjs`](../packages/daocut/studio/server/product-discovery-encoding.mjs)（`109L`）与冻结提示词 [`01-discover-products-v6.txt`](../packages/daocut/studio/server/prompts/01-discover-products-v6.txt)。
+  - 最新改动后全仓实测：`.tmp/packaging-verify/` 中 7 个临时工程目录已清理（释放 `218.69 MB`，保留 `packaging-verify/out/`、`packaging-assets/`、`v13-live-trial/`、`live-1203-client/`，D 盘可用 `23.81 GB`）；全仓 `npx pnpm@9.15.9 test:fast` **365 文件（97.5s，1991 pass / 0 fail）**、`npx pnpm@9.15.9 typecheck`（3/3 工程通过）、`check-arch --strict`（0 违规）；独立只读审查 **NO BLOCKING FINDINGS**（已关闭审查指出的 P1 JSON 转义字节预算与 P2 缺失 `policy.maxBytes` 回退）。
+  - 隔离验证与 `12.3` 真机复测（`.tmp/discovery-v7-verify/`，`deepseek-flash`）：老 `12.3` `24 KB + v6` 缓存零 API 复用通过（`stale: false`、`cached: true`、`apiCalls: 0`，`existingSharedContract` 保持 `maxBytes: 24000` 且无 `cueEncoding`，17 窗老共享导包 `importShared` 零 API 还原 `30` 品 / `40` 区间）；新版 `120 KB + compact-lines-v1` 实测整场 **`17 -> 2` 窗（`184.6s`）**，输入 token **`169,660 -> 67,247`（-60.4%）**、输出/思考 token **`254,183 -> 41,107`（-83.8%）**、单窗峰值思考 **`22,124`**（远低于 `45,000` 警戒线），产出 `18` 个规范去重商品 / `22` 个实讲区间（消除开场巡览与尾段未谈成价格剧透假卡，合并「小欧包/排骨版羽绒服」等跨窗碎片，`0` 漏品）。
   - 自动包装技能双风格展示导出实测通过（`兰花油_技能高燃炸场版` 与 `光颜御肌精华露_技能测评种草版`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
 - **审计与未验证项**：
-  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
+  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已在先前阶段验过 0 告警，本轮新增纯功能/测试文件未涉密钥）；
   2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**；
-  3. 自动包装双草稿尚待用户在剪映打开核对听感与花字/卡片效果；本轮加固后仅跑了 8 套定向服务端核心单测，尚未复跑全仓 `pnpm test:fast` 与 D 盘余量预警（此前剩 ~180 KB，临时清理 aborted `render-work` 与 `test-fast` 释放 ~589 MB）。
+  3. 自动包装双草稿与新版 `羊毛保暖裤` Top 1–3 成片尚待用户在剪映/播放器核对效果。
 - **下一步路线**：
-  - 用户审看新版 `羊毛保暖裤` Top 1–3 成片与剪映包装双草稿效果；按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 并挂接自动包装 UI 开关；择机补跑一次全仓 `pnpm test:fast` 并清理过期 `.tmp/` 释放 D 盘空间后统一推送。
+  - 用户审看新版 `羊毛保暖裤` Top 1–3 成片与剪映包装双草稿效果；按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 并挂接自动包装 UI 开关；全部审完待授权后统一推送。
 
 ## 最近阶段记录
+
+### 2026-12-09 .tmp 清理 + 基线对齐 + 步骤 01 拆品紧凑行编码与 120 KB 大窗优化
+
+- **临时目录清理与测试基线对齐（`d866895`）**：
+  - 清理 `.tmp/packaging-verify/` 下 `proj-1`/`proj-2`/`proj-skill-1`/`proj-skill-2`/`proj-v2-1`/`proj-v2-2`/`iso` 共 7 个临时工程目录（释放 `218.69 MB`），完整保留 `packaging-verify/out/`、`packaging-assets/`、`v13-live-trial/` 与 `live-1203-client/`。
+  - 修复 [`upgrade-02104.test.mjs`](../packages/daocut/studio/server/upgrade-02104.test.mjs) 受 `speech-fragment-guard` 生效影响的 `0.75s` 碎片断言（不放宽生产守卫）与 [`product-workflow-server.test.mjs`](../packages/daocut/studio/server/product-workflow-server.test.mjs) 高并发下的轮询上限（`500ms -> 4s`），恢复全仓 `test:fast` `365/365` 全绿。
+- **步骤 01 紧凑编码、120 KB 分窗与提示词精简（`4a18aaa`）**：
+  - 新增 [`product-discovery-encoding.mjs`](../packages/daocut/studio/server/product-discovery-encoding.mjs)（`109L`）：实现 `compact-lines-v1`（清洗 `\r`/`\n` 为空格，严格一行一句 `[index] 文本`、本地保留毫秒表无损还原）、默认 `120,000` 字节大窗（`DEFAULT_DISCOVERY_MAX_BYTES = 120000`），并借助 `Buffer.byteLength(JSON.stringify(line), 'utf8')` 精确预算含引号/反斜杠等转义字符的 UTF-8 字节上限。
+  - 冻结现网提示词至 [`01-discover-products-v6.txt`](../packages/daocut/studio/server/prompts/01-discover-products-v6.txt)（`8,338 B`，SHA-256 与 `12.3` 存盘 `promptHash` 一致）并在 [`approved-prompts.mjs`](../packages/daocut/studio/server/approved-prompts.mjs) 导出 `PREVIOUS_V6_*`；精简 [`01-discover-products.txt`](../packages/daocut/studio/server/prompts/01-discover-products.txt) 至 `4,268 B`（**-48.8%**），完整保留 `previousWindowTrailingProduct`、`50ml=50g`、开/尾预告 `transition`/`mention`、返场与身份/范围状态分离等全部护栏。
+  - 接入 [`product-discovery.mjs`](../packages/daocut/studio/server/product-discovery.mjs)（`677L`）、[`product-discovery-route.mjs`](../packages/daocut/studio/server/product-discovery-route.mjs)、[`scoped-live-cache.mjs`](../packages/daocut/studio/server/scoped-live-cache.mjs)（`473L`）与 [`product-workflow.mjs`](../packages/daocut/studio/server/product-workflow.mjs)：默认策略兼容识别历史 `24 KB + json-cues-v1`（`v1`–`v6`）已完成运行、共享导包 `importShared` 与离线证明 `reviewedOfflineDiscovery`（缺省 `policy.maxBytes` 时回退 `24000`）；老未完成任务仍禁止混跑新规则，自定义分窗严格失效。
+- **本阶段实测与审查闭环（`.tmp/` 隔离目录，未触碰 `D:\OpenFilm\` 或公司库）**：
+  - 隔离 `12.3` 老缓存验证：`view().stale === false`、`plan().cached === true`、`0` 次模型请求、`existingSharedContract` 保持 `{ maxBytes: 24000, contextCues: 3 }`（无 `cueEncoding`），17 窗老共享导包 `importShared` 零 API 完整还原 `30` 品 / `40` 区间。
+  - 隔离 `12.3` 真机对比（`deepseek-flash`）：窗口数 **`17 -> 2`**（`119,957 B + 73,932 B`），耗时 **`184.6s`**，输入 token **`169,660 -> 67,247`（-60.4%）**，输出/思考 token **`254,183 -> 41,107`（-83.8%）**，单窗峰值思考 **`22,124`**（低于 `45,000` 红线）；`18` 品 / `22` 实讲区间完整覆盖全部在售商品，准确剔除开场 `0–213` 巡览预告与结尾 `4087–4125` 未谈成价格剧透，并合并跨窗「小欧包/排骨版羽绒服」与「男士加绒上衣」。
+  - 只读独立审查指出 2 项边缘问题（P1 紧凑行 JSON 转义字节估算、P2 离线校验/导包缺失 `maxBytes` 回退）已全部修复补测并复核 **`NO BLOCKING FINDINGS`**；最终全仓 `npx pnpm@9.15.9 test:fast` **365 文件（97.5s，0 失败）**、`typecheck` **3/3 通过**、`check-arch --strict` **0 违规**。
 
 ### 2026-12-09 步骤 02/03 源头加固与 `羊毛保暖裤` 真机复验
 
