@@ -6,19 +6,30 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1 / v2 / 技能级双风格（`8aaa8b1`、`a5d4c25`、`585411e`、`c0e607f`、`706354d`、`5a1203a`、`8cf266c`），以及本次 **步骤 02 `96 KB` 单窗扩容（兼 `32 KB` 老缓存复用）+ 前端只读「好片优先」排序**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序，以及本次 **步骤 03 单份带标记原文与短 ID 编解码（`ai-structure-plans-v13`）**（**均尚未推送 `origin`，待用户授权再推**）；`main` 与标签 `v0.2.107` 保持与远端同步。
 - **架构门禁与测试状态**：
-  - 架构门禁 `npx pnpm@9.15.9 check:arch`（`--strict`）全绿（0 违规、0 冗余白名单；收紧基线：`text-structure.mjs: 1223`、`StructureWorkspace.tsx: 839`）。`npx pnpm@9.15.9 audit:public --no-secrets`（1322 文件 0 告警）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）；`npx pnpm@9.15.9 build` 通过。
-  - 定向单测、3 套浏览器界面回归与全仓快测 `npx pnpm@9.15.9 test:fast` 实测 **363 个文件全部通过（105.0s，0 失败）**；`12.3` 隔离实测 `81 -> 40` 窗口且老 `32 KB` 缓存 `40/40` 零请求复用；只读 Codex CLI 独立审查发现已全部关闭。
+  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；收紧基线：`ai-structure-plans.mjs: 1087`、`ai-structure-priced.mjs: 876`、`product-final-price.mjs: 569`、`upgrade-02100.test.mjs: 1203`、`production-0286-fixes.test.mjs: 948`、`text-structure.mjs: 1223`、`StructureWorkspace.tsx: 839`）。`npx pnpm@9.15.9 audit:public --no-secrets`（1325 文件 0 告警）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）；`npx pnpm@9.15.9 build` 通过。
+  - 定向核心服务端单测、`7/7` 浏览器套件与全仓快测 `npx pnpm@9.15.9 test:fast` 实测 **364 个文件全部通过（109.2s，0 失败）**；`12.3` 26 份真实历史请求 `519,099 -> 312,072` 字节（省 **39.88%**）；只读 Codex CLI 独立审查（10 项）已全部闭环。
   - 自动包装技能双风格展示导出实测通过（`兰花油_技能高燃炸场版` 与 `光颜御肌精华露_技能测评种草版`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
 - **审计与未验证项**：
   1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
   2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**；
-  3. 自动包装双草稿尚待用户在剪映打开核对听感与花字/卡片效果；另后续若推进「步骤 `03` 单份带标记原文降 token」优化，须按新增规则版本保留 `v12` 兼容。
+  3. 自动包装双草稿尚待用户在剪映打开核对听感与花字/卡片效果；`ai-structure-plans-v13` 已完成离线实测与 0 API 复用验证，尚未跑真机在线 DeepSeek API 端到端压测。
 - **下一步路线**：
-  - 用户剪映验片后按实测反馈微调参数，并按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 先拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 再挂「自动包装」UI 预设开关。
+  - 用户剪映验片后按实测反馈微调参数，按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 先拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 再挂「自动包装」UI 预设开关，并择机在测试品上实跑 `v13` 在线拼结构对比成片质量。
 
 ## 最近阶段记录
+
+### 2026-12-09 步骤 03 单份带标记原文与短 ID 编解码（`ai-structure-plans-v13`）
+
+- **单份带标记原文与无损短 ID 协议**：
+  - 新增 [`ai-structure-inline.mjs`](../packages/daocut/studio/server/ai-structure-inline.mjs)（`244L`）与提示词 [`03-compose-structure-v13.txt`](../packages/daocut/studio/server/prompts/03-compose-structure-v13.txt)（保留 `v12` 冻结提示词逐字节不变）：将步骤 03 `units + transcript` 双份对照改为单份按时间排列的 `timeline`（`=== I0 ===` 分段、`字幕编号|原话` 与缩进 `<U0 10s @0 ...>` 标记 + `:: 精裁原话`），并以防冲突递增前缀短 ID（`U0/U1/...`，冲突时顺延 `X/K/U_/X_/UNIT_0_...`）无损编解码 `openingIds`、`previous`、`targetCounts`、`siblingExclusion`、`materialRotation`、`feedback`、`prices` 与 `plans`。
+  - 接入 [`ai-structure-priced.mjs`](../packages/daocut/studio/server/ai-structure-priced.mjs)（`876L`）、[`ai-structure.mjs`](../packages/daocut/studio/server/ai-structure.mjs)、[`ai-structure-plans.mjs`](../packages/daocut/studio/server/ai-structure-plans.mjs)（`1087L`）、[`reviewed-structure-plans.mjs`](../packages/daocut/studio/server/reviewed-structure-plans.mjs)、[`scoped-live-cache.mjs`](../packages/daocut/studio/server/scoped-live-cache.mjs)（`473L`）、[`structure-plan-availability.mjs`](../packages/daocut/studio/server/structure-plan-availability.mjs)、[`product-final-price.mjs`](../packages/daocut/studio/server/product-final-price.mjs)（`569L`）、[`text-structure.mjs`](../packages/daocut/studio/server/text-structure.mjs)（`1223L`）及 [`StructureWorkspace.tsx`](../packages/daocut/studio/ui/src/components/StructureWorkspace.tsx)（`839L`）：完全冻结 `v1`–`v12`，已存本地 `v12` 与 `scoped-live-cache` `v12` 快照零 API 原样重开。
+- **只读 Codex 独立审查与闭环（10 项全关）**：
+  - 修复 `scoped-live-cache` 保留原 `v12` 版本/显式重开不触发 `409`、为 `v12` 超预算错误附加 `lookupRequest` 防阻断合法 `v13`、`fmtSec` 毫秒精度（`1.49s`/`@11.49`）、`normalizeVariantPlans` 分组响应解码、单趟词边界反馈映射防短 ID 误伤、`reviewed-structure-plans` 对齐 `inspectAiPricedInput` 共享 `semanticReview` 投影，以及 `product-final-price` 畸形 `prices` 容错，并新增 [`ai-structure-inline.test.mjs`](../packages/daocut/studio/server/ai-structure-inline.test.mjs)（`357L`）覆盖全部回归。
+- **本阶段实测结果（`.tmp/` 隔离目录 + 只读核对 `12.3`）**：
+  - `12.3` 真实 26 份 round-0 请求（1,100 个片段）：`519,099` 字节（`v12`）降为 `312,072` 字节（`v13`），节省 **39.88%** 且 `openingIds` 解码零误差；合成与保存的本地 `v12` 与 `scoped-live-cache` `v12` 状态重开均实测 `0` 模型调用。
+  - 6 套核心/回归测试 **93/93 通过**、UI 浏览器套件 **7/7 通过**、`typecheck` **3/3 通过**、`build` 通过、`check-arch --strict` **0 违规**、`audit:public --no-secrets` **0 告警**、`test:fast` **364 文件（109.2s，0 失败）**。
 
 ### 2026-12-09 步骤 02 `96 KB` 单窗扩容（兼 `32 KB` 老缓存复用）+ 前端只读「好片优先」排序
 
