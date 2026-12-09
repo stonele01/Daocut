@@ -47,6 +47,7 @@ import {
 import { createDeepSeekVisionClient } from './deepseek-vision-client.mjs';
 import { inspectCompositionInput } from './structure-composition.mjs';
 import { analyzeTextStructure } from './text-structure.mjs';
+import { buildInlineUnitAliasMap } from './ai-structure-inline.mjs';
 import {
   applyVisualPayoffExtensions,
   classifyLocalRgbVisual,
@@ -435,7 +436,7 @@ test('v12 editor-grade rules enforce Golden 5-Stage order, optional intro, block
   assert.ok(orderInspected.openingIds.includes('c8'), 'price comparison emotion hook c8 accepted');
 
   // Verify request payload advertises Golden 5-Stage v12 rules & enriched tags
-  const reqBody = JSON.parse(createAiStructureRequest(input).input);
+  const reqBody = JSON.parse(createAiStructureRequest(input, { version: 'ai-structure-plans-v12' }).input);
   assert.equal(reqBody.rules.optionalIntro, true);
   assert.equal(reqBody.rules.goldenFiveStageOrder, true);
   assert.equal(reqBody.rules.forbidMisplacedIntro, true);
@@ -759,8 +760,8 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
   const sharedBase = stripVisualTag(input);
   const sharedA = { ...sharedBase, visibility: 'shared', lightVisualTags: { c0: { shotScale: 'closeup', actionDemo: true, productCloseup: true } } };
   const sharedB = { ...sharedBase, visibility: 'shared', lightVisualTags: { c0: { shotScale: 'wide', actionDemo: false, productCloseup: false } } };
-  const reqSharedA = createAiStructureRequest(sharedA);
-  const reqSharedB = createAiStructureRequest(sharedB);
+  const reqSharedA = createAiStructureRequest(sharedA, { version: 'ai-structure-plans-v12' });
+  const reqSharedB = createAiStructureRequest(sharedB, { version: 'ai-structure-plans-v12' });
   assert.deepEqual(reqSharedA, reqSharedB);
   assert.equal(JSON.parse(reqSharedA.input).units.find((u) => u.id === 'c0')?.visualTag, undefined);
   assert.equal(
@@ -768,7 +769,7 @@ test('Codex audit regressions: additions across sliced transcript ranges, partia
     inspectAiPricedInput(flexibleInput(sharedB, AI_STRUCTURE_VERSION).engineInput).inputHash,
   );
   // Local mode picks up lightVisualTags when candidate.details.visualTag is absent
-  const localReqWithTags = JSON.parse(createAiStructureRequest({ ...sharedBase, visibility: 'local', lightVisualTags: { c0: { shotScale: 'closeup', actionDemo: true, productCloseup: true } } }).input);
+  const localReqWithTags = JSON.parse(createAiStructureRequest({ ...sharedBase, visibility: 'local', lightVisualTags: { c0: { shotScale: 'closeup', actionDemo: true, productCloseup: true } } }, { version: 'ai-structure-plans-v12' }).input);
   assert.equal(localReqWithTags.units.find((u) => u.id === 'c0')?.visualTag?.shotScale, 'closeup');
   // Historical v11 inputHash when localVisualHash is absent matches an explicit unset engineInput bit-for-bit
   const v11Unset = inspectAiPricedInput(flexibleInput(sharedBase, 'ai-structure-plans-v11').engineInput).inputHash;
@@ -1858,10 +1859,7 @@ test('v12 sibling rules: abolished cooldown pool, shared cores, exact/subset/ord
   assert.deepEqual(computePostHookOverlap(seq1, seq2, new Map(input22.engineInput.candidates.map((c) => [c.id, c]))).ratio, 0);
 
   // 1) Hard cooldown pool is abolished: sibling variants share core selling points, so no unit is physically removed.
-  const reqNext = JSON.parse(createAiStructureRequest(input22, {
-    openingIds: ['u0'],
-    previous: [seq1],
-  }).input);
+  const reqNext = JSON.parse(createAiStructureRequest(input22, { version: 'ai-structure-plans-v12', openingIds: ['u0'], previous: [seq1] }).input);
   const unitIds = new Set(reqNext.units.map((u) => u.id));
   for (const id of ['u0', 'u3', 'u4', 'u12', 'u14']) assert.ok(unitIds.has(id), `${id} stays usable for sibling variants`);
   assert.equal(reqNext.siblingExclusion?.u0?.physicallyFiltered, false);
@@ -1871,18 +1869,12 @@ test('v12 sibling rules: abolished cooldown pool, shared cores, exact/subset/ord
 
   // Sole <=3.0s price anchor exemption is still reported
   const singleAnchorInput = makeLargeSiblingFixture({ singleShortPriceAnchor: true });
-  const reqAnchor = JSON.parse(createAiStructureRequest(singleAnchorInput, {
-    openingIds: ['u0'],
-    previous: [['u0', 'u1', 'u3', 'u4', 'u14']],
-  }).input);
+  const reqAnchor = JSON.parse(createAiStructureRequest(singleAnchorInput, { version: 'ai-structure-plans-v12', openingIds: ['u0'], previous: [['u0', 'u1', 'u3', 'u4', 'u14']] }).input);
   assert.ok(reqAnchor.units.some((u) => u.id === 'u1'), 'sole <=3.0s price anchor u1 remains usable');
   assert.equal(reqAnchor.siblingExclusion?.u0?.exemptPriceAnchorId, 'u1');
 
   // A previously used core+price unit stays a normal unit (no cooldown marker)
-  const reqMultiPriceCooldown = JSON.parse(createAiStructureRequest(input22, {
-    openingIds: ['u0'],
-    previous: [['u0', 'u3', 'u4', 'u20', 'u14']],
-  }).input);
+  const reqMultiPriceCooldown = JSON.parse(createAiStructureRequest(input22, { version: 'ai-structure-plans-v12', openingIds: ['u0'], previous: [['u0', 'u3', 'u4', 'u20', 'u14']] }).input);
   const sharedPriceUnit = reqMultiPriceCooldown.units.find((u) => u.id === 'u20');
   assert.ok(sharedPriceUnit);
   assert.equal(sharedPriceUnit.cooldownExcludedFromPlans, undefined);
@@ -1982,7 +1974,8 @@ test('v12 sibling rules: abolished cooldown pool, shared cores, exact/subset/ord
         };
       }
       // Attempt 2: seq1 body units remain available (no cooldown pool), feedback carries the overlap rejection
-      assert.equal(parsed.units.some((u) => u.id === 'u3'), true, 'attempt 2 keeps shared core u3 available');
+      const u3Alias = buildInlineUnitAliasMap(input22.engineInput.candidates).toAlias('u3');
+      assert.match(parsed.timeline, new RegExp(`<${u3Alias} \\b`), 'attempt 2 keeps shared core u3 available');
       assert.ok(parsed.feedback?.some((f) => f.code === 'AI_VARIANT_OVERLAP_EXCEEDED'));
       return {
         schema: AI_STRUCTURE_VERSION,

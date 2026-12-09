@@ -15,6 +15,7 @@ export const PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT = await read('02-analyze-spe
 export const PREVIOUS_V4_ANALYZE_SPEECH_PROMPT = await read('02-analyze-speech-curated-v4.txt');
 export const PREVIOUS_V5_ANALYZE_SPEECH_PROMPT = await read('02-analyze-speech-curated-v5.txt');
 export const PREVIOUS_V6_ANALYZE_SPEECH_PROMPT = await read('02-analyze-speech-curated-v6.txt');
+export const PREVIOUS_V7_ANALYZE_SPEECH_PROMPT = await read('02-analyze-speech-curated-v7.txt');
 export const ANALYZE_SPEECH_PROMPT = await read('02-analyze-speech-curated.txt');
 export const PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT = await read('02-analyze-speech.txt');
 export const COMPOSE_STRUCTURE_PROMPT = await read('03-compose-structure.txt');

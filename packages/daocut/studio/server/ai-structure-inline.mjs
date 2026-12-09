@@ -64,7 +64,7 @@ function formatVisualTag(vt) {
 
 const fmtSec = ms => String(Number((ms / 1000).toFixed(3)));
 
-function formatUnitAnnotation(unit, alias, toAlias, intervalIndex) {
+function formatUnitAnnotation(unit, alias, toAlias, intervalIndex, cueIdSet) {
   const parts = [alias];
   if (Number.isFinite(unit.durationMs)) parts.push(`${fmtSec(unit.durationMs)}s`);
   if (Number.isFinite(unit.startMs)) parts.push(`@${fmtSec(unit.startMs)}`);
@@ -74,7 +74,9 @@ function formatUnitAnnotation(unit, alias, toAlias, intervalIndex) {
   if (unit.priceComparison) parts.push('cmp');
   if (unit.subject && unit.subject !== 'self') parts.push(`subj=${unit.subject}`);
   if (unit.price?.kind) {
-    const ev = Array.isArray(unit.price.evidence) && unit.price.evidence.length ? `(${unit.price.evidence.join(',')})` : '';
+    const rawEv = Array.isArray(unit.price.evidence) ? unit.price.evidence : [];
+    const validEv = cueIdSet?.size ? rawEv.filter(c => Number.isSafeInteger(c) && cueIdSet.has(c)) : rawEv;
+    const ev = validEv.length ? `(${validEv.join(',')})` : '';
     const rep = Array.isArray(unit.price.replacedBy) && unit.price.replacedBy.length ? `->${unit.price.replacedBy.map(toAlias).join(',')}` : '';
     parts.push(`pr=${unit.price.kind}${ev}${rep}`);
   }
@@ -86,8 +88,9 @@ function formatUnitAnnotation(unit, alias, toAlias, intervalIndex) {
   const visual = formatVisualTag(unit.visualTag);
   if (visual) parts.push(visual);
   if (Array.isArray(unit.notes) && unit.notes.length) parts.push(`note=${JSON.stringify(unit.notes)}`);
-  if (Array.isArray(unit.cueRange) && unit.cueRange.length === 2 && unit.cueRange[1] !== unit.cueRange[0]) {
-    parts.push(`c=${unit.cueRange[0]}-${unit.cueRange[1]}`);
+  const isPriceUnit = Boolean(unit.price?.kind) || (Array.isArray(unit.roles) && unit.roles.includes('price'));
+  if (Array.isArray(unit.cueRange) && unit.cueRange.length === 2 && (unit.cueRange[1] !== unit.cueRange[0] || isPriceUnit)) {
+    parts.push(unit.cueRange[1] === unit.cueRange[0] ? `c=${unit.cueRange[0]}` : `c=${unit.cueRange[0]}-${unit.cueRange[1]}`);
   }
   if (intervalIndex && !unit.intervalId) parts.push(intervalIndex);
   const tag = `<${parts.join(' ')}>`;
@@ -187,7 +190,7 @@ export function encodeInlineStructureRequest({ rules, units, transcript, variabl
     }
     lines.push(`${cueId}|${text}`);
     for (const unit of attached) {
-      lines.push(formatUnitAnnotation(unit, map.toAlias(unit.id), map.toAlias));
+      lines.push(formatUnitAnnotation(unit, map.toAlias(unit.id), map.toAlias, undefined, cueIdSet));
     }
   }
   for (const [firstCue, attached] of byFirstCue.entries()) {
@@ -198,7 +201,7 @@ export function encodeInlineStructureRequest({ rules, units, transcript, variabl
         activeInterval = iv;
         lines.push(`=== ${iv} ===`);
       }
-      lines.push(formatUnitAnnotation(unit, map.toAlias(unit.id), map.toAlias));
+      lines.push(formatUnitAnnotation(unit, map.toAlias(unit.id), map.toAlias, undefined, cueIdSet));
     }
   }
   const remappedVariable = transformVariableFields(variable, map.toAlias, map.realToAlias);

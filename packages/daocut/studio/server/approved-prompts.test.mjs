@@ -17,7 +17,11 @@ test('all three runtime prompts preserve the complete reviewed judgment requirem
   assert.equal(text.PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, await approved('02-analyze-speech.txt'));
   assert.equal(text.PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, await curated('02-analyze-speech-curated.txt'));
   assert.equal(text.PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, await required('02-analyze-speech-curated.txt'));
+  assert.equal(text.PREVIOUS_V7_TEXT_STRUCTURE_PROMPT, (await readFile(new URL('./prompts/02-analyze-speech-curated-v7.txt', import.meta.url), 'utf8')).replace(/\r\n/g, '\n').trim());
+  assert.match(text.PREVIOUS_V7_TEXT_STRUCTURE_PROMPT, /三天七天十五天拍照实测/);
+  assert.doesNotMatch(text.PREVIOUS_V7_TEXT_STRUCTURE_PROMPT, /回复弹幕私事\/生活闲聊/);
   assert.match(text.TEXT_STRUCTURE_PROMPT, /三天七天十五天拍照实测/);
+  assert.match(text.TEXT_STRUCTURE_PROMPT, /回复弹幕私事\/生活闲聊/);
   assert.equal(COMPOSE_STRUCTURE_PROMPT, await approved('03-compose-structure.txt'));
   assert.equal(ai.aiStructurePrompt('ai-structure-plans-v3'), COMPOSE_STRUCTURE_PROMPT);
   assert.equal(ai.aiStructurePrompt('ai-structure-plans-v4'), await approved('03-compose-structure-v4.txt'));

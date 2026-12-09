@@ -421,7 +421,7 @@ function checkedPrices(input, prices, inspected) {
   const indices = input.engineInput.cueIndices ?? input.engineInput.cues.map((_, index) => index);
   const indexSet = new Set(indices);
   const candidateById = new Map(input.engineInput.candidates.map(item => [item.id, item]));
-  const decisions = new Map(), unconfirmed = new Set(), ignoredOrdinaryIds = new Set(), admittedQuoteIds = new Set(), issues = [];
+  const decisions = new Map(), unconfirmed = new Set(), ignoredOrdinaryIds = new Set(), admittedQuoteIds = new Set(), missingSelfEvidence = [], issues = [];
   if (!Array.isArray(prices)) invalid('缺少整段讲解的报价核对，未接受仅凭旧现价标签生成的方案');
   const referencedAsReplacement = new Set();
   for (const row of prices) {
@@ -453,39 +453,26 @@ function checkedPrices(input, prices, inspected) {
       || !Array.isArray(decision.evidence) || !decision.evidence.length
       || decision.evidence.some(index => !Number.isSafeInteger(index) || !indexSet.has(index))) invalid('报价核对必须逐项引用本次讲解的真实话术和字幕编号，不得遗漏或重复');
     const range = candidateById.get(decision.id).cueRange;
-    if (!decision.evidence.some(cue => cue >= range[0] && cue <= range[1])) invalid('报价核对必须包含该话术自身的原字幕依据');
+    if (!decision.evidence.some(cue => cue >= range[0] && cue <= range[1])) missingSelfEvidence.push({ id: decision.id, cueRange: [...range], cited: [...new Set(decision.evidence)] });
     if (decision.kind === 'current' && isPureRestoreOriginalPriceQuote(candidateById.get(decision.id)?.text)) {
-      const hasOtherGenuineCurrent = prices.some((other) => {
-        if (!record(other) || other.id === decision.id || other.kind !== 'current') return false;
-        const otherText = candidateById.get(other.id)?.text;
-        return Boolean(otherText && !isPureOldModelReferenceQuote(otherText) && !isPureRestoreOriginalPriceQuote(otherText));
-      });
-      if (hasOtherGenuineCurrent) {
-        decision.kind = 'reference';
-        delete decision.replacedBy;
-      } else {
-        unconfirmed.add(decision.id);
-      }
+      const hasOtherGenuineCurrent = prices.some(other => record(other) && other.id !== decision.id && other.kind === 'current'
+        && Boolean(candidateById.get(other.id)?.text) && !isPureOldModelReferenceQuote(candidateById.get(other.id).text) && !isPureRestoreOriginalPriceQuote(candidateById.get(other.id).text));
+      if (hasOtherGenuineCurrent) { decision.kind = 'reference'; delete decision.replacedBy; } else unconfirmed.add(decision.id);
     }
     const candObj = candidateById.get(decision.id);
     const candVt = candObj?.details?.visualTag ?? input.engineInput?.localVisualTags?.[decision.id];
     if (decision.kind === 'current' && !isCurrent(byId.get(decision.id))
       && !(input.engineInput.flexibleClosing && (!byId.get(decision.id).review.price?.kind || canPromoteReferenceToCurrent(candObj, decision, range, candVt)))) {
-      const candText = candidateById.get(decision.id)?.text;
-      const hasOtherGenuineCurrent = prices.some((other) => {
-        if (!record(other) || other.id === decision.id || other.kind !== 'current') return false;
-        const otherCand = candidateById.get(other.id);
-        return otherCand && !isPureOldModelReferenceQuote(otherCand.text);
-      });
-      if (byId.get(decision.id).review.price?.kind === 'reference' && isPureOldModelReferenceQuote(candText) && hasOtherGenuineCurrent) {
-        decision.kind = 'reference';
-        delete decision.replacedBy;
-      } else {
-        unconfirmed.add(decision.id);
-      }
+      const hasOtherGenuineCurrent = prices.some(other => record(other) && other.id !== decision.id && other.kind === 'current' && Boolean(candidateById.get(other.id)?.text) && !isPureOldModelReferenceQuote(candidateById.get(other.id).text));
+      if (byId.get(decision.id).review.price?.kind === 'reference' && isPureOldModelReferenceQuote(candObj?.text) && hasOtherGenuineCurrent) { decision.kind = 'reference'; delete decision.replacedBy; } else unconfirmed.add(decision.id);
     }
     decisions.set(decision.id, decision);
   }
+  if (missingSelfEvidence.length) throw Object.assign(Error('报价核对必须包含该话术自身的原字幕依据'), {
+    code: 'AI_STRUCTURE_INVALID_RESPONSE',
+    retryFeedback: { code: 'AI_PRICE_SELF_EVIDENCE', items: missingSelfEvidence,
+      message: '请逐项核对列出的报价话术自身字幕编号，每项 prices.evidence 必须包含该话术自身 cueRange 范围内的至少一个整数字幕编号。' },
+  });
   // Auto-backfill newly unblocked host high-energy or advisory-pending price claims before healing superseded pointers.
   for (const [id, item] of byId.entries()) {
     if (decisions.has(id)) continue;

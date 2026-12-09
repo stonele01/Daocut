@@ -99,9 +99,11 @@ test('v13 encodes single annotated timeline with short IDs while keeping v12 unc
   assert.match(v13Body.timeline, /=== I0 ===/);
   assert.match(v13Body.timeline, /=== I1 ===/);
   assert.match(v13Body.timeline, /10\|原价一百二十九，今天破价只要五十九。/);
-  assert.match(v13Body.timeline, /<U0 10s @0 hook,price emo cmp pr=superseded\(10\)->U3 open=\{"followup":"交代现价与材质"\} cond=\{"规格":"单双"\} note=\["检查价格承接"\]>/);
+  assert.match(v13Body.timeline, /<U0 10s @0 hook,price emo cmp pr=superseded\(10\)->U3 open=\{"followup":"交代现价与材质"\} cond=\{"规格":"单双"\} note=\["检查价格承接"\] c=10>/);
   assert.match(v13Body.timeline, /<U1 10s @11 intro,core [PS] req=U0 vt=closeup,act,cu,wb\(explicit_whiteboard_price:39:39元两瓶\)> :: 头层牛皮防滑大底。/);
   assert.match(v13Body.timeline, /<U2 10s @21 core [PS] excl=U0 c=12-13>/);
+  assert.match(v13Body.timeline, /<U3 10s @31 price,offer pr=current\(14\) c=14>/);
+  assert.doesNotMatch(v13Body.timeline, /<U4 [^>]*\bc=/);
   assert.deepEqual(v13Body.openingIds, ['U0']);
   assert.deepEqual(v13Body.previous, [['U0', 'U1', 'U3', 'U4']]);
   assert.deepEqual(decodeInlineRequestMeta(input.engineInput, v13Body).openingIds, ['cand-old-price']);
@@ -354,4 +356,45 @@ test('codex regressions: exhaustive alias prefix, ms precision, grouped plans, f
   }));
   const audit = await computeProjectPlanAudit(revRoot, analysisDoc);
   assert.match(audit.p.reason, /bad reply/);
+
+  // 6) Suppress stale window-local pr evidence & retry AI_PRICE_SELF_EVIDENCE end-to-end with short IDs
+  const staleInp = richFixture();
+  staleInp.engineInput.candidates[3].details.composition.price = { kind: 'current', evidence: [0] };
+  const staleBody = JSON.parse(createAiStructureRequest(staleInp).input);
+  assert.match(staleBody.timeline, /<U3 10s @31 price,offer pr=current c=14>/);
+
+  const retryRoot = await mkdtemp(join(base, 'self-ev-retry-'));
+  t.after(() => rm(retryRoot, { recursive: true, force: true }));
+  const retryInp = richFixture();
+  const calls = [];
+  const svc = createAiStructurePlans({
+    readInput: async () => retryInp,
+    modelIdentity: 'test',
+    modelClient: async args => {
+      const body = JSON.parse(args.input);
+      calls.push(body);
+      return {
+        schema: 'ai-structure-plans-v13',
+        prices: [
+          { id: 'U0', kind: 'superseded', evidence: [10, 14], replacedBy: ['U3'] },
+          { id: 'U3', kind: 'current', evidence: [calls.length === 1 ? 15 : 14] },
+        ],
+        plans: [['U0', 'U1', 'U3', 'U4']],
+      };
+    },
+  });
+  const st0 = await svc.status(retryRoot, { ...retryInp.scope, rulesVersion: AI_STRUCTURE_VERSION });
+  await svc.generate(retryRoot, { ...retryInp.scope, rulesVersion: AI_STRUCTURE_VERSION, confirmed: true, confirmationId: st0.confirmation.id });
+  await svc.wait();
+  const failed = await svc.status(retryRoot, { ...retryInp.scope, rulesVersion: AI_STRUCTURE_VERSION });
+  assert.equal(failed.status, 'failed');
+  const prev = await svc.retry(retryRoot, { ...retryInp.scope, rulesVersion: AI_STRUCTURE_VERSION, taskKey: failed.taskKey });
+  await svc.retry(retryRoot, { ...retryInp.scope, rulesVersion: AI_STRUCTURE_VERSION, taskKey: failed.taskKey, confirmed: true, confirmationId: prev.confirmation.id });
+  await svc.wait();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].feedback.at(-1).code, 'AI_PRICE_SELF_EVIDENCE');
+  assert.deepEqual(calls[1].feedback.at(-1).items, [{ id: 'U3', cueRange: [14, 14], cited: [15] }]);
+  const done = await svc.status(retryRoot, { ...retryInp.scope, rulesVersion: AI_STRUCTURE_VERSION });
+  assert.equal(done.complete, true);
+  assert.equal(done.plans.length, 1);
 });

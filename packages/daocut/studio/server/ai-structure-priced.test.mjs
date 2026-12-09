@@ -169,7 +169,12 @@ test('ordinary-row tolerance leaves true quote uniqueness and original evidence 
   assert.throws(() => check(prices.slice(1)), /全部价格/);
   assert.throws(() => check([...prices, prices[2]]), /不得遗漏或重复/);
   assert.throws(() => check(prices.map(row => row.id === 'c4' ? { ...row, evidence: [999] } : row)), /真实话术和字幕编号/);
-  assert.throws(() => check(prices.map(row => row.id === 'c4' ? { ...row, evidence: [123] } : row)), /自身的原字幕依据/);
+  assert.throws(() => check(prices.map(row => row.id === 'c4' ? { ...row, evidence: [123] } : row)), error => {
+    assert.match(error.message, /自身的原字幕依据/);
+    assert.equal(error.retryFeedback.code, 'AI_PRICE_SELF_EVIDENCE');
+    assert.deepEqual(error.retryFeedback.items, [{ id: 'c4', cueRange: [124, 124], cited: [123] }]);
+    return true;
+  });
   assert.throws(() => check(prices.map(row => row.id === 'c2' ? { ...row, replacedBy: ['c1'] } : row)), /实际的替代报价/);
   assert.throws(() => check([...prices, { ...extra, id: 'unknown' }]), /真实话术和字幕编号/);
   assert.throws(() => validateAiStructureResponse(input, { schema: 'ai-structure-plans-v10', prices: [...prices, extra], plans: [] }), /不得遗漏或重复/,

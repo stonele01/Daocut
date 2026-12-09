@@ -1,6 +1,7 @@
 // @ts-check
 /** Pure sentence-level granularity, filler trimming, emotion-hook preservation, visual-action protection, and core-tier classification. */
 import { hasSpokenNumericPrice, stripRestoreOriginalPriceSpans } from './spoken-price.mjs';
+import { isAbortedSplitFragment } from './speech-fragment-guard.mjs';
 
 const STRIP_PUNCT = /^[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+|[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+$/gu;
 const ALL_PUNCT_RE = /[\s，,。！？!?；;：:、“”"'‘’（）()~～…·—-]+/gu;
@@ -1227,20 +1228,20 @@ export function refineCandidateWithWords(lines, words = [], {
     }
   }
 
-  // Drop incomplete causal setup fragments produced by intra-sentence splitting (e.g. "...因为我们里面用的这个胶原，")
+  // Drop incomplete causal setups and aborted tiny filler-split stubs from sibling groups
+  const formatGroupText = (/** @type {{ items: Array<{ text: string }> }} */ g) => g.items.map((item) => item.text).reduce((/** @type {string} */ acc, /** @type {string} */ s) =>
+    !acc ? s : acc + (/[A-Za-z0-9]$/.test(acc) && /^[A-Za-z0-9]/.test(s) ? ' ' : /[。！？!?；;，,]$/.test(acc) ? '' : '，') + s, '').trim();
+  const totalOrigGroups = groups.length;
+  const origIndices = groups.map((_, idx) => idx);
   let droppedSiblingGroups = 0;
   if (groups.length > 1) {
-    const formatGroupText = (/** @type {{ items: Array<{ text: string }> }} */ g) => g.items.map((item) => item.text).reduce((/** @type {string} */ acc, /** @type {string} */ s) => {
-      if (!acc) return s;
-      const sep = /[A-Za-z0-9]$/.test(acc) && /^[A-Za-z0-9]/.test(s) ? ' '
-        : /[。！？!?；;，,]$/.test(acc) ? '' : '，';
-      return acc + sep + s;
-    }, '').trim();
+    const guardFns = { hasExplicitPriceSignal, hasExplicitPurchaseSignal, isAttachedSpecOfferPatch, isActionProtected: (/** @type {string} */ t) => detectVisualActionCue(t).actionProtected || detectVisualPayoffTrigger(t).hasVisualPayoffTrigger };
     for (let gIdx = groups.length - 1; gIdx >= 0; gIdx--) {
-      const gText = formatGroupText(groups[gIdx]);
-      if (hasIncompleteCausalSetup(gText)) {
+      const g = groups[gIdx];
+      if (hasIncompleteCausalSetup(formatGroupText(g)) || isAbortedSplitFragment(formatGroupText(g), g.endMs - g.startMs, guardFns)) {
         droppedSiblingGroups += 1;
         groups.splice(gIdx, 1);
+        origIndices.splice(gIdx, 1);
       }
     }
     if (!groups.length) return [];
@@ -1269,8 +1270,10 @@ export function refineCandidateWithWords(lines, words = [], {
     const last = g.items[g.items.length - 1];
     const prevEnd = gIdx > 0 ? groups[gIdx - 1].endMs : rawStart;
     const nextStart = gIdx < groups.length - 1 ? groups[gIdx + 1].startMs : rawEnd;
-    const needHeadPad = g.startMs > rawStart && (first.trimmedLead || gIdx > 0 || strippedLeading.length > 0);
-    const needTailPad = g.endMs < rawEnd && (last.trimmedTrail || gIdx < groups.length - 1 || strippedTrailing.length > 0);
+    const hasDroppedBefore = origIndices[gIdx] > (gIdx > 0 ? origIndices[gIdx - 1] + 1 : 0);
+    const hasDroppedAfter = (gIdx < groups.length - 1 ? origIndices[gIdx + 1] : totalOrigGroups) > origIndices[gIdx] + 1;
+    const needHeadPad = g.startMs > rawStart && (first.trimmedLead || gIdx > 0 || hasDroppedBefore || strippedLeading.length > 0);
+    const needTailPad = g.endMs < rawEnd && (last.trimmedTrail || gIdx < groups.length - 1 || hasDroppedAfter || strippedTrailing.length > 0);
     const minAllowedStart = gIdx === 0 ? rawStart : Math.floor((prevEnd + g.startMs) / 2);
     const maxAllowedEnd = gIdx === groups.length - 1 ? rawEnd : Math.ceil((g.endMs + nextStart) / 2);
     let cutStart = needHeadPad ? Math.max(minAllowedStart, g.startMs - headPadMs) : g.startMs;
@@ -1279,13 +1282,8 @@ export function refineCandidateWithWords(lines, words = [], {
       cutStart = Math.max(rawStart, g.startMs);
       cutEnd = Math.min(rawEnd, g.endMs);
     }
-    let text = g.items.map((item) => item.text).reduce((acc, s, idx) => {
-      if (!acc) return s;
-      const sep = /[A-Za-z0-9]$/.test(acc) && /^[A-Za-z0-9]/.test(s) ? ' '
-        : /[。！？!?；;，,]$/.test(acc) ? '' : '，';
-      return acc + sep + s;
-    }, '').trim();
-    if ((gIdx === groups.length - 1 && strippedTrailing.length > 0) || g.items[g.items.length - 1]?.trimmedTrail || g.isEmbeddedCta || (groups.length > 1 && gIdx < groups.length - 1)) {
+    let text = formatGroupText(g);
+    if ((gIdx === groups.length - 1 && strippedTrailing.length > 0) || g.items[g.items.length - 1]?.trimmedTrail || g.isEmbeddedCta || (groups.length > 1 && gIdx < groups.length - 1) || hasDroppedAfter) {
       text = text.replace(/[，,、]+$/u, '').trim();
     }
     return {
