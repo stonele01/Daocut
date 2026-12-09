@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T16:12:21.451Z",
+  "generatedAt": "2026-12-09T16:22:22.447Z",
   "limits": {
     "source": 400,
     "test": 800
@@ -121,7 +121,7 @@
     "packages/daocut/studio/ui/src/lib/timeline-edit.ts": 1138,
     "packages/daocut/studio/ui/src/lib/timeline-layout.ts": 1038,
     "packages/daocut/studio/ui/src/lib/transitions.ts": 459,
-    "packages/daocut/studio/ui/src/lib/whats-new.ts": 1516
+    "packages/daocut/studio/ui/src/lib/whats-new.ts": 1207
   },
   "versionNamedTests": [
     "packages/daocut/studio/server/acceptance-1123-browser.test.mjs",
