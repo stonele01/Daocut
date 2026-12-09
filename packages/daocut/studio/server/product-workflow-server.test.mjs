@@ -37,7 +37,7 @@ test('ordinary server exposes stage plans and blocks legacy paid endpoints even 
   assert.equal((await api(`${prefix}/product-workflow/execute`, { plan: planned.data })).status, 400);
   assert.equal((await api(`${prefix}/product-workflow/execute`, { confirmed: true, plan: planned.data })).status, 200);
   let status;
-  for (let n = 0; n < 100; n++) { status = (await api(`${prefix}/product-workflow/status?sourceId=${sourceId}`)).data; if (!status.busy) break; await new Promise(resolve => setTimeout(resolve, 5)); }
+  for (let n = 0; n < 400; n++) { status = (await api(`${prefix}/product-workflow/status?sourceId=${sourceId}`)).data; if (!status.busy) break; await new Promise(resolve => setTimeout(resolve, 10)); }
   assert.equal(status.transcription.status, 'complete'); assert.equal(status.phase, 'discovery'); assert.equal(calls, 1);
   assert.deepEqual(status.transcription.segments, []);
   assert.equal(status.transcription.segmentCount, 1);

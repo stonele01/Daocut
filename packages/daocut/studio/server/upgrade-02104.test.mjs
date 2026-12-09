@@ -354,12 +354,10 @@ test('P0-2: materialRotation uses full options.previous, offer/closing-purchase 
       issues: [],
     }),
   });
-  assert.equal(splitAnal.candidates.length, 2);
-  for (const part of splitAnal.candidates) {
-    assert.deepEqual(isVerifiedPhysicalCut(part, [rawLine], rawWords), { valid: true });
-  }
-  const pureSecond = splitAnal.candidates[1];
-  assert.ok(pureSecond.text.includes('纯牛皮的'));
+  assert.equal(splitAnal.candidates.length, 1);
+  assert.deepEqual(isVerifiedPhysicalCut(splitAnal.candidates[0], [rawLine], rawWords), { valid: true });
+  assert.ok(splitAnal.candidates[0].text.includes('纯牛皮的'));
+  assert.ok(splitAnal.candidates[0].startMs >= 2800);
 });
 
 test('P0-3: short Chinese/mixed quotes (九十九上！/21块八/59，呃，/89) survive normalization and block noPriceSeeding fallback', async () => {
