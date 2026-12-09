@@ -10,7 +10,7 @@ const MERGE_GAP_MS = 800;
 const MEASURE_UNIT = '瓶|盒|袋|件|支|罐|斤|箱|份|套|包|组|桶|单|条|双|只|杯';
 const ANCHOR_RE = /(?:原价|日常价|专柜价|吊牌价|市场价|官方价|指导价|平时|以前|之前|昨天|原定|外面卖|线下卖|正价|恢复(?:原价|正常)|也值|都值|本来要)/u;
 const SUBSIDY_OR_COUPON_DELTA_RE = /(?:补贴|立减|直降|优惠|抵扣|再减|减)\s*\d+(?:\.\d+)?\s*(?:块钱?|元)?/u;
-const UNIT_SUFFIX_RE = new RegExp(`(?:[/／每]|\\s+)(?:([一1每])|([二两三四五六七八九十百\\d]+))?\\s*(${MEASURE_UNIT})`, 'u');
+const UNIT_SUFFIX_RE = new RegExp(`(?:[/／每]|\\s+|块钱?|元)\\s*(?:([一1每])|([二两三四五六七八九十百\\d]+))?\\s*(${MEASURE_UNIT})`, 'u');
 const UNIT_PREFIX_RE = new RegExp(`(?:([一1每])|([二两三四五六七八九十百\\d]+))\\s*(${MEASURE_UNIT})\\s*(?:(?:只要|到手|券后|破价|活动价|秒杀价|福利价|改[成到]|降[到成至]|清仓|仅需|现价|特价|今天|直接)\\s*)*(?:[¥￥]|\\d|[一二两三四五六七八九十])`, 'u');
 const META_TAG_RE = /^(?:价格机制|福利机制|痛点引入|信任背书|催单逼单|开场|结尾|产品介绍|产品展示|材质工艺|对比测评|答疑|价格|报价|福利|赠品|核心卖点|使用场景|痛点|卖点|成分|功效|人群|场景|肤感)$/u;
 const FILLER_PREFIX_RE = /^(?:(?:大家好|姐妹们|宝宝们|家人们|老铁们|同学们|今天给你们(?:带来|推荐)|今天带来|快看|你看|大家看|这款(?:是|真的)?|这个(?:是|真的)?|真的(?:是)?|非常|超级|特别|就是|强烈推荐|我们用的是|所以说)[，,：:\s]*)+/u;
@@ -293,11 +293,19 @@ export function extractPackagingFacts(input = {}) {
     plan.coverSubtitle
     ?? allPlanCands.map((/** @type {any} */ c) => c?.details?.sellingPoint ?? c?.details?.hook).find(Boolean)
     ?? nonMetaTag
+    ?? [...highlightEvents].sort((a, b) => a.text.length - b.text.length).find(h => h.text.length >= 4 && h.text.length <= 6)?.text
     ?? highlightEvents[0]?.text,
-    14,
+    10,
   ) ?? '直播精选';
   const coverPriceText = verifiedAmount !== null && priceEvents.length > 0
-    ? `【${priceEvents[0].displayText.replace(/^¥/, '')}】`
+    ? (() => {
+        const raw = priceEvents[0].displayText.replace(/^¥/, '');
+        if (raw.includes('/')) {
+          const [amtPart, unitPart] = raw.split('/');
+          return `【${amtPart}元/${unitPart}】`;
+        }
+        return `【${raw}元】`;
+      })()
     : null;
 
   return {

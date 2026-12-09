@@ -82,7 +82,7 @@ test('resolveSubtitleDucking drops redundant fancy-covered subtitles but keeps c
     { startUs: 5_400_000, durationUs: 566_667, text: '我们用的是' },
     { startUs: 5_966_667, durationUs: 1_466_666, text: '纯植物小分子油' },
     { startUs: 34_766_667, durationUs: 1_000_000, text: '所有打‘体验’的人' },
-    { startUs: 35_766_667, durationUs: 866_666, text: '八十九块九' },
+    { startUs: 35_766_667, durationUs: 866_666, text: '今天只要89块9' },
     { startUs: 36_633_333, durationUs: 1_266_667, text: '每一个人补贴20块钱' },
   ];
   const highlights = [
@@ -96,7 +96,16 @@ test('resolveSubtitleDucking drops redundant fancy-covered subtitles but keeps c
     '因为有的时候',
     '我们用的是',
     '所有打‘体验’的人',
-    '八十九块九',
     '每一个人补贴20块钱',
   ]);
+
+  // Also test combined condition+price cue trimming
+  const combined = resolveSubtitleDucking(
+    [{ startUs: 34_700_000, durationUs: 1_800_000, text: '所有打体验的人今天只要89块9' }],
+    [],
+    [{ startUs: 35_600_000, durationUs: 900_000 }],
+  );
+  assert.equal(combined.length, 1);
+  assert.equal(combined[0].text, '所有打体验的人');
+  assert.equal(combined[0].startUs + combined[0].durationUs, 35_600_000);
 });

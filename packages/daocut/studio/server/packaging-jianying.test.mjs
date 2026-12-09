@@ -9,6 +9,7 @@ import { scanPackagingLibrary, stagePackagingAssets } from './packaging/packagin
 import { applyPackagingToJianyingDraft } from './packaging/packaging-jianying.mjs';
 import { extractZipEntries, rewriteDraftPaths } from './packaging/packaging-zip.mjs';
 import { extractPackagingFacts } from './packaging/packaging-facts.mjs';
+import { computeTemplateClipScale } from './packaging/packaging-rules.mjs';
 
 function makeCrc32Table() {
   const tbl = new Uint32Array(256);
@@ -248,6 +249,19 @@ test('applyPackagingToJianyingDraft preserves Track 0 zero-gap clock and builds 
     assert.equal(res.info.cover.type, 'image');
     assert.equal(res.info.materials.drafts.length, 1);
     assert.equal(res.meta.draft_cover, 'draft_cover.jpg');
+
+    // Native Jianying fidelity: check_flag: 47 on fancy inner text & price text, subtitle type, keyframe push-in, and calibrated scale
+    const tplInnerText = res.info.materials.texts.find(t => t.type === 'text' && JSON.parse(t.content).text === '冬天的干纹细纹');
+    assert.equal(tplInnerText.check_flag, 47);
+    assert.equal(tplInnerText.use_effect_default_color, true);
+    const priceMat = res.info.materials.texts.find(t => t.type === 'text' && JSON.parse(t.content).text === '¥89.9');
+    assert.equal(priceMat.check_flag, 47);
+    assert.equal(priceMat.use_effect_default_color, true);
+    const subMat = res.info.materials.texts.find(t => t.type === 'subtitle');
+    assert.equal(subMat.check_flag, 7);
+    assert.ok(mainSegs[0].common_keyframes.some(k => k.property_type === 'KFTypeScaleX'));
+    const hotScale = computeTemplateClipScale('纯植物小分子油', { innerScaleX: 2.244, maxWidthPx: 432 });
+    assert.ok(hotScale >= 0.37 && hotScale <= 0.42, `expected ~0.39 for 爆款单品, got ${hotScale}`);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

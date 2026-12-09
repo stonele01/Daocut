@@ -1,43 +1,20 @@
 // @ts-check
 /**
- * Real-frame extractor + Playwright cover renderer for 0.2.107 auto-packaging.
- * Defaults to 11.23 "右侧价签" layout, measures actual rendered text width, and writes
- * byte-identical JPEGs for Jianying's native cover + draft_cover.jpg + standalone publish image.
+ * Multi-frame sharpness/exposure/chest-clearance cover frame selector + crisp Playwright renderer.
+ * Removes muddy dark scrims and reproduces Jianying's crisp drop-shadow look on 11.23 layouts.
  */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { kill as killProcess } from '../../../src/shared.mjs';
 import { COVER_LAYOUTS, DEFAULT_COVER_LAYOUT, PACKAGING_CANVAS_REF } from './packaging-rules.mjs';
 
-/**
- * Extract one clean real video frame from the calibrated main-track video segments.
- * Never picks a dark intro frame when mid-clip frames are available.
- * @param {{ cuts: { assetPath: string | null, sourceStartUs: number, sourceEndUs: number }[], stagingDir?: string, finalDir?: string, outputPath: string, signal?: AbortSignal }} opts
- */
-export async function extractCandidateCoverFrame({ cuts, stagingDir, finalDir, outputPath, signal }) {
-  let srcPath = null;
-  let validCut = null;
-  for (const c of cuts) {
-    if (!(c.sourceEndUs > c.sourceStartUs) || !c.assetPath) continue;
-    const stagedCandidate = finalDir && stagingDir && c.assetPath.startsWith(finalDir)
-      ? c.assetPath.replace(finalDir, stagingDir)
-      : null;
-    if (existsSync(c.assetPath)) { srcPath = c.assetPath; validCut = c; break; }
-    if (stagedCandidate && existsSync(stagedCandidate)) { srcPath = stagedCandidate; validCut = c; break; }
-  }
-  if (!validCut || !srcPath) {
-    throw new Error('无法抽取封面真实帧：找不到可用的主轨视频素材');
-  }
-  const durSec = Math.max(0.2, (validCut.sourceEndUs - validCut.sourceStartUs) / 1e6);
-  const seekSec = Math.max(0, validCut.sourceStartUs / 1e6 + Math.min(durSec * 0.3, 1.2));
-  await mkdir(dirname(outputPath), { recursive: true });
-
-  await new Promise((resolveDone, rejectFail) => {
-    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-ss', String(seekSec.toFixed(3)), '-i', srcPath, '-frames:v', '1', '-q:v', '2', outputPath];
+/** @param {string} srcPath @param {number} seekSec @param {string} outPath @param {AbortSignal} [signal] */
+function ffmpegFrameAt(srcPath, seekSec, outPath, signal) {
+  return new Promise((resolveDone, rejectFail) => {
+    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-ss', String(seekSec.toFixed(3)), '-i', srcPath, '-frames:v', '1', '-q:v', '2', outPath];
     const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     let err = '';
     const onAbort = () => { killProcess(child); rejectFail(new Error('cancelled')); };
@@ -46,10 +23,110 @@ export async function extractCandidateCoverFrame({ cuts, stagingDir, finalDir, o
     child.on('error', (e) => { signal?.removeEventListener('abort', onAbort); rejectFail(e); });
     child.on('close', (code) => {
       signal?.removeEventListener('abort', onAbort);
-      if (code === 0 && existsSync(outputPath)) resolveDone(undefined);
+      if (code === 0 && existsSync(outPath)) resolveDone(outPath);
       else rejectFail(new Error(`封面抽帧失败：${err.trim() || `ffmpeg ${code}`}`));
     });
   });
+}
+
+/**
+ * Extract up to 6 candidate real frames across Track 0 cuts and score sharpness, exposure & chest clearance.
+ * Falls back cleanly to a single frame if browser scoring is skipped.
+ * @param {{ cuts: { assetPath: string | null, sourceStartUs: number, sourceEndUs: number }[], stagingDir?: string, finalDir?: string, outputPath: string, launchBrowser?: () => Promise<import('playwright-core').Browser>, signal?: AbortSignal }} opts
+ */
+export async function extractCandidateCoverFrame({ cuts, stagingDir, finalDir, outputPath, launchBrowser, signal }) {
+  /** @type {{ srcPath: string, seekSec: number }[]} */
+  const spots = [];
+  for (const c of cuts) {
+    if (!(c.sourceEndUs > c.sourceStartUs) || !c.assetPath) continue;
+    const stagedCandidate = finalDir && stagingDir && c.assetPath.startsWith(finalDir)
+      ? c.assetPath.replace(finalDir, stagingDir)
+      : null;
+    const srcPath = existsSync(c.assetPath) ? c.assetPath : (stagedCandidate && existsSync(stagedCandidate) ? stagedCandidate : null);
+    if (!srcPath) continue;
+    const durSec = Math.max(0.25, (c.sourceEndUs - c.sourceStartUs) / 1e6);
+    spots.push({ srcPath, seekSec: Math.max(0, c.sourceStartUs / 1e6 + Math.min(durSec * 0.45, 1.4)) });
+  }
+  if (!spots.length) throw new Error('无法抽取封面真实帧：找不到可用的主轨视频素材');
+
+  await mkdir(dirname(outputPath), { recursive: true });
+  const maxCands = Math.min(6, spots.length);
+  const pickedSpots = [];
+  for (let i = 0; i < maxCands; i++) {
+    const idx = maxCands === 1 ? 0 : Math.round((i * (spots.length - 1)) / (maxCands - 1));
+    pickedSpots.push(spots[idx]);
+  }
+  if (pickedSpots.length === 1 || !launchBrowser) {
+    await ffmpegFrameAt(pickedSpots[0].srcPath, pickedSpots[0].seekSec, outputPath, signal);
+    return outputPath;
+  }
+
+  const candPaths = [];
+  for (let i = 0; i < pickedSpots.length; i++) {
+    const p = `${outputPath}.cand-${i}.jpg`;
+    await ffmpegFrameAt(pickedSpots[i].srcPath, pickedSpots[i].seekSec, p, signal);
+    candPaths.push(p);
+  }
+
+  let bestPath = candPaths[0];
+  let browser = null;
+  try {
+    const dataUrls = await Promise.all(candPaths.map(async p => `data:image/jpeg;base64,${(await readFile(p)).toString('base64')}`));
+    browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 360, height: 640 } });
+    const scores = await page.evaluate(async (urls) => {
+      const results = [];
+      const canvas = document.createElement('canvas');
+      canvas.width = 180;
+      canvas.height = 320;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return urls.map(() => 0);
+      for (const url of urls) {
+        const img = new Image();
+        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+        ctx.drawImage(img, 0, 0, 180, 320);
+        const { data } = ctx.getImageData(0, 0, 180, 320);
+        let lumSum = 0;
+        let sharpSum = 0;
+        let sharpN = 0;
+        let chestEdge = 0;
+        let chestN = 0;
+        for (let y = 32; y < 290; y++) {
+          for (let x = 16; x < 164; x++) {
+            const idx = (y * 180 + x) * 4;
+            const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+            const lumR = 0.299 * data[idx + 4] + 0.587 * data[idx + 5] + 0.114 * data[idx + 6];
+            const lumD = 0.299 * data[idx + 720] + 0.587 * data[idx + 721] + 0.114 * data[idx + 722];
+            const grad = Math.abs(lum - lumR) + Math.abs(lum - lumD);
+            if (y <= 170) {
+              lumSum += lum;
+              sharpSum += grad;
+              sharpN++;
+            } else if (y >= 175 && y <= 265) {
+              chestEdge += grad;
+              chestN++;
+            }
+          }
+        }
+        const meanLum = lumSum / Math.max(1, sharpN);
+        const sharpness = sharpSum / Math.max(1, sharpN);
+        const chestClutter = chestEdge / Math.max(1, chestN);
+        const exposurePenalty = meanLum < 55 ? (55 - meanLum) * 0.7 : meanLum > 220 ? (meanLum - 220) * 0.7 : 0;
+        // Prefer crisp face/subject upper half, bright natural exposure, and clean lower-chest zone for typography
+        results.push(sharpness * 1.4 - chestClutter * 0.35 - exposurePenalty);
+      }
+      return results;
+    }, dataUrls);
+    let bestIdx = 0;
+    for (let i = 1; i < scores.length; i++) if (scores[i] > scores[bestIdx]) bestIdx = i;
+    bestPath = candPaths[bestIdx];
+  } catch {
+    bestPath = candPaths[0];
+  } finally {
+    await browser?.close();
+  }
+  await copyFile(bestPath, outputPath);
+  await Promise.all(candPaths.map(p => rm(p, { force: true }).catch(() => {})));
   return outputPath;
 }
 
@@ -58,8 +135,7 @@ const escapeHtml = (s) => String(s ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 /**
- * Build self-contained HTML for cover composition & real-DOM width fitting.
- * Supports `右侧价签` (Phase 1 default) and gracefully handles the other 11.23 layouts.
+ * Build crisp HTML cover matching Jianying's bright, high-contrast 11.23 styling (no dark scrim).
  * @param {{ frameDataUrl: string, fontDataUrl: string | null, layout: string, title: string, subtitle: string | null, priceTag: string | null, width: number, height: number }} opts
  */
 function buildCoverHtml({ frameDataUrl, fontDataUrl, layout, title, subtitle, priceTag, width, height }) {
@@ -80,7 +156,6 @@ ${fontCss}
 html, body { width: ${width}px; height: ${height}px; overflow: hidden; background: #000; font-family: ${family}; }
 .stage { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; }
 .bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; }
-.scrim { position: absolute; left: 0; right: 0; bottom: 0; height: 55%; background: linear-gradient(to top, rgba(0,0,0,0.48) 0%, rgba(0,0,0,0.18) 55%, rgba(0,0,0,0) 100%); pointer-events: none; }
 .line {
   position: absolute;
   transform: translate(-50%, -50%);
@@ -88,14 +163,13 @@ html, body { width: ${width}px; height: ${height}px; overflow: hidden; backgroun
   font-weight: 800;
   line-height: 1.05;
   text-align: center;
-  text-shadow: -3px 0 6px rgba(0,0,0,0.92), 0 3px 10px rgba(0,0,0,0.85);
-  -webkit-text-stroke: 1.5px rgba(0,0,0,0.55);
+  text-shadow: -5px 4px 0 rgba(0,0,0,0.92), -2px 2px 8px rgba(0,0,0,0.82);
+  -webkit-text-stroke: 1.8px rgba(0,0,0,0.75);
   paint-order: stroke fill;
 }
 </style></head><body>
 <div class="stage">
   <img class="bg" src="${frameDataUrl}" />
-  <div class="scrim"></div>
   <div id="cover-title" class="line" data-max="${Math.round(titlePt.maxWidth * sx)}" style="left:${(titlePt.x * sx).toFixed(1)}px;top:${(titlePt.y * sy).toFixed(1)}px;font-size:${Math.round(titlePt.fontSize * sx)}px;color:${titlePt.color};${titlePt.italic ? 'font-style:italic;' : ''}">${escapeHtml(title)}</div>
   ${subtitle ? `<div id="cover-subtitle" class="line" data-max="${Math.round(subPt.maxWidth * sx)}" style="left:${(subPt.x * sx).toFixed(1)}px;top:${(subPt.y * sy).toFixed(1)}px;font-size:${Math.round(subPt.fontSize * sx)}px;color:${subPt.color};${subPt.italic ? 'font-style:italic;' : ''}">${escapeHtml(subtitle)}</div>` : ''}
   ${priceTag ? `<div id="cover-price" class="line" data-max="${Math.round(tagPt.maxWidth * sx)}" style="left:${(tagPt.x * sx).toFixed(1)}px;top:${(tagPt.y * sy).toFixed(1)}px;font-size:${Math.round(tagPt.fontSize * sx)}px;color:${tagPt.color};${tagPt.italic ? 'font-style:italic;' : ''}">${escapeHtml(priceTag)}</div>` : ''}
@@ -133,32 +207,11 @@ window.__fitCover = async () => {
 
 /**
  * Render byte-identical cover JPEGs into staging (`Resources/cover/<uuid>.jpg`, `draft_cover.jpg`, and standalone publish JPG).
- * @param {{
- *   framePath: string,
- *   layout?: string,
- *   title: string,
- *   subtitle?: string | null,
- *   priceTag?: string | null,
- *   fontPath?: string | null,
- *   canvas?: { width: number, height: number },
- *   stagingDir: string,
- *   finalDir: string,
- *   publishOutPath?: string | null,
- *   launchBrowser: () => Promise<import('playwright-core').Browser>,
- * }} opts
+ * @param {{ framePath: string, layout?: string, title: string, subtitle?: string | null, priceTag?: string | null, fontPath?: string | null, canvas?: { width: number, height: number }, stagingDir: string, finalDir: string, publishOutPath?: string | null, launchBrowser: () => Promise<import('playwright-core').Browser> }} opts
  */
 export async function renderPackagingCover({
-  framePath,
-  layout = DEFAULT_COVER_LAYOUT,
-  title,
-  subtitle = null,
-  priceTag = null,
-  fontPath = null,
-  canvas = { width: 720, height: 1280 },
-  stagingDir,
-  finalDir,
-  publishOutPath = null,
-  launchBrowser,
+  framePath, layout = DEFAULT_COVER_LAYOUT, title, subtitle = null, priceTag = null, fontPath = null,
+  canvas = { width: 720, height: 1280 }, stagingDir, finalDir, publishOutPath = null, launchBrowser,
 }) {
   const frameBytes = await readFile(framePath);
   const frameDataUrl = `data:image/jpeg;base64,${frameBytes.toString('base64')}`;
@@ -197,21 +250,5 @@ export async function renderPackagingCover({
     await copyFile(stagedCoverPath, publishPath);
   }
   const info = await stat(stagedCoverPath);
-  return {
-    coverUuid,
-    layout,
-    stagedCoverPath,
-    finalCoverPath,
-    draftCoverPath,
-    publishCoverPath: publishPath,
-    bytes: info.size,
-    width: canvas.width,
-    height: canvas.height,
-    metrics,
-  };
-}
-
-/** @param {string} p */
-export function coverFileUrl(p) {
-  return pathToFileURL(p).href;
+  return { coverUuid, layout, stagedCoverPath, finalCoverPath, draftCoverPath, publishCoverPath: publishPath, bytes: info.size, width: canvas.width, height: canvas.height, metrics };
 }

@@ -99,6 +99,8 @@ export function mapSourceSpanToMainTrack(span, cuts, fps) {
 }
 
 const CONDITION_OR_UNIT_RE = /(?:补贴|立减|满\s*\d+|拍\s*\d+|买\s*\d+|第[二三23]件|打[‘'"]?[^’'"]+[’'"]?的人|每个人|每单|毫升|ml|克|g|瓶|盒|袋|元|块)/u;
+const PRICE_CLAUSE_RE = /(?:(?:今天|现在|破价|活动价|秒杀价|福利价|到手|只要|改成|现价|特价).*?(?:[¥￥]|\d|[一二两三四五六七八九十百])|(?:[¥￥]?\d+(?:\.\d+)?|[一二两三四五六七八九十百]+)\s*(?:块钱?|元)(?:\s*一?[瓶盒袋件支])?)/u;
+const LEADING_CONDITION_BEFORE_PRICE_RE = /^(.*?(?:的人|下单|拍下|进直播间|粉丝|宝宝|姐妹|老铁))\s*(?:今天|现在|只要|到手|破价|改成|现价|特价|全[场网]?)/u;
 
 /** @param {string} s */
 function normalizeTextChars(s) {
@@ -119,8 +121,8 @@ function isCoveredByFancyText(subText, fancyText) {
 }
 
 /**
- * Duck ordinary subtitles only where an overlapping highlight fancy text already says the exact phrase.
- * Subtitles carrying extra condition/unit info or adjacent non-overlapping cues stay intact.
+ * Duck ordinary subtitles only where an overlapping highlight fancy text already says the exact phrase,
+ * and prevent spoken price lines from colliding with the price flame while preserving leading/trailing conditions.
  * @param {{ startUs: number, durationUs: number, text: string }[]} subtitleItems
  * @param {{ startUs: number, durationUs: number, text: string }[]} highlightItems
  * @param {{ startUs: number, durationUs: number }[]} [priceItems]
@@ -136,12 +138,26 @@ export function resolveSubtitleDucking(subtitleItems, highlightItems, priceItems
     if (hitHl && isCoveredByFancyText(sub.text, hitHl.text)) {
       continue;
     }
-    const overlapsPrice = priceItems.some((pr) => {
+    const hitPrice = priceItems.find((pr) => {
       const prEnd = pr.startUs + pr.durationUs;
       return Math.min(subEnd, prEnd) - Math.max(sub.startUs, pr.startUs) > 40_000;
     });
-    if (overlapsPrice && !CONDITION_OR_UNIT_RE.test(sub.text) && /^[¥￥\d.块元]+$/u.test(normalizeTextChars(sub.text))) {
-      continue;
+    if (hitPrice) {
+      const hasPriceSpeech = PRICE_CLAUSE_RE.test(sub.text) || /^[¥￥\d.块元]+$/u.test(normalizeTextChars(sub.text));
+      const hasSubsidyOnly = /补贴|送|再送|拍一发|小样|立减|满\d+减/.test(sub.text) && !PRICE_CLAUSE_RE.test(sub.text);
+      if (hasPriceSpeech && !hasSubsidyOnly) {
+        const condMatch = LEADING_CONDITION_BEFORE_PRICE_RE.exec(sub.text);
+        if (condMatch && condMatch[1].trim().length >= 3) {
+          const condText = condMatch[1].trim();
+          const trimmedEnd = Math.min(subEnd, hitPrice.startUs);
+          if (trimmedEnd - sub.startUs >= 150_000) {
+            kept.push({ ...sub, durationUs: trimmedEnd - sub.startUs, text: condText });
+          } else {
+            kept.push({ ...sub, text: condText });
+          }
+        }
+        continue;
+      }
     }
     kept.push(sub);
   }

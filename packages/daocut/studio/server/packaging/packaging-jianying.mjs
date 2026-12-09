@@ -1,11 +1,19 @@
 // @ts-check
 /**
  * Post-calibration 8-track Jianying draft assembler for 0.2.107 auto-packaging.
- * Never alters Track 0 main video cuts or maintrack_adsorb; clamps all added layers to final main-track clock.
+ * Uses full native schemas (check_flag: 47), calibrated template scales, and subtle scale push-in keyframes
+ * while keeping Track 0 zero-gap timeranges & maintrack_adsorb 100% untouched.
  */
 import { randomUUID } from 'node:crypto';
-import { BODY_ANCHORS, computeSafeTextScale, PACKAGING_CANVAS_REF, safeBoundsForCanvas } from './packaging-rules.mjs';
+import { BODY_ANCHORS, computeSafeTextScale, computeTemplateClipScale, PACKAGING_CANVAS_REF, safeBoundsForCanvas } from './packaging-rules.mjs';
 import { buildMainTrackClock, mapSourceSpanToMainTrack, planAudioTracks, planStickerTrack, resolveSubtitleDucking } from './packaging-timeline.mjs';
+import {
+  buildFancyInnerTextMaterial,
+  buildFancyTemplateMaterial,
+  buildPriceTextMaterial,
+  buildScalePushKeyframes,
+  buildSubtitleMaterial,
+} from './packaging-jianying-schema.mjs';
 
 const uid = () => randomUUID().toUpperCase();
 const hex = () => randomUUID().replace(/-/g, '');
@@ -87,32 +95,13 @@ function attachNativeCover(info, meta, cover) {
 }
 
 /** @param {any} materials @param {{ text: string, startUs: number, durationUs: number, blueprint: any, maxWidthPx: number }} opts */
-function addFancyTemplateMaterial(materials, { text, startUs, durationUs, blueprint, maxWidthPx }) {
+function addFancyTemplateSegment(materials, { text, startUs, durationUs, blueprint, maxWidthPx }) {
   const tplMatId = uid();
   const innerTextId = uid();
   const flowerEffectId = uid();
   const animRefId = uid();
-  const charsLen = [...text].length;
 
-  const contentObj = {
-    text,
-    styles: [{
-      fill: { content: { render_type: 'solid', solid: { color: blueprint.color } } },
-      ...(blueprint.fontId && blueprint.fontFinalPath ? { font: { id: blueprint.fontId, path: blueprint.fontFinalPath } } : {}),
-      size: blueprint.fontSize,
-      ...(blueprint.flowerId && blueprint.flowerFinalPath ? { effectStyle: { id: blueprint.flowerId, path: blueprint.flowerFinalPath } } : {}),
-      italic: blueprint.italicDegree > 0,
-      range: [0, charsLen],
-    }],
-  };
-  const contentJson = JSON.stringify(contentObj);
-  materials.texts.push({
-    id: innerTextId, type: 'text', typesetting: 0, alignment: 1, letter_spacing: 0, line_spacing: 0.02, line_feed: 1,
-    line_max_width: 0.82, force_apply_line_max_width: false, check_flag: 7, global_alpha: 1,
-    font_size: blueprint.fontSize, bold_width: blueprint.boldWidth, italic_degree: blueprint.italicDegree,
-    font_path: blueprint.fontFinalPath || '', content: contentJson, base_content: contentJson,
-    fonts: blueprint.fontId ? [{ id: uid(), path: blueprint.fontFinalPath, resource_id: blueprint.fontId, source_platform: 1 }] : [],
-  });
+  materials.texts.push(buildFancyInnerTextMaterial({ id: innerTextId, text, blueprint }));
   const extraRefs = [];
   if (blueprint.flowerId && blueprint.flowerFinalPath) {
     materials.effects.push({
@@ -130,27 +119,9 @@ function addFancyTemplateMaterial(materials, { text, startUs, durationUs, bluepr
     materials.material_animations.push({ id: animRefId, type: 'sticker_animation', animations: animEntries, multi_language_current: 'none' });
     extraRefs.push(animRefId);
   }
-  materials.text_templates.push({
-    id: tplMatId, type: 'text_template', effect_id: blueprint.templateId, resource_id: blueprint.templateId,
-    name: blueprint.name, category_name: blueprint.categoryName, path: blueprint.templateFinalPath,
-    source_platform: 1, platform: 'all', version: '1.0.0', check_flag: 7,
-    resources: blueprint.resources.map((/** @type {any} */ r) => ({ ...r, source_platform: 1 })),
-    text_info_resources: [{
-      id: uid(), text_material_id: innerTextId, extra_material_refs: [...extraRefs], order_in_layer: 1,
-      attach_info: {
-        original_size_width: blueprint.origSize[0], original_size_height: blueprint.origSize[1],
-        duration: durationUs, start_time: 0,
-        clip: baseClipTransform(blueprint.innerScale[0], 0, 0, blueprint.innerScale[1]),
-      },
-    }],
-  });
-  const innerMult = Math.max(1.5, blueprint.innerScale[0] / 3.5);
-  const clipScale = computeSafeTextScale(text, {
-    baseScale: BODY_ANCHORS.fancyText.baseScale / innerMult * 1.15,
-    maxWidthPx: maxWidthPx,
-    pxPerCharAtUnitScale: 165 * innerMult,
-    minScale: 0.16,
-  });
+  materials.text_templates.push(buildFancyTemplateMaterial({ id: tplMatId, innerTextId, extraRefs, durationUs, blueprint }));
+
+  const clipScale = computeTemplateClipScale(text, { innerScaleX: blueprint.innerScale[0], maxWidthPx });
   return baseSegment({
     id: uid(), material_id: tplMatId, target_timerange: { start: startUs, duration: durationUs },
     source_timerange: null, extra_material_refs: [...extraRefs],
@@ -160,9 +131,30 @@ function addFancyTemplateMaterial(materials, { text, startUs, durationUs, bluepr
 }
 
 /**
- * Apply complete 8-track packaging onto an already-calibrated `{ info, meta }` Jianying draft.
+ * Apply subtle director-style scale push-in on opening hook & price reveal cuts without touching timing.
+ * @param {any[]} mainSegs
+ * @param {number[]} priceCutIndices
+ */
+function applySubtleDynamicMotion(mainSegs, priceCutIndices) {
+  const pushSet = new Set([0, ...priceCutIndices]);
+  for (let i = 0; i < mainSegs.length; i++) {
+    const seg = mainSegs[i];
+    const baseX = Number(seg?.clip?.scale?.x) || 1;
+    const baseY = Number(seg?.clip?.scale?.y) || baseX;
+    if (pushSet.has(i)) {
+      const kfs = buildScalePushKeyframes({ baseScaleX: baseX, baseScaleY: baseY, durationUs: seg.target_timerange.duration, boost: 1.065 });
+      if (kfs.length) seg.common_keyframes = kfs;
+    } else if (i % 2 === 1 && seg.clip?.scale) {
+      // Gentle 3% cut-to-cut shot breathing without altering timing
+      seg.clip.scale = { x: Number((baseX * 1.03).toFixed(6)), y: Number((baseY * 1.03).toFixed(6)) };
+    }
+  }
+}
+
+/**
+ * Apply complete 8-track director-grade packaging onto an already-calibrated `{ info, meta }` Jianying draft.
  * @param {{ info: any, meta: any }} draft
- * @param {{ timeline?: any, planClips?: any[], facts: any, stagedAssets: any, cover?: any, stickerMode?: 'full' | 'spans' }} ctx
+ * @param {{ timeline?: any, planClips?: any[], facts: any, stagedAssets: any, cover?: any, stickerMode?: 'full' | 'spans', dynamicMotion?: boolean }} ctx
  */
 export function applyPackagingToJianyingDraft(draft, ctx) {
   const { info, meta } = draft;
@@ -172,7 +164,6 @@ export function applyPackagingToJianyingDraft(draft, ctx) {
   const safe = safeBoundsForCanvas(canvas);
   const materials = info.materials;
 
-  // Map source-time events onto calibrated Track 0 cuts
   const highlightItems = (facts.highlightEvents ?? []).flatMap((/** @type {any} */ hl) =>
     mapSourceSpanToMainTrack(hl, cuts, fps).map(mapped => ({ ...mapped, ...hl })),
   );
@@ -180,7 +171,7 @@ export function applyPackagingToJianyingDraft(draft, ctx) {
     mapSourceSpanToMainTrack(pr, cuts, fps).map(mapped => ({ ...mapped, ...pr })),
   );
 
-  // Duck existing subtitle track & style with 新青年体
+  // Upgrade Track 3 ordinary dialogue subtitles with full native schema & price-relay ducking
   const subTrackIdx = info.tracks.findIndex((/** @type {any} */ t) => t?.type === 'text');
   if (subTrackIdx >= 0) {
     const subTrack = info.tracks[subTrackIdx];
@@ -191,29 +182,28 @@ export function applyPackagingToJianyingDraft(draft, ctx) {
       return { seg, mat, startUs: seg.target_timerange.start, durationUs: seg.target_timerange.duration, text: String(parsed.text ?? '') };
     });
     const kept = resolveSubtitleDucking(subEntries, highlightItems, priceItems);
+    const keepIds = new Set(kept.map((/** @type {any} */ k) => k.mat?.id).filter(Boolean));
+    materials.texts = (materials.texts ?? []).filter((/** @type {any} */ t) => keepIds.has(t.id));
+
     subTrack.name = '对白字幕';
     subTrack.segments = kept.map((/** @type {any} */ item) => {
       const charsLen = [...item.text].length;
       const subScale = computeSafeTextScale(item.text, { baseScale: BODY_ANCHORS.subtitle.scale, maxWidthPx: safe.right - 80, pxPerCharAtUnitScale: 34, minScale: 0.72 });
-      const content = JSON.stringify({
-        text: item.text,
-        styles: [{
-          fill: { content: { render_type: 'solid', solid: { color: [1, 1, 1] } } },
-          font: { id: stagedAssets.subtitleFont.id, path: stagedAssets.subtitleFont.finalPath },
-          strokes: [{ content: { render_type: 'solid', solid: { color: [0, 0, 0] } }, width: BODY_ANCHORS.subtitle.strokeWidth, mode: 0 }],
-          size: BODY_ANCHORS.subtitle.fontSize, useLetterColor: true, range: [0, charsLen],
-        }],
+      const matId = item.mat?.id ?? uid();
+      const fullSub = buildSubtitleMaterial({
+        id: matId, text: item.text, fontId: stagedAssets.subtitleFont.id, fontPath: stagedAssets.subtitleFont.finalPath,
+        fontSize: BODY_ANCHORS.subtitle.fontSize, strokeWidth: BODY_ANCHORS.subtitle.strokeWidth,
       });
-      if (item.mat) {
-        item.mat.font_size = 8;
-        item.mat.font_path = stagedAssets.subtitleFont.finalPath;
-        item.mat.content = content;
-        item.mat.base_content = content;
-      }
+      const existingIdx = materials.texts.findIndex((/** @type {any} */ t) => t.id === matId);
+      if (existingIdx >= 0) materials.texts[existingIdx] = fullSub;
+      else materials.texts.push(fullSub);
       return {
         ...item.seg,
+        material_id: matId,
+        target_timerange: { start: item.startUs, duration: item.durationUs },
         clip: baseClipTransform(subScale, BODY_ANCHORS.subtitle.transform.x, BODY_ANCHORS.subtitle.transform.y),
         render_index: BODY_ANCHORS.subtitle.renderIndex,
+        ...(charsLen ? {} : {}),
       };
     });
   }
@@ -224,6 +214,10 @@ export function applyPackagingToJianyingDraft(draft, ctx) {
   const newDecorTracks = [];
   const newTextTracks = [];
   const newAudioTracks = [];
+
+  if (ctx.dynamicMotion !== false && videoTracks[0]?.segments?.length) {
+    applySubtleDynamicMotion(videoTracks[0].segments, priceItems.map((/** @type {any} */ p) => p.cutIndex));
+  }
 
   // Track 1: Full-duration (default) or span-bounded 手慢无 sticker
   const stickerSpans = planStickerTrack({ totalDurationUs, mode: ctx.stickerMode ?? 'full' });
@@ -248,7 +242,7 @@ export function applyPackagingToJianyingDraft(draft, ctx) {
     });
   }
 
-  // Track 2 & Track 5: Fixed-width flame PNG + editable price text
+  // Track 2 & Track 5: Fixed-width flame PNG + editable price text (check_flag: 47)
   if (priceItems.length && stagedAssets.flame && stagedAssets.quote) {
     const flameMatId = uid();
     const localId = pushMetaMaterial(meta, { metetype: 'photo', name: stagedAssets.flame.name, path: stagedAssets.flame.finalPath, w: stagedAssets.flame.width, h: stagedAssets.flame.height, durationUs: PHOTO_US });
@@ -272,22 +266,7 @@ export function applyPackagingToJianyingDraft(draft, ctx) {
     const priceSegs = priceItems.map((/** @type {any} */ pr) => {
       const txtId = uid();
       const extraRefs = [];
-      const contentJson = JSON.stringify({
-        text: pr.displayText,
-        styles: [{
-          fill: { content: { render_type: 'solid', solid: { color: [0.831372559, 0.839215696, 0.898039222] } } },
-          font: { path: stagedAssets.quote.fontFinalPath, id: stagedAssets.quote.fontId },
-          size: BODY_ANCHORS.priceText.fontSize,
-          ...(stagedAssets.quote.flowerFinalPath ? { effectStyle: { path: stagedAssets.quote.flowerFinalPath, id: stagedAssets.quote.flowerId } } : {}),
-          italic: true, range: [0, [...pr.displayText].length],
-        }],
-      });
-      materials.texts.push({
-        id: txtId, type: 'text', typesetting: 0, alignment: 1, font_size: BODY_ANCHORS.priceText.fontSize,
-        bold_width: 0.008, italic_degree: 10, check_flag: 47, global_alpha: 1, line_max_width: 0.82,
-        content: contentJson, base_content: '',
-        fonts: [{ id: uid(), path: stagedAssets.quote.fontFinalPath, resource_id: stagedAssets.quote.fontId, source_platform: 1 }],
-      });
+      materials.texts.push(buildPriceTextMaterial({ id: txtId, text: pr.displayText, quote: stagedAssets.quote, fontSize: BODY_ANCHORS.priceText.fontSize }));
       if (stagedAssets.quote.flowerFinalPath) {
         const effId = uid();
         materials.effects.push({ id: effId, type: 'text_effect', resource_id: stagedAssets.quote.flowerId, path: stagedAssets.quote.flowerFinalPath, source_platform: 1, apply_target_type: 0, platform: 'all', visible: true, adjust_params: [] });
@@ -313,26 +292,19 @@ export function applyPackagingToJianyingDraft(draft, ctx) {
     newTextTracks.push({ attribute: 0, flag: 0, id: uid(), is_default_name: false, name: '报价金额 · 可改字', type: 'text', segments: priceSegs });
   }
 
-  // Track 4: Native text_templates highlights
+  // Track 4: Native text_templates highlights (check_flag: 47 + calibrated scale)
   if (highlightItems.length) {
     const hlSegs = highlightItems.map((/** @type {any} */ hl) => {
       const bp = stagedAssets.slotBlueprints[hl.styleSlot] ?? stagedAssets.slotBlueprints.shock;
-      return addFancyTemplateMaterial(materials, { text: hl.text, startUs: hl.startUs, durationUs: hl.durationUs, blueprint: bp, maxWidthPx: safe.maxFancyWidth });
+      return addFancyTemplateSegment(materials, { text: hl.text, startUs: hl.startUs, durationUs: hl.durationUs, blueprint: bp, maxWidthPx: safe.maxFancyWidth });
     });
     newTextTracks.unshift({ attribute: 0, flag: 0, id: uid(), is_default_name: false, name: `${stagedAssets.templateSetName} · 同套三款`, type: 'text', segments: hlSegs });
   }
 
   // Track 6 & Track 7: BGM + SFX
   const audioPlan = planAudioTracks({
-    totalDurationUs,
-    highlightItems,
-    priceItems,
-    bgmDurationUs: stagedAssets.bgm?.durationUs,
-    sfxDurationsUs: {
-      pop: stagedAssets.sfx?.pop?.durationUs,
-      swish: stagedAssets.sfx?.swish?.durationUs,
-      ding: stagedAssets.sfx?.ding?.durationUs,
-    },
+    totalDurationUs, highlightItems, priceItems, bgmDurationUs: stagedAssets.bgm?.durationUs,
+    sfxDurationsUs: { pop: stagedAssets.sfx?.pop?.durationUs, swish: stagedAssets.sfx?.swish?.durationUs, ding: stagedAssets.sfx?.ding?.durationUs },
   });
   if (audioPlan.bgm && stagedAssets.bgm) {
     const bgmMatId = uid();
@@ -379,17 +351,7 @@ export function applyPackagingToJianyingDraft(draft, ctx) {
   meta.tm_duration = totalDurationUs;
 
   return {
-    info,
-    meta,
-    report: {
-      totalDurationUs,
-      cutCount: cuts.length,
-      trackCount: info.tracks.length,
-      highlightCount: highlightItems.length,
-      priceCount: priceItems.length,
-      sfxCount: audioPlan.sfx.length,
-      hasCover: Boolean(cover),
-      warnings: facts.warnings ?? [],
-    },
+    info, meta,
+    report: { totalDurationUs, cutCount: cuts.length, trackCount: info.tracks.length, highlightCount: highlightItems.length, priceCount: priceItems.length, sfxCount: audioPlan.sfx.length, hasCover: Boolean(cover), warnings: facts.warnings ?? [] },
   };
 }

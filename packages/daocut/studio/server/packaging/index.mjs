@@ -93,7 +93,7 @@ export async function applyExportPackaging({
   if (cfg.cover !== false) {
     const { cuts } = buildMainTrackClock(draft.info, timeline, planClips);
     const framePath = join(stagingDir, '.cover-frame.jpg');
-    await extractCandidateCoverFrame({ cuts, stagingDir, finalDir, outputPath: framePath, signal });
+    await extractCandidateCoverFrame({ cuts, stagingDir, finalDir, outputPath: framePath, launchBrowser, signal });
     const canvas = draft.info?.canvas_config ?? { width: 720, height: 1280 };
     cover = await renderPackagingCover({
       framePath,
@@ -119,6 +119,7 @@ export async function applyExportPackaging({
     stagedAssets,
     cover,
     stickerMode: cfg.stickerMode === 'spans' ? 'spans' : 'full',
+    dynamicMotion: cfg.dynamicMotion !== false,
   });
 }
 

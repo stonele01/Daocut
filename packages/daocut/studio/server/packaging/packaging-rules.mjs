@@ -162,6 +162,21 @@ export function computeSafeTextScale(text, { baseScale, maxWidthPx, pxPerCharAtU
 }
 
 /**
+ * Compute outer clip scale for a Jianying native `text_template` given its internal `attach_info` scale.
+ * Naturally produces ~0.25 for 7-char 震惊 (inner 3.535), ~0.39 for 7-char 爆款单品 (inner 2.244),
+ * ~0.32–0.34 for 5-char short hooks, while capping total visible width <= maxWidthPx (60% canvas width).
+ * @param {string} text
+ * @param {{ innerScaleX: number, maxWidthPx: number }} opts
+ */
+export function computeTemplateClipScale(text, { innerScaleX, maxWidthPx }) {
+  const units = visualCharUnits(text);
+  const targetWidthPx = Math.min(maxWidthPx * 0.89, 385);
+  const netScale = Math.max(0.55, Math.min(1.18, targetWidthPx / (units * 61.5)));
+  const outer = netScale / Math.max(1, innerScaleX);
+  return Number(Math.max(0.16, Math.min(0.48, outer)).toFixed(4));
+}
+
+/**
  * Validate whether an overlay bounding box fits within calibrated safe bounds.
  * @param {{ left: number, top: number, right: number, bottom: number }} box
  * @param {{ width: number, height: number }} [canvas]

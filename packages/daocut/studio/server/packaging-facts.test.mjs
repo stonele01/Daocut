@@ -23,6 +23,11 @@ test('extractActiveSpokenPrice rejects subsidies, anchors, and measurement units
     unit: '瓶',
     displayText: '¥88/瓶',
   });
+  assert.deepEqual(extractActiveSpokenPrice('88块钱一瓶油', 88), {
+    amount: 88,
+    unit: '瓶',
+    displayText: '¥88/瓶',
+  });
 });
 
 test('extractPackagingFacts preserves verified price, ignores subsidy 20, and picks highlights + cover copy', () => {
@@ -73,7 +78,7 @@ test('extractPackagingFacts preserves verified price, ignores subsidy 20, and pi
   assert.equal(facts.highlightEvents[1].sfx, 'pop');
 
   assert.equal(facts.cover.title, '奢润时光兰花油');
-  assert.equal(facts.cover.priceTag, '【89.9】');
+  assert.equal(facts.cover.priceTag, '【89.9元】');
   assert.equal(facts.warnings.length, 0);
 });
 
