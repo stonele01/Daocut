@@ -2,22 +2,31 @@
 
 ## 当前状态（每阶段覆盖重写）
 
-- **线上已发布版本**：`0.2.107`（2026-12-06 推送公司局域网更新通道，对应 Git 提交 `8e4194f` 与标签 `v0.2.107`）。
+- **线上已发布版本**：`0.2.108`（2026-12-09 推送公司局域网更新通道，对应 Git 提交 `2efd837` 与标签 `v0.2.108`）。
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E、阶段 F、自动包装 Phase 1 / v2 / 技能级双风格、步骤 02 `96 KB` 单窗扩容 + 前端只读「好片优先」排序、步骤 03 `v13`（`c3c15f4`）、步骤 02/03 源头加固（`33e68cf`）、测试基线对齐（`d866895`）、步骤 01 拆品紧凑行编码 + `120 KB` 大窗 + 精简提示词（`4a18aaa`、`1a06bc5`）、步骤 03 拼结构 `v14` 提示词瘦身（`fdc7e0c`、`38f66a7`），以及 **导出弹窗精简（`51c11b2`）**；即将推送至远端 `origin` 并发布 `0.2.108`；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。已提交并推送至 `origin`（含标签 `v0.2.108`）：导出弹窗精简（`51c11b2`、`405d2f3`）与 **`0.2.108` 发版提交 `2efd837`（[`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts) `1516L -> 1207L` CRLF + [`whats-new-legacy.ts`](../packages/daocut/studio/ui/src/lib/whats-new-legacy.ts) `348L`）**。
 - **架构门禁与测试状态**：
-  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；[`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 收紧至 `1120` 行，`upgrade-02100.test.mjs` 收紧至 `1202` 行）。
-  - 最终编辑后全仓实测：全仓 `npx pnpm@9.15.9 test:fast` **365 文件（96.8s，packages/daocut 1991 pass / 0 fail）**、6 套导出浏览器回归 **6/6 通过**、`npx pnpm@9.15.9 typecheck`（3/3 工程通过）、`npx pnpm@9.15.9 build`（UI + 桌面 Shell 通过）、`check-arch --strict`（0 违规）；独立只读审查 **NO BLOCKING FINDINGS**。
-  - 步骤 03 `v14` 实测基线（`.tmp/v14-live-trial/`，`12.3` `羊毛保暖裤`，`deepseek-flash`）：老 `v13` 缓存零 API 复用（`plansCount: 31`、`apiCalls: 0`）；`v14 (medium)` 10 轮 `0` 报错，总思考 `-12.2%`、峰值 `-22.9%`（`59,664 -> 45,985`）、`33` 条方案覆盖 `16/34` 个开头；用户拍板保持 `medium` 档。
+  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；[`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 收紧至 `1120` 行，[`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts) 收紧至 `1207` 行）。
+  - `0.2.108` 发版前全仓实测：`whats-new.test.ts` **5/5**、`npx pnpm@9.15.9 typecheck`（3/3）、`npx pnpm@9.15.9 build`、`npx pnpm@9.15.9 audit:public --no-secrets`（1332 文件 0 告警）、`check-arch --strict`（0 违规）、`npx pnpm@9.15.9 test:fast` **365 文件（99.4s，packages/daocut 1991 pass / 0 fail）**，独立只读审查 **NO BLOCKING FINDINGS**。
+  - `0.2.108` 安装包构建与局域网验签：`out-1796833484301`（`ASAR integrity: verified`，解包 `0.2.108` 与 `03-compose-structure-v14.txt`）；`https://192.168.10.32:4715/updates/win/x64` 三文件 HTTPS `200` 且 SHA-512 逐字节一致。
 - **审计与未验证项**：
-  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已在先前阶段验过 0 告警）；
-  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前线上版本不兼容，待拍板放宽或升级**。
+  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 0 告警）；
+  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.108` 不兼容，待拍板放宽或升级**。
 - **下一步路线**：
-  - 发布 `0.2.108` 并修订 `11.29` `p-47 积雪草的淡纹舒缓精华液` NAS 共享缓存；后续新开专项对话优化剪映批量导出内核提速（`0.2.109`）。
+  - 修订 `11.29` `p-47 积雪草的淡纹舒缓精华液`（补全 `14986–15149s` 赠品与成交价）并发布至 NAS `11.29\.daocut-shared`；随后新开专项对话优化剪映批量导出内核提速（`0.2.109`）。
 
 ## 最近阶段记录
+
+### 2026-12-09 `0.2.108` 发版打包与公司局域网通道发布
+
+- **发版准备与提交打标（`2efd837`，标签 `v0.2.108`）**：
+  - 将早期 `0.2.5`–`0.1.6` 更新说明整段抽离至 [`whats-new-legacy.ts`](../packages/daocut/studio/ui/src/lib/whats-new-legacy.ts)（`348L`），在 [`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts)（`1207L` CRLF）顶部补充 `0.2.108` 五语更新日志并同步升级 [`packages/daocut/package.json`](../packages/daocut/package.json) 与 [`apps/desktop/package.json`](../apps/desktop/package.json)，收紧 [`scripts/arch-baseline.json`](../scripts/arch-baseline.json)。
+  - 跑通 `whats-new.test.ts`（5/5）、`typecheck`（3/3）、`build`、`audit:public --no-secrets`（0 告警）、`check-arch --strict`（0 违规）、`test:fast`（**365 文件，99.4s，0 失败**）与只读独立审查（`NO BLOCKING FINDINGS`），先提交打标 `v0.2.108` 并推送至 `origin`。
+- **Windows NSIS 安装包构建、局域网发布与 HTTPS SHA-512 验签**：
+  - `build-daocut.mjs` 输出至 `apps/desktop/.release/win-x64-1796270135337/out-1796833484301`（`ASAR integrity: verified`，解包版本 `0.2.108` 且含 `03-compose-structure-v14.txt`）；原 `latest.yml` 备份至 `.tmp/latest.before-2108.yml`。
+  - 通过 `publish-lan-update.mjs` 推送至公司局域网通道，并经 `https://192.168.10.32:4715/updates/win/x64`（使用工作树构建配置 CA）实测三文件 HTTPS `200` 且 SHA-512 与本地产物逐字节一致：`latest.yml`（`355 B`，`v5XU2szfg5Mz2eRXxjP/p5xajvrGmRfW3VBl0aqQWA1G2yWKEUMvK6l4UR9jXIxqcLQthEu/PqIQUzK3/av77Q==`）、`Daocut-Setup-0.2.108-x64.exe`（`279,947,966 B`，`oOTOeHt5NI5KGxWOwHtkNsW9XYMUqQZe51TlXjPY/gJzlv589UwQ5R0kvCgfK9JkfopDd2fdiz3Q+S8efetqVw==`）、`.blockmap`（`292,405 B`，`5TIE1V+ObDsRg/XrO6WIJJUskAuSwBWHXS8Kd1mh/h7O59vs5YDz2piCik3kOCK9hPdx3kl3q6uatDDGWiAiTQ==`）。
 
 ### 2026-12-09 导出弹窗精简（仅保留导出视频与剪映工程）
 
