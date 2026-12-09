@@ -13,7 +13,7 @@ import { analyzeAudioSpeakers } from './audio-speaker-anchor.mjs';
 import { applyVisualPayoffExtensions, extractLightweightVisualTags } from './lightweight-visual-tags.mjs';
 import { attachWhiteboardEventsToVisualTags, extractWhiteboardOcrEvents, synthesizeWhiteboardGapCandidates } from './whiteboard-ocr.mjs';
 import { analyzeSpeakers, isVerifiedPhysicalCut } from './speech-granularity.mjs';
-import { analyzeTextStructure, combineTextStructureWindows, DEFAULT_TEXT_WINDOW_CONCURRENCY, recoverDeepSeekTextResponse, runTextStructureWindowsConcurrently, runWithRateLimitBackoff, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V6_TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
+import { analyzeTextStructure, combineTextStructureWindows, compatibleTextStructureWindowPolicies, DEFAULT_TEXT_WINDOW_CONCURRENCY, recoverDeepSeekTextResponse, runTextStructureWindowsConcurrently, runWithRateLimitBackoff, textResponseIncompleteMessage, textResultCacheIdentity, textStructureCachePrompt, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, PREVIOUS_V6_TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT, LEGACY_TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_VERSION, COMPLETE_SPEECH_SCHEMA } from './text-structure.mjs';
 
 const idle = () => ({ transcription: { status: 'idle', segments: [] }, analysis: { status: 'idle' } });
 const file = (root, id) => join(root, '.film', 'live-analysis', `${createHash('sha256').update(id).digest('hex')}.json`);
@@ -293,20 +293,20 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     const reference = moved && JSON.stringify(moved.current) === JSON.stringify(current) ? moved.original : current;
     return { version: 2, sourceId: source.id, ...reference, durationMs: source.durationMs, transcript: transcriptHash(transcript), prompt: hash(textStructureCachePrompt(structurePrompt)), algorithm: structureVersion, windows: windowPolicy, model: identityHash };
   }
-  async function inputIdentity(root, source, range, transcript, identityHash, sourceInput, prompt = structurePrompt, encoding = cueEncoding) {
+  async function inputIdentity(root, source, range, transcript, identityHash, sourceInput, prompt = structurePrompt, encoding = cueEncoding, windows = windowPolicy) {
     if (!range) return null;
     const common = sourceInput ?? await sourceInputIdentity(root, source, transcript, identityHash);
-    return common ? hash({ ...common, prompt: hash(textStructureCachePrompt(prompt)), productId: range.productId, intervalId: range.id, startMs: range.startMs, endMs: range.endMs, ...encodingIdentity(encoding) }) : null;
+    return common ? hash({ ...common, windows, prompt: hash(textStructureCachePrompt(prompt)), productId: range.productId, intervalId: range.id, startMs: range.startMs, endMs: range.endMs, ...encodingIdentity(encoding) }) : null;
   }
   // The approved fuller rules have a new identity. A verified previous result
   // remains reusable under its original identity, never rewritten as a new run.
   async function inputVersions(root, source, range, transcript, identityHash, sourceInput) {
     const common = sourceInput ?? await sourceInputIdentity(root, source, transcript, identityHash);
     const prompts = structurePrompt === TEXT_STRUCTURE_PROMPT ? [structurePrompt, PREVIOUS_V6_TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT, PREVIOUS_FULL_TEXT_STRUCTURE_PROMPT, PREVIOUS_TEXT_STRUCTURE_PROMPT] : [structurePrompt];
-    const versions = prompts.flatMap((prompt, index) => (index === 0 && cueEncoding !== LEGACY_TEXT_CUE_ENCODING) || [PREVIOUS_V6_TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT].includes(prompt)
+    const promptEncodings = prompts.flatMap((prompt, index) => (index === 0 && cueEncoding !== LEGACY_TEXT_CUE_ENCODING) || [PREVIOUS_V6_TEXT_STRUCTURE_PROMPT, PREVIOUS_V5_TEXT_STRUCTURE_PROMPT, PREVIOUS_V4_TEXT_STRUCTURE_PROMPT, PREVIOUS_CONTEXT_TEXT_STRUCTURE_PROMPT, PREVIOUS_ATTRIBUTED_TEXT_STRUCTURE_PROMPT, PREVIOUS_CURATED_TEXT_STRUCTURE_PROMPT, PREVIOUS_SENTENCE_TEXT_STRUCTURE_PROMPT].includes(prompt)
       ? [{ prompt, cueEncoding: index === 0 ? cueEncoding : TEXT_CUE_ENCODING }, { prompt, cueEncoding: LEGACY_TEXT_CUE_ENCODING }]
       : [{ prompt, cueEncoding: LEGACY_TEXT_CUE_ENCODING }]);
-    return Promise.all(versions.map(async version => ({ ...version, cacheIdentity: await inputIdentity(root, source, range, transcript, identityHash, common, version.prompt, version.cueEncoding) })));
+    return Promise.all(compatibleTextStructureWindowPolicies(windowPolicy).flatMap(policy => promptEncodings.map(async item => ({ ...item, windowPolicy: policy, cacheIdentity: await inputIdentity(root, source, range, transcript, identityHash, common, item.prompt, item.cueEncoding, policy) }))));
   }
   function resumeVersion(attempt, versions) {
     if (!attempt || attempt.status === 'complete') return null;
@@ -317,7 +317,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     const prompt = known.includes(attempt.prompt) && textStructureCachePrompt(attempt.prompt) === textStructureCachePrompt(version.prompt) ? attempt.prompt : version.prompt;
     return { ...version, prompt };
   }
-  async function view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments = true, _retried = false } = {}) {
+  async function view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments = true, rerun = false, _retried = false } = {}) {
     const { source, analysis: storedAnalysis } = await sourceFor(root, id);
     const scope = frozenScope(source, storedAnalysis, requestedIntervalId, requestedProductId, expected);
     const state = await load(root, id);
@@ -364,7 +364,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     }
     if (!active && transcription.status === 'running') {
       if (!_retried && (running.has(`${root}\0${id}`) || (await load(root, id)).transcription?.status !== 'running')) {
-        return view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments, _retried: true });
+        return view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments, rerun, _retried: true });
       }
       Object.assign(transcription, { status: 'failed', retryBlocked: true, error: '任务中断，提交状态不确定，请先核查后再操作' });
     }
@@ -389,7 +389,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const rangeLockKey = analysisLockKey(root, id, range?.productId ?? item.productId ?? '', rangeId);
       if (item.status === 'running' && !(active || running.has(rangeLockKey))) {
         if (!_retried && (running.has(rangeLockKey) || (await load(root, id)).analyses?.[rangeId]?.status !== 'running')) {
-          return view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments, _retried: true });
+          return view(root, id, requestedIntervalId, requestedProductId, expected, { includeSegments, rerun, _retried: true });
         }
         Object.assign(item, { status: 'failed', retryBlocked: true, error: '任务中断，提交状态不确定，请先核查后再操作' });
       }
@@ -421,12 +421,12 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     if (scope && analysis.status !== 'running') {
       const model = typeof identityValue === 'string' ? identityValue : [identityValue?.provider, identityValue?.model, identityValue?.endpoint].filter(value => typeof value === 'string' && value).join(' · ') || null;
       const versions = sourceInput ? await inputVersions(root, source, { ...scope, id: scope.intervalId }, transcript, identityHash, sourceInput) : [];
-      const version = analysis.status === 'failed' ? resumeVersion(state.attempts[analysis.attemptId], versions) ?? versions[0] : versions[0];
+      const version = !rerun && analysis.status === 'failed' ? resumeVersion(state.attempts[analysis.attemptId], versions) ?? versions[0] : versions[0];
       analysisPlan = { enabled: typeof modelClient === 'function' && !!identityHash, model, requestCount: null, transcriptSegments: null, inputIdentity: version?.cacheIdentity ?? null };
       if (visualReview) analysisPlan.visual = await visualDescription();
       try {
         const { segments: cues } = productTranscriptRange(transcript, scope, source.durationMs);
-        const windows = textStructureWindows({ sourceId: id, productId: scope.productId, intervalId: scope.intervalId, cues, rangeStartMs: scope.startMs, rangeEndMs: scope.endMs, prompt: version?.prompt ?? structurePrompt, cueEncoding: version?.cueEncoding ?? cueEncoding, ...windowPolicy });
+        const windows = textStructureWindows({ sourceId: id, productId: scope.productId, intervalId: scope.intervalId, cues, rangeStartMs: scope.startMs, rangeEndMs: scope.endMs, prompt: version?.prompt ?? structurePrompt, cueEncoding: version?.cueEncoding ?? cueEncoding, ...(version?.windowPolicy ?? windowPolicy) });
         Object.assign(analysisPlan, { requestCount: windows.length, transcriptSegments: cues.length });
       } catch (error) {
         analysisPlan.error = error instanceof HttpError ? error.message : '本段转写无法按当前文字窗口预算分析，未发起请求。';
@@ -445,10 +445,10 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
     const sourceKey = `${root}\0${id}`;
     const key = type === 'analysis' ? analysisLockKey(root, id, selected.productId, selected.id) : sourceKey;
     if (mediaRunning.has(sourceKey)) throw new HttpError(409, '本段音画工具检查正在进行，请等待完成');
-    if (type === 'transcription' ? hasAnySourceTask(running, root, id) : (running.has(sourceKey) || running.has(key))) return view(root, id, type === 'analysis' ? selected.id : undefined, requestedProductId, type === 'analysis' ? expected : undefined);
+    if (type === 'transcription' ? hasAnySourceTask(running, root, id) : (running.has(sourceKey) || running.has(key))) return view(root, id, type === 'analysis' ? selected.id : undefined, requestedProductId, type === 'analysis' ? expected : undefined, { rerun: type === 'analysis' && rerun });
     const state = await load(root, id);
     if (type === 'transcription' && state[type].status === 'running' && !retryUncertain) return view(root, id);
-    const existing = await view(root, id, type === 'analysis' ? selected.id : undefined, requestedProductId, type === 'analysis' ? expected : undefined);
+    const existing = await view(root, id, type === 'analysis' ? selected.id : undefined, requestedProductId, type === 'analysis' ? expected : undefined, { rerun: type === 'analysis' && rerun });
     if (existing[type].status === 'complete' && !(type === 'analysis' && rerun)) return existing;
     if (type === 'analysis' && expected?.visualIdentity && hash(canonical(expected.visualIdentity)) !== hash(canonical((await visualDescription()).identity))) throw new HttpError(409, '画面理解模型在确认期间变化，请重新核对本次请求');
     if (type === 'analysis' && expected?.inputIdentity && expected.inputIdentity !== existing.analysisPlan?.inputIdentity) throw new HttpError(409, '商品段、转写或模型配置在确认期间发生变化，请重新核对请求。');
@@ -522,7 +522,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
             : null;
           const acousticCues = acousticCheck?.cues ?? cues;
           const rangeSpeakerStats = analyzeSpeakers(acousticCues);
-          const windows = textStructureWindows({ ...baseArgs, cues: acousticCues, ...windowPolicy });
+          const windows = textStructureWindows({ ...baseArgs, cues: acousticCues, ...(execution.windowPolicy ?? windowPolicy) });
           const attempt = resumedVersion ? previousAttempt : {
             id: randomUUID(), cacheIdentity, prompt: execution.prompt, cueEncoding: execution.cueEncoding, createdAt: new Date().toISOString(), elapsedMs: 0,
             windows: windows.map(({ index, firstCue, lastCue, bytes }) => ({ index, firstCue, lastCue, bytes, status: 'idle', requests: 0 })),
@@ -540,7 +540,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
           const assertInputCurrent = async () => {
             const { source: currentSource, analysis } = await sourceFor(root, id);
             const currentRange = rangesOf(analysis).find(range => range.id === intervalId && range.sourceId === id && range.productId === productId);
-            if (await inputIdentity(root, currentSource, currentRange, await readTranscript(root, currentSource), await modelIdentityHash(), undefined, execution.prompt, execution.cueEncoding) !== cacheIdentity) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
+            if (await inputIdentity(root, currentSource, currentRange, await readTranscript(root, currentSource), await modelIdentityHash(), undefined, execution.prompt, execution.cueEncoding, execution.windowPolicy) !== cacheIdentity) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
           };
           let persistQueue = Promise.resolve();
           const saveProgressQueued = () => {
@@ -661,14 +661,14 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
           await assertInputCurrent();
           const checkedVisual = expected?.visualIdentity ? await inspectVisual(root, source, mediaScope, output.candidates, checkedMedia, expected.visualIdentity) : undefined;
           const latest = await readTranscript(root, source);
-          if (!latest || await inputIdentity(root, source, selected, latest, await modelIdentityHash(), undefined, execution.prompt, execution.cueEncoding) !== cacheIdentity) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
+          if (!latest || await inputIdentity(root, source, selected, latest, await modelIdentityHash(), undefined, execution.prompt, execution.cueEncoding, execution.windowPolicy) !== cacheIdentity) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
           const runId = attempt.id;
           if (!draftKey) await updateProductAnalysis(root, async data => {
             if (!data.sources.some(s => s.id === id) || !data.products.some(p => p.id === productId && p.sourceIds.includes(id))) throw new Error('来源或商品已变更');
             const latestRange = [...data.intervals, ...(data.scopes ?? [])].find(i => i.id === intervalId);
             if (!latestRange || latestRange.sourceId !== id || latestRange.productId !== productId || latestRange.startMs !== selected.startMs || latestRange.endMs !== selected.endMs) throw new Error('检查范围已变更');
             const latestSource = data.sources.find(s => s.id === id);
-            if (await inputIdentity(root, latestSource, latestRange, await readTranscript(root, latestSource), await modelIdentityHash(), undefined, execution.prompt, execution.cueEncoding) !== cacheIdentity) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
+            if (await inputIdentity(root, latestSource, latestRange, await readTranscript(root, latestSource), await modelIdentityHash(), undefined, execution.prompt, execution.cueEncoding, execution.windowPolicy) !== cacheIdentity) throw Object.assign(new Error(), { code: 'MODEL_INPUT_CHANGED' });
             archivePreviousTextRuns(data, state, { sourceId: id, productId, intervalId }, runId);
             for (const candidate of output.candidates) {
               candidate.runId = runId;
@@ -848,7 +848,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const params = new URL(req.url, 'http://localhost').searchParams;
       const expected = expectedSelection({ lectureOnly: params.get('lectureOnly') === 'true', ...(params.has('startMs') ? { startMs: Number(params.get('startMs')) } : {}), ...(params.has('endMs') ? { endMs: Number(params.get('endMs')) } : {}) });
       const includeSegments = params.get('segments') !== '0';
-      json(res, 200, await view(root, params.get('sourceId'), params.get('intervalId') ?? undefined, params.get('productId') ?? undefined, expected, { includeSegments })); return true;
+      json(res, 200, await view(root, params.get('sourceId'), params.get('intervalId') ?? undefined, params.get('productId') ?? undefined, expected, { includeSegments, rerun: params.get('rerun') === 'true' })); return true;
     }
     if (rest === 'live-analysis/review-media' && req.method === 'POST') {
       json(res, 200, await reviewMedia(root, await readJson(req))); return true;
@@ -880,7 +880,7 @@ export function createLiveAnalysis({ transcribe, modelClient, modelIdentity, rea
       const versions = await inputVersions(root, source, range, await readTranscript(root, source), model ? hash(canonical(textResultCacheIdentity(model))) : null);
       const version = versions.find(item => item.cacheIdentity && item.cacheIdentity === saved.cacheIdentity);
       if (!version) throw new HttpError(409, '已有话术分析的原始请求身份无法确认，未改用新版提示词补存或重新请求');
-      return { model: textResultCacheIdentity(model), prompt: hash(textStructureCachePrompt(version.prompt)), version: structureVersion, windowPolicy, ...encodingIdentity(version.cueEncoding) };
+      return { model: textResultCacheIdentity(model), prompt: hash(textStructureCachePrompt(version.prompt)), version: structureVersion, windowPolicy: version.windowPolicy, ...encodingIdentity(version.cueEncoding) };
     },
     importHistorical: async (root, sourceId, payload, sharedRef, { productId, productName, sourceSha, expectedSourceFingerprint, expectedAnalysis, sharedWorkflow, preserveVersion = false } = {}) => {
       if (payload?.version !== 1 || payload.kind !== 'historical-ai-structure' || !Array.isArray(payload.candidates) || !/^[a-f0-9]{64}$/.test(sharedRef?.sha256 ?? '')) throw new HttpError(409, '历史话术格式不兼容');

@@ -314,3 +314,37 @@ test('0.2.103 medium default reuses completed high-reasoning analysis and shared
   assert.equal(c.calls(), 1);
   assert.equal(await readFile(file, 'utf8'), before);
 });
+
+test('96 KB default reuses completed 32 KB analysis without rewriting, while rerun and custom policies stay distinct', async t => {
+  const c = await setup(t);
+  const legacyRoute = createLiveAnalysis({ ...c.options, structureWindowPolicy: { maxInputBytes: 32768, contextCues: 2 } });
+  const completed = await analyze(c, 'a1', legacyRoute);
+  assert.equal(completed.analysis.status, 'complete');
+  const file = join(c.root, '.film', 'live-analysis', `${createHash('sha256').update('s').digest('hex')}.json`);
+  const before = await readFile(file, 'utf8');
+
+  const defaultRoute = createLiveAnalysis(c.options);
+  const viewed = await defaultRoute.view(c.root, 's', 'a1', 'a', { lectureOnly: true, startMs: 0, endMs: 2000 });
+  assert.equal(viewed.analysis.status, 'complete');
+  assert.equal(viewed.analysis.stale, false);
+  assert.equal(viewed.analysis.cacheIdentity, completed.analysis.cacheIdentity);
+  assert.notEqual(viewed.analysisPlan.inputIdentity, completed.analysis.cacheIdentity);
+  assert.equal((await defaultRoute.existingSharedContract(c.root, 's', { intervalId: 'a1', productId: 'a' })).windowPolicy.maxInputBytes, 32768);
+  assert.equal((await defaultRoute.sharedContract()).windowPolicy.maxInputBytes, 98304);
+  const postCached = await request(defaultRoute, c.root, 'POST', 'a1');
+  assert.equal(postCached.analysis.currentRunId, completed.analysis.currentRunId);
+  assert.equal(c.calls(), 1);
+  assert.equal(await readFile(file, 'utf8'), before);
+
+  const customContext = createLiveAnalysis({ ...c.options, structureWindowPolicy: { maxInputBytes: 98304, contextCues: 0 } });
+  assert.equal((await request(customContext, c.root, 'GET', 'a1')).analysis.stale, true);
+  const customBudget = createLiveAnalysis({ ...c.options, structureWindowPolicy: { maxInputBytes: 65536, contextCues: 2 } });
+  assert.equal((await request(customBudget, c.root, 'GET', 'a1')).analysis.stale, true);
+  assert.equal(c.calls(), 1);
+
+  const rerun = await analyze(c, 'a1', defaultRoute, { rerun: true });
+  assert.equal(rerun.analysis.status, 'complete');
+  assert.equal(c.calls(), 2);
+  assert.notEqual(rerun.analysis.cacheIdentity, completed.analysis.cacheIdentity);
+  assert.equal((await defaultRoute.existingSharedContract(c.root, 's', { intervalId: 'a1', productId: 'a' })).windowPolicy.maxInputBytes, 98304);
+});

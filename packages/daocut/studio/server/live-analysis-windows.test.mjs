@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { spawn } from 'node:child_process';
 import { createLiveAnalysis } from './live-analysis.mjs';
+import { createProductDiscovery } from './product-discovery-route.mjs';
+import { createProductWorkflow } from './product-workflow.mjs';
 import { readProductAnalysis, writeProductAnalysis } from './product-analysis.mjs';
 import { createDeepSeekTextClient, TEXT_STRUCTURE_PROMPT, textStructureWindows } from './text-structure.mjs';
 import { createHash } from 'node:crypto';
@@ -492,4 +494,94 @@ test('0.2.94 four-window concurrency: a failure dispatches no new window, in-fli
     assert.equal(retried.includes(finishedWindow), false, `completed window ${finishedWindow} is not billed again`);
   }
   assert.equal(retried.length, windows.length - (firstRun.length - 1), 'retry requests only the failed and never-dispatched windows');
+});
+
+test('default 96 KB instance resumes an interrupted 32 KB multi-window attempt with original window boundaries', async t => {
+  const c = await setup(t);
+  const longCues = Array.from({ length: 40 }, (_, i) => ({ startMs: 10000 + i * 100, endMs: 10050 + i * 100, text: `${i}:${'话术分段内容'.repeat(40)}` }));
+  const legacyWindows = textStructureWindows({ ...args, cues: longCues, maxInputBytes: 32768, contextCues: 2 });
+  assert.ok(legacyWindows.length > 1);
+  assert.equal(textStructureWindows({ ...args, cues: longCues, maxInputBytes: undefined, contextCues: undefined }).length, 1);
+
+  let fail = true;
+  const calls = [];
+  const options = {
+    ...c.options,
+    readTranscript: async () => ({ cues: longCues }),
+    modelClient: async ({ input }) => {
+      const firstText = JSON.parse(input).cues[0].text;
+      const firstIndex = Number(firstText.split(':')[0]);
+      calls.push(firstIndex);
+      if (fail && firstIndex === legacyWindows[1].firstCue) throw Object.assign(Error('mock 32 KB interruption'), { code: 'MODEL_TIMEOUT' });
+      return modelOutput(input);
+    },
+  };
+  const legacyRoute = createLiveAnalysis({ ...options, structureWindowPolicy: { maxInputBytes: 32768, contextCues: 2 } });
+  await request(legacyRoute, c.root, 'POST');
+  const failed = await finish(legacyRoute, c.root);
+  assert.equal(failed.analysis.status, 'failed');
+  assert.equal(failed.analysis.progress.completedWindows, 1);
+  assert.equal(failed.analysis.progress.totalWindows, legacyWindows.length);
+
+  fail = false;
+  const { structureWindowPolicy: _ignored, ...defaultOptions } = options;
+  const defaultRoute = createLiveAnalysis(defaultOptions);
+  const planView = await defaultRoute.view(c.root, 's', 'a1', 'a', { lectureOnly: true, startMs: 10000, endMs: 18000 });
+  assert.equal(planView.analysisPlan.requestCount, legacyWindows.length);
+  assert.equal(planView.analysisPlan.inputIdentity, failed.analysis.cacheIdentity);
+  await request(defaultRoute, c.root, 'POST');
+  const done = await finish(defaultRoute, c.root);
+  assert.equal(done.analysis.status, 'complete');
+  assert.equal(done.analysis.progress.resumedWindows, 1);
+  assert.equal(done.analysis.progress.totalWindows, legacyWindows.length);
+  assert.equal(calls.filter(index => index === 0).length, 1);
+  assert.equal(calls.length, legacyWindows.length + 1);
+});
+
+test('workflow plan distinguishes retry (32 KB resume) from rerun (fresh 96 KB) after a failed 32 KB attempt', async t => {
+  const c = await setup(t);
+  const longCues = Array.from({ length: 40 }, (_, i) => ({ startMs: 10000 + i * 100, endMs: 10050 + i * 100, text: `${i}:${'话术分段内容'.repeat(40)}` }));
+  const legacyWindows = textStructureWindows({ ...args, cues: longCues, maxInputBytes: 32768, contextCues: 2 });
+  assert.ok(legacyWindows.length > 1);
+  assert.equal(textStructureWindows({ ...args, cues: longCues, maxInputBytes: undefined, contextCues: undefined }).length, 1);
+
+  let fail = true, seenRequests = 0;
+  const service = { transcription: { enabled: true, provider: 'doubao', name: '豆包', endpoint: 'https://openspeech.bytedance.com/flash', model: 'volc' }, text: { enabled: true, provider: 'deepseek', name: 'DeepSeek', endpoint: 'https://api.deepseek.com/responses', model: 'deepseek-flash' } };
+  const readTranscript = async () => ({ cues: longCues });
+  const modelClient = async ({ input }) => {
+    seenRequests++;
+    const firstIndex = Number(JSON.parse(input).cues[0].text.split(':')[0]);
+    if (fail && firstIndex === legacyWindows[1].firstCue) throw Object.assign(Error('mock 32 KB fail'), { code: 'MODEL_TIMEOUT' });
+    return modelOutput(input);
+  };
+  const legacyLive = createLiveAnalysis({ ...c.options, structureWindowPolicy: { maxInputBytes: 32768, contextCues: 2 }, readTranscript, modelIdentity: () => service.text, modelClient });
+  await request(legacyLive, c.root, 'POST');
+  const failed = await finish(legacyLive, c.root);
+  assert.equal(failed.analysis.status, 'failed');
+  assert.equal(failed.analysis.progress.completedWindows, 1);
+
+  fail = false;
+  const { structureWindowPolicy: _ignored, ...defaultOpts } = c.options;
+  const defaultLive = createLiveAnalysis({ ...defaultOpts, readTranscript, modelIdentity: () => service.text, modelClient });
+  const workflow = createProductWorkflow({ liveAnalysis: defaultLive, discovery: createProductDiscovery({ modelIdentity: () => service.text, modelClient, readTranscript, probeSource: probe }), analysisServices: async () => service, readTranscript, probeSource: probe });
+
+  const retryPlan = await workflow.plan(c.root, { sourceId: 's', productId: 'a', intervalId: 'a1', action: 'analysis', retry: true });
+  assert.equal(retryPlan.totalRequests, legacyWindows.length);
+  assert.equal(retryPlan.reusedRequests, 1);
+  assert.equal(retryPlan.requestCount, legacyWindows.length - 1);
+  assert.equal(retryPlan.inputIdentity, failed.analysis.cacheIdentity);
+
+  const rerunPlan = await workflow.plan(c.root, { sourceId: 's', productId: 'a', intervalId: 'a1', action: 'analysis', rerun: true });
+  assert.equal(rerunPlan.totalRequests, 1);
+  assert.equal(rerunPlan.reusedRequests, 0);
+  assert.equal(rerunPlan.requestCount, 1);
+  assert.notEqual(rerunPlan.inputIdentity, failed.analysis.cacheIdentity);
+
+  const beforeExec = seenRequests;
+  await workflow.execute(c.root, { confirmed: true, retryAcknowledged: true, plan: rerunPlan });
+  await workflow.wait(c.root, 's');
+  assert.equal(seenRequests - beforeExec, 1);
+  const after = await defaultLive.view(c.root, 's', 'a1', 'a', { lectureOnly: true, startMs: 10000, endMs: 18000 });
+  assert.equal(after.analysis.status, 'complete');
+  assert.equal(after.analysis.cacheIdentity, rerunPlan.inputIdentity);
 });

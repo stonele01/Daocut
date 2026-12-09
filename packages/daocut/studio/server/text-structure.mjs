@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { ANALYZE_SPEECH_PROMPT, PREVIOUS_V6_ANALYZE_SPEECH_PROMPT, PREVIOUS_V5_ANALYZE_SPEECH_PROMPT, PREVIOUS_V4_ANALYZE_SPEECH_PROMPT, PREVIOUS_CONTEXT_ANALYZE_SPEECH_PROMPT, PREVIOUS_ATTRIBUTED_ANALYZE_SPEECH_PROMPT, PREVIOUS_CURATED_ANALYZE_SPEECH_PROMPT, PREVIOUS_ANALYZE_SPEECH_PROMPT, PREVIOUS_SENTENCE_ANALYZE_SPEECH_PROMPT } from './approved-prompts.mjs';
 import { analyzeAcousticIntensity, analyzeSpeakers, classifyCandidateSpeaker, computeWordLevelTrim, detectEmotionHook, detectVisualActionCue, hasDanglingTrailingConjunction, hasExplicitPriceSignal, hasExplicitPurchaseSignal, hasTrailingStutterClause, isAssistantOnlyCurrentPriceEvidence, isEmbeddedUrgentCtaClause, isFillerText, isHeadlessNumericQuote, isLiveInteractionPurchaseFiller, isOffscreenAssistantCue, isPriceComparisonText, isPriceQuestionOrAnchorText, isSoftAudienceRecommendation, isStandaloneBackchannelClause, isUrgentHostClosingCta, MAX_COMPOUND_CLAUSE_CUT_MS, MIN_CUT_DURATION_MS, refineCandidateWithWords, trimFillerBoundaryCues } from './speech-granularity.mjs';
+import { TEXT_STRUCTURE_WINDOW_VERSION, LEGACY_TEXT_STRUCTURE_WINDOW_BYTES, DEFAULT_TEXT_STRUCTURE_WINDOW_BYTES, textStructureWindowPolicy, compatibleTextStructureWindowPolicies } from './text-structure-window-policy.mjs';
 
 export const PREVIOUS_V6_TEXT_STRUCTURE_PROMPT = PREVIOUS_V6_ANALYZE_SPEECH_PROMPT;
 export const PREVIOUS_V5_TEXT_STRUCTURE_PROMPT = PREVIOUS_V5_ANALYZE_SPEECH_PROMPT;
@@ -16,7 +17,7 @@ export const TEXT_STRUCTURE_VERSION = 'text-structure-v2';
 export const TEXT_STRUCTURE_TAGS = ['钩子', '故事', '痛点', '卖点', '产品介绍', '产品演示', '价格机制', '福利机制', '信任背书', '价格锚点', '行动指令', '逼单'];
 export const COMPLETE_SPEECH_SCHEMA = 'complete-speech-v1';
 export const TEXT_OPENING_POLICY = 'curated-openings-v1';
-export const TEXT_STRUCTURE_WINDOW_VERSION = 'cue-byte-windows-v1';
+export { TEXT_STRUCTURE_WINDOW_VERSION, LEGACY_TEXT_STRUCTURE_WINDOW_BYTES, DEFAULT_TEXT_STRUCTURE_WINDOW_BYTES, textStructureWindowPolicy, compatibleTextStructureWindowPolicies };
 export const TEXT_CUE_ENCODING = 'indexed-cues-v1';
 export const LEGACY_TEXT_CUE_ENCODING = 'array-positions-v1';
 export const DEEPSEEK_TEXT_POLICY = Object.freeze({ maxOutputTokens: 65536, reasoningEffort: 'medium', outputFormat: 'json_object' });
@@ -30,10 +31,6 @@ export function textResultCacheIdentity(identity) {
     || ![32768, 65536].includes(identity.maxOutputTokens) || !['low', 'medium', 'high'].includes(identity.reasoningEffort) || identity.outputFormat !== 'json_object') return identity;
   const { outputFormat, ...compatible } = identity;
   return { ...compatible, maxOutputTokens: 16384, reasoningEffort: 'low' };
-}
-export function textStructureWindowPolicy({ maxInputBytes = 32768, contextCues = 2 } = {}) {
-  if (!Number.isInteger(maxInputBytes) || maxInputBytes < 256 || !Number.isInteger(contextCues) || contextCues < 0 || contextCues > 20) throw failure('MODEL_INPUT_TOO_LARGE', '文字窗口预算或上下文设置无效');
-  return { version: TEXT_STRUCTURE_WINDOW_VERSION, maxInputBytes, contextCues };
 }
 const failure = (code, message) => Object.assign(new Error(message), { code });
 const responseDigest = value => createHash('sha256').update(value).digest('hex');

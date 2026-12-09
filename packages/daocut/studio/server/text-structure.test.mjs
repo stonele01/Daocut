@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { analyzeTextStructure, combineTextStructureWindows, createDeepSeekTextClient, recoverDeepSeekTextResponse, textStructureRequest, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT } from './text-structure.mjs';
+import { analyzeTextStructure, combineTextStructureWindows, createDeepSeekTextClient, DEFAULT_TEXT_STRUCTURE_WINDOW_BYTES, LEGACY_TEXT_STRUCTURE_WINDOW_BYTES, recoverDeepSeekTextResponse, textStructureRequest, textStructureWindowPolicy, textStructureWindows, TEXT_CUE_ENCODING, LEGACY_TEXT_CUE_ENCODING, TEXT_STRUCTURE_PROMPT, TEXT_STRUCTURE_WINDOW_VERSION } from './text-structure.mjs';
 
 const input = () => ({ sourceId: 's', productId: 'p', intervalId: 'i', rangeStartMs: 0, rangeEndMs: 3000, cues: [{ text: '你看这个', startMs: 0, endMs: 1000 }, { text: '价格十元', startMs: 1000, endMs: 2000 }] });
 const item = { firstCue: 0, lastCue: 1, subject: { kind: 'self', evidence: [0] }, tags: ['价格锚点'], details: { subtypes: ['普通报价'], reason: '提及价格', evidence: ['ASR'], context: '', repetition: '', review: [] } };
@@ -418,4 +418,24 @@ test('fake responses yield only safe error categories', async () => {
     const client = createDeepSeekTextClient({ getConfig: config, fetch });
     await assert.rejects(client({}), error => error.code === code && !JSON.stringify(error).includes('fake-secret') && !error.message.includes('synthetic-private'));
   }
+});
+
+test('window policy defaults to 96 KB and fits a ~60 KB transcript in one default window', () => {
+  assert.deepEqual(textStructureWindowPolicy(), {
+    version: TEXT_STRUCTURE_WINDOW_VERSION,
+    maxInputBytes: DEFAULT_TEXT_STRUCTURE_WINDOW_BYTES,
+    contextCues: 2,
+  });
+  assert.equal(DEFAULT_TEXT_STRUCTURE_WINDOW_BYTES, 98304);
+  assert.equal(LEGACY_TEXT_STRUCTURE_WINDOW_BYTES, 32768);
+  const cues = Array.from({ length: 60 }, (_, index) => ({
+    text: `${index}:${'话术分段内容'.repeat(40)}`,
+    startMs: index * 1000,
+    endMs: index * 1000 + 800,
+  }));
+  const legacyWindows = textStructureWindows({ ...input(), cues, rangeEndMs: 60000, maxInputBytes: LEGACY_TEXT_STRUCTURE_WINDOW_BYTES });
+  const defaultWindows = textStructureWindows({ ...input(), cues, rangeEndMs: 60000 });
+  assert.ok(legacyWindows.length > 1);
+  assert.equal(defaultWindows.length, 1);
+  assert.ok(defaultWindows[0].bytes > LEGACY_TEXT_STRUCTURE_WINDOW_BYTES && defaultWindows[0].bytes <= DEFAULT_TEXT_STRUCTURE_WINDOW_BYTES);
 });

@@ -348,7 +348,7 @@ export function createProductWorkflow({ liveAnalysis, discovery, sharedAnalysis,
       const interval = [...analysis.intervals, ...(analysis.scopes ?? []).filter(item => item.kind === 'confirmed-inspection')].find(item => item.id === request.intervalId && item.productId === request.productId && item.sourceId === sourceId);
       if (!interval) throw new HttpError(409, '请先选择一个有效商品讲解段');
       scope = { sourceId, productId: interval.productId, intervalId: interval.id, startMs: interval.startMs, endMs: interval.endMs, lectureOnly: interval.kind !== 'confirmed-inspection' };
-      const live = await liveAnalysis.view(root, sourceId, interval.id, interval.productId, scope);
+      const live = await liveAnalysis.view(root, sourceId, interval.id, interval.productId, scope, { rerun: rerun || newVersion });
       generation = { id: live.analysis.confirmationId ?? live.analysis.attemptId ?? null, status: live.analysis.status };
       inputIdentity = live.analysisPlan?.inputIdentity;
       totalRequests = live.analysisPlan?.requestCount ?? 0; transcriptSegments = live.analysisPlan?.transcriptSegments ?? 0;
