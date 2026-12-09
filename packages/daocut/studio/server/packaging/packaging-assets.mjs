@@ -122,16 +122,18 @@ function parseRichTextMeta(richText) {
   return { flowerId, fontId, color, size };
 }
 
-/** Pick 3 distinct sub-templates (shock / hot / reliable) from a template set manifest. @param {any} manifest @param {string[]} [requestedSlotNames] */
+/** Pick 3 distinct single-slot sub-templates from a template set manifest. @param {any} manifest @param {string[]} [requestedSlotNames] */
 function pickThreeSetItems(manifest, requestedSlotNames = ['震惊', '爆款', '靠谱']) {
-  const items = Array.isArray(manifest?.子款) ? manifest.子款 : [];
+  const allItems = Array.isArray(manifest?.子款) ? manifest.子款 : [];
+  const singleSlot = allItems.filter((/** @type {any} */ it) => !Array.isArray(it?.默认文案) || it.默认文案.length <= 1);
+  const pool = singleSlot.length >= 3 ? singleSlot : allItems;
   /** @type {any[]} */
   const chosen = [];
   for (const hint of requestedSlotNames) {
-    const found = items.find((/** @type {any} */ it) => String(it?.名称 ?? '').includes(hint) && !chosen.includes(it));
+    const found = pool.find((/** @type {any} */ it) => String(it?.名称 ?? '').includes(hint) && !chosen.includes(it));
     if (found) chosen.push(found);
   }
-  for (const it of items) {
+  for (const it of [...pool, ...allItems]) {
     if (chosen.length >= 3) break;
     if (!chosen.includes(it)) chosen.push(it);
   }
@@ -152,7 +154,9 @@ function pickAudioFile(list, preferred, fallbackIdx = 0) {
  *   stagingDir: string,
  *   finalDir: string,
  *   templateSetName?: string,
+ *   templateSlotHints?: string[],
  *   bgmName?: string,
+ *   sfxPreferred?: Record<string, string>,
  *   needPrice?: boolean,
  * }} opts
  */
@@ -161,7 +165,9 @@ export async function stagePackagingAssets({
   stagingDir,
   finalDir,
   templateSetName = '01-电商带货',
+  templateSlotHints = ['震惊', '爆款', '靠谱'],
   bgmName = '奢华生活 Stylish Funk01',
+  sfxPreferred = undefined,
   needPrice = true,
 }) {
   const lib = await scanPackagingLibrary(assetRoot);
@@ -173,7 +179,7 @@ export async function stagePackagingAssets({
   const manifest = JSON.parse(await readFile(setEntry.manifestPath, 'utf8'));
   const deps = JSON.parse(await readFile(setEntry.depsPath, 'utf8'));
   const depById = new Map(deps.map((/** @type {any} */ d) => [String(d.资源ID), d]));
-  const slotItems = pickThreeSetItems(manifest);
+  const slotItems = pickThreeSetItems(manifest, templateSlotHints);
 
   const textResStage = join(stagingDir, 'Resources', '文字');
   const textResFinal = join(finalDir, 'Resources', '文字');
@@ -310,26 +316,33 @@ export async function stagePackagingAssets({
   const soundsStage = join(stagingDir, 'materials', '声音');
   const soundsFinal = join(finalDir, 'materials', '声音');
   await mkdir(soundsStage, { recursive: true });
+  const stagedAudioCache = new Map();
   const stageAudio = async (/** @type {string | null} */ src) => {
     if (!src) return null;
+    if (stagedAudioCache.has(src)) return stagedAudioCache.get(src);
     const name = basename(src);
     const stagedPath = join(soundsStage, name);
     await copyFile(src, stagedPath);
     const info = /** @type {import('../nle.mjs').SourceFacts} */ (await probeSource(stagedPath, false).catch(() => ({})));
-    return {
+    const desc = {
       name: name.replace(extname(name), ''),
       fileName: name,
       stagedPath,
       finalPath: join(soundsFinal, name),
       durationUs: Math.round((info.duration ?? 30) * 1e6),
     };
+    stagedAudioCache.set(src, desc);
+    return desc;
   };
   const bgm = await stageAudio(pickAudioFile(lib.bgmFiles, bgmName, 0));
-  const sfx = {
-    pop: await stageAudio(pickAudioFile(lib.sfxFiles, '啵1', 0)),
-    swish: await stageAudio(pickAudioFile(lib.sfxFiles, 'Swish', 1)),
-    ding: await stageAudio(pickAudioFile(lib.sfxFiles, '叮', 2)),
-  };
+  const sfxEntries = Object.entries({ pop: '啵1', swish: 'Swish', ding: '叮', ...(sfxPreferred ?? {}) });
+  /** @type {Record<string, any>} */
+  const sfx = {};
+  for (let i = 0; i < sfxEntries.length; i++) {
+    const [key, hint] = sfxEntries[i];
+    if (!hint) continue;
+    sfx[key] = await stageAudio(pickAudioFile(lib.sfxFiles, String(hint), i));
+  }
 
   return {
     templateSetName: String(manifest?.套装 ?? templateSetName),

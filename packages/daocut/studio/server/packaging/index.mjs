@@ -7,10 +7,12 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { extractPackagingFacts } from './packaging-facts.mjs';
-import { buildMainTrackClock } from './packaging-timeline.mjs';
+import { buildMainTrackClock, mapSourceSpanToMainTrack } from './packaging-timeline.mjs';
 import { resolvePackagingAssetRoot, stagePackagingAssets } from './packaging-assets.mjs';
 import { extractCandidateCoverFrame, renderPackagingCover } from './packaging-cover.mjs';
 import { applyPackagingToJianyingDraft } from './packaging-jianying.mjs';
+import { buildVisualCardPlan, deriveCoverTags, resolvePackagingPreset } from './packaging-director.mjs';
+import { renderVisualCards } from './packaging-overlays.mjs';
 import { DEFAULT_COVER_LAYOUT } from './packaging-rules.mjs';
 
 /** @param {unknown} value @returns {boolean} */
@@ -50,6 +52,18 @@ async function loadPackagingContext(projectRoot, askPackaging, fallbackName) {
   return { cfg, plan, facts };
 }
 
+/** @param {any} draftInfo */
+function readSubtitlePreviewItems(draftInfo) {
+  const subTrack = Array.isArray(draftInfo?.tracks) ? draftInfo.tracks.find((/** @type {any} */ t) => t?.type === 'text') : null;
+  if (!subTrack) return [];
+  const textsById = new Map((draftInfo?.materials?.texts ?? []).map((/** @type {any} */ t) => [t.id, t]));
+  return (subTrack.segments ?? []).map((/** @type {any} */ seg) => {
+    const mat = textsById.get(seg.material_id);
+    const parsed = mat ? JSON.parse(mat.content) : { text: '' };
+    return { startUs: seg.target_timerange.start, durationUs: seg.target_timerange.duration, text: String(parsed.text ?? '') };
+  });
+}
+
 /**
  * Execute full 0.2.107 auto-packaging on top of an already-calibrated Jianying draft.
  * @param {{
@@ -74,6 +88,7 @@ export async function applyExportPackaging({
   launchBrowser,
 }) {
   const { cfg, plan, facts } = await loadPackagingContext(projectRoot, ask.packaging, draft.info?.name ?? '好物推荐');
+  const preset = resolvePackagingPreset(cfg.preset);
   const planClips = Array.isArray(plan?.clips) ? plan.clips : [];
   const resolvedRoot = resolvePackagingAssetRoot(cfg.assetRoot);
   if (!resolvedRoot.available || !resolvedRoot.root) {
@@ -84,23 +99,31 @@ export async function applyExportPackaging({
     assetRoot: resolvedRoot.root,
     stagingDir,
     finalDir,
-    templateSetName: cfg.templateSet ?? '01-电商带货',
-    bgmName: cfg.bgmName ?? undefined,
+    templateSetName: cfg.templateSet ?? preset.templateSet,
+    templateSlotHints: cfg.templateSlotHints ?? preset.templateSlotHints,
+    bgmName: cfg.bgmName ?? preset.bgmName,
+    sfxPreferred: cfg.sfxPreferred ?? preset.sfxPreferred,
     needPrice: facts.priceEvents.length > 0,
   });
 
+  const { fps, cuts, totalDurationUs } = buildMainTrackClock(draft.info, timeline, planClips);
+  const subtitleItems = readSubtitlePreviewItems(draft.info);
+  const coverLayout = cfg.coverLayout ?? preset.coverLayout ?? DEFAULT_COVER_LAYOUT;
+
   let cover = null;
   if (cfg.cover !== false) {
-    const { cuts } = buildMainTrackClock(draft.info, timeline, planClips);
     const framePath = join(stagingDir, '.cover-frame.jpg');
     await extractCandidateCoverFrame({ cuts, stagingDir, finalDir, outputPath: framePath, launchBrowser, signal });
     const canvas = draft.info?.canvas_config ?? { width: 720, height: 1280 };
+    const coverTags = cfg.coverTags ?? (coverLayout === '三标签' ? deriveCoverTags(facts, subtitleItems) : null);
     cover = await renderPackagingCover({
       framePath,
-      layout: cfg.coverLayout ?? DEFAULT_COVER_LAYOUT,
+      layout: coverLayout,
       title: facts.cover.title,
       subtitle: facts.cover.subtitle,
       priceTag: facts.cover.priceTag,
+      priceNote: cfg.priceNote ?? preset.priceNote ?? null,
+      coverTags,
       fontPath: stagedAssets.coverFont,
       canvas: { width: canvas.width || 720, height: canvas.height || 1280 },
       stagingDir,
@@ -112,12 +135,42 @@ export async function applyExportPackaging({
     await import('node:fs/promises').then(fs => fs.rm(framePath, { force: true }).catch(() => {}));
   }
 
+  /** @type {any[]} */
+  let visualCards = [];
+  if (preset.enableVisualCards && cfg.visualCards !== false) {
+    const hlMapped = (facts.highlightEvents ?? []).flatMap((/** @type {any} */ hl) =>
+      mapSourceSpanToMainTrack(hl, cuts, fps).map(m => ({ ...m, ...hl })),
+    );
+    const prMapped = (facts.priceEvents ?? []).flatMap((/** @type {any} */ pr) =>
+      mapSourceSpanToMainTrack(pr, cuts, fps).map(m => ({ ...m, ...pr })),
+    );
+    const cardPlan = buildVisualCardPlan({
+      productName: facts.cover.title,
+      facts,
+      highlightItems: hlMapped,
+      priceItems: prMapped,
+      subtitleItems,
+      totalDurationUs,
+      preset,
+    });
+    visualCards = await renderVisualCards({
+      cards: cardPlan,
+      fontPath: stagedAssets.coverFont,
+      visualTheme: preset.visualTheme,
+      stagingDir,
+      finalDir,
+      launchBrowser,
+    });
+  }
+
   return applyPackagingToJianyingDraft(draft, {
     timeline,
     planClips,
     facts,
     stagedAssets,
     cover,
+    visualCards,
+    preset,
     stickerMode: cfg.stickerMode === 'spans' ? 'spans' : 'full',
     dynamicMotion: cfg.dynamicMotion !== false,
   });

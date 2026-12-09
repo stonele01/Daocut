@@ -182,17 +182,44 @@ export function planStickerTrack({ totalDurationUs, mode = 'full', spans = [] })
   return [{ startUs: 0, durationUs: totalDurationUs }];
 }
 
+/** @typedef {'hook' | 'pop' | 'swish' | 'ding' | 'price' | 'urgency'} PackagingSfxKind */
+
+const SFX_GAINS = Object.freeze({
+  hook: 0.36,
+  pop: AUDIO_MIX_DEFAULTS.sfx.pop.gain,
+  swish: AUDIO_MIX_DEFAULTS.sfx.swish.gain,
+  ding: AUDIO_MIX_DEFAULTS.sfx.ding.gain,
+  price: 0.38,
+  urgency: 0.3,
+});
+
 /**
- * Plan BGM (clamped to calibrated main track end) and per-event SFX (never bleeding across cuts).
+ * Plan BGM (clamped to calibrated main track end) and multi-category per-event SFX (never bleeding across cuts).
  * @param {{
  *   totalDurationUs: number,
  *   highlightItems: { startUs: number, durationUs: number, cutEndUs: number, sfx: 'pop' | 'swish' | null }[],
  *   priceItems: { startUs: number, durationUs: number, cutEndUs: number }[],
  *   bgmDurationUs?: number,
- *   sfxDurationsUs?: Partial<Record<'pop' | 'swish' | 'ding', number>>,
+ *   bgmGain?: number,
+ *   sfxDurationsUs?: Partial<Record<PackagingSfxKind, number>>,
+ *   cuts?: { targetStartUs: number, targetEndUs: number }[],
+ *   urgencyUs?: number | null,
+ *   enableHookSfx?: boolean,
+ *   extraCutSwish?: boolean,
  * }} opts
  */
-export function planAudioTracks({ totalDurationUs, highlightItems, priceItems, bgmDurationUs = 120_000_000, sfxDurationsUs = {} }) {
+export function planAudioTracks({
+  totalDurationUs,
+  highlightItems,
+  priceItems,
+  bgmDurationUs = 120_000_000,
+  bgmGain = AUDIO_MIX_DEFAULTS.bgm.gain,
+  sfxDurationsUs = {},
+  cuts = [],
+  urgencyUs = null,
+  enableHookSfx = false,
+  extraCutSwish = false,
+}) {
   if (!(totalDurationUs > 0)) return { bgm: null, sfx: [] };
   const bgmCfg = AUDIO_MIX_DEFAULTS.bgm;
   const available = Math.max(0, bgmDurationUs - bgmCfg.sourceStartUs);
@@ -203,28 +230,45 @@ export function planAudioTracks({ totalDurationUs, highlightItems, priceItems, b
         durationUs: bgmPlayDur,
         sourceStartUs: available >= bgmPlayDur ? bgmCfg.sourceStartUs : 0,
         sourceDurationUs: bgmPlayDur,
-        gain: bgmCfg.gain,
+        gain: bgmGain,
         fadeInUs: Math.min(bgmCfg.fadeInUs, Math.floor(bgmPlayDur / 3)),
         fadeOutUs: Math.min(bgmCfg.fadeOutUs, Math.floor(bgmPlayDur / 2)),
       }
     : null;
 
-  /** @type {{ kind: 'pop' | 'swish' | 'ding', startUs: number, durationUs: number, gain: number }[]} */
+  /** @type {{ kind: PackagingSfxKind, startUs: number, durationUs: number, gain: number }[]} */
   const sfx = [];
-  const pushSfx = (/** @type {'pop' | 'swish' | 'ding'} */ kind, /** @type {number} */ startUs, /** @type {number} */ cutEndUs) => {
+  const pushSfx = (/** @type {PackagingSfxKind} */ kind, /** @type {number} */ startUs, /** @type {number} */ cutEndUs, /** @type {number | undefined} */ gainOverride = undefined) => {
     const defDur = sfxDurationsUs[kind] ?? 450_000;
     const maxAllowed = Math.min(totalDurationUs, cutEndUs) - startUs;
     const durationUs = Math.min(defDur, maxAllowed);
     if (durationUs <= 30_000) return;
     if (sfx.some(x => Math.abs(x.startUs - startUs) < 120_000)) return;
-    sfx.push({ kind, startUs, durationUs, gain: AUDIO_MIX_DEFAULTS.sfx[kind].gain });
+    sfx.push({ kind, startUs, durationUs, gain: gainOverride ?? SFX_GAINS[kind] ?? 0.28 });
   };
 
+  if (enableHookSfx && cuts.length && sfxDurationsUs.hook) {
+    pushSfx('hook', 0, cuts[0].targetEndUs, SFX_GAINS.hook);
+  }
   for (const hl of highlightItems) {
-    if (hl.sfx) pushSfx(hl.sfx, hl.startUs, hl.cutEndUs);
+    if (hl.sfx) pushSfx(hl.sfx, hl.startUs, hl.cutEndUs, undefined);
   }
   for (const pr of priceItems) {
-    pushSfx('ding', pr.startUs, pr.cutEndUs);
+    const kind = sfxDurationsUs.price ? 'price' : 'ding';
+    pushSfx(kind, pr.startUs, pr.cutEndUs, undefined);
+  }
+  if (Number.isFinite(urgencyUs) && /** @type {number} */ (urgencyUs) >= 0) {
+    const uStart = /** @type {number} */ (urgencyUs);
+    const uCut = cuts.find(c => uStart >= c.targetStartUs && uStart < c.targetEndUs) ?? cuts.at(-1);
+    const uKind = sfxDurationsUs.urgency ? 'urgency' : 'ding';
+    pushSfx(uKind, uStart, uCut?.targetEndUs ?? totalDurationUs, undefined);
+  }
+  if (extraCutSwish && cuts.length > 1) {
+    for (let i = 1; i < cuts.length; i++) {
+      const c = cuts[i];
+      if (sfx.some(x => Math.abs(x.startUs - c.targetStartUs) < 2_200_000)) continue;
+      pushSfx('swish', c.targetStartUs, c.targetEndUs, 0.24);
+    }
   }
   sfx.sort((a, b) => a.startUs - b.startUs);
   return { bgm, sfx };
