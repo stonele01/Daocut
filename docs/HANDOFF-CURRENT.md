@@ -6,18 +6,33 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已累计完成阶段 E（5 个主题提交：`b992b36`、`2afff6b`、`b374741`、`b68fa30`、`483f857`）与阶段 F（本交接提交，共 6 个本地提交领先 `origin/feat/whole-live-pipeline-0.2.91`），**均尚未推送 `origin`（按纪律待用户授权再推）**；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已累计完成阶段 E（5 个提交）、阶段 F（1 个提交）、以及自动包装 Phase 1（纯重构抽离提交 `8aaa8b1` + 后端流水线/测试提交 + 本交接提交），**均尚未推送 `origin`（按纪律待用户授权再推）**；`main` 与标签 `v0.2.107` 保持与远端同步。
 - **架构门禁与测试状态**：
-  - 架构门禁 `npx pnpm@9.15.9 check:arch`（`--strict`）已接入 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 且全绿（0 违规、0 冗余白名单；基线已收紧：`prodPathCounts: 14 -> 11`、`stage.js: 1649 -> 1644`、`production-0286-fixes.test.mjs: 949 -> 948`）。
-  - 新增零浏览器、零 FFmpeg、零公司服务独立安装的快测套件 `npx pnpm@9.15.9 test:fast`（[`scripts/run-fast-tests.mjs`](../scripts/run-fast-tests.mjs)），已接入 CI 并在 `FFMPEG_ON_PATH=False` / `FFPROBE_ON_PATH=False` / 空浏览器环境下实测 358 个文件 0 失败（101.3s）。
-  - Top 9 巨石业务文件模块拆解蓝图已落盘 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md)，[`docs/ARCHITECTURE.md`](ARCHITECTURE.md#L73-L86) 第 7 节偏差已修正，经独立只读 Codex 审查获 `APPROVED`。
+  - 架构门禁 `npx pnpm@9.15.9 check:arch`（`--strict`）全绿（0 违规、0 冗余白名单；基线已收紧至 `exports.mjs: 2127`、`structure-batch-exports.mjs: 418`）；`npx pnpm@9.15.9 audit:public --no-secrets`（1314 文件 0 告警）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）。
+  - 快测套件 `npx pnpm@9.15.9 test:fast` 实测 **361 个文件全部通过（100.1s，0 失败）**（含新增 `packaging-facts.test.mjs`、`packaging-timeline.test.mjs`、`packaging-jianying.test.mjs`）。
+  - 自动包装 Phase 1 隔离双实片导出实测通过（`兰花油_02107自动包装` 与 `臻萃御龄精华露_02107自动包装`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
 - **审计与未验证项**：
-  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 1301 文件 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
-  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**。
+  1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 1314 文件 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
+  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**；
+  3. 自动包装 Phase 1 尚待用户在剪映打开两条导出的 `.tmp/` 草稿确认听感与画面，且**未挂载只读 Codex MCP**（本次由 Antigravity 完成全量 diff 自审，后续发版或 Phase 2 前可补跑独立只读 Codex 复核）。
 - **下一步路线**：
-  - **防屎山治理 A–F 全部收官**。后续按需选择：(1) 经用户确认后将阶段 E + F 本地提交推送至 `origin`；(2) 进入日常业务开发，触及 Top 9 巨石文件时按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 以童子军法则增量拆分（推荐首批低风险样板：`ProjectsView.tsx`、`speech-granularity.mjs`、`ExportCenter.tsx`）；(3) 拍板并实机验证 `scripts/daily-live/`。
+  - 用户剪映打开两条 Phase 1 草稿验收通过后，推进 **自动包装 Phase 2**：解锁全库 22 套文字模板 / 40 首 BGM / 40 个音效 / 11.23 全部 5 款封面自动轮换与避脸选帧，并按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 先拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 后再挂「自动包装」UI 开关。
 
 ## 最近阶段记录
+
+### 2026-12-09 自动包装 Phase 1（0.2.107 主干后端闭环与双实片导出）
+
+- **前置纯结构抽离（`8aaa8b1`）**：按拆分蓝图从 [`exports.mjs`](../packages/daocut/studio/server/exports.mjs) 与 [`structure-batch-exports.mjs`](../packages/daocut/studio/server/structure-batch-exports.mjs) 抽离 [`export-fs.mjs`](../packages/daocut/studio/server/exports/export-fs.mjs)（`180L`）及 [`structure-batch-receipts.mjs`](../packages/daocut/studio/server/structure-batch-receipts.mjs)（`73L`），收紧基线并验通 93 项既有导出用例与 3/3 `typecheck`。
+- **独立包装模块群（全部 `<= 400` 行，零巨石膨胀，默认关闭不影响既有导出）**：
+  - [`packaging-rules.mjs`](../packages/daocut/studio/server/packaging/packaging-rules.mjs)（`175L`）：720×1280 标定坐标、安全区、`<= 60%` 花字宽限、5 款封面坐标表（默认「右侧价签」）与混音常数；
+  - [`packaging-facts.mjs`](../packages/daocut/studio/server/packaging/packaging-facts.mjs)（`312L`）：复用 `resolveProductFinalPrice` 零 AI 提取核价/单位/补贴过滤/重点花字与封面文案；
+  - [`packaging-timeline.mjs`](../packages/daocut/studio/server/packaging/packaging-timeline.mjs)（`182L`）：仅认 `jianyingDraft()` 校准后主轨时钟（兼容 `selected-*.mp4` `planClips` 重映射），完成帧对齐、同义字幕让位与条件保留、全程「手慢无」及 BGM/音效截齐防串刀；
+  - [`packaging-zip.mjs`](../packages/daocut/studio/server/packaging/packaging-zip.mjs)（`90L`）+ [`packaging-assets.mjs`](../packages/daocut/studio/server/packaging/packaging-assets.mjs)（`349L`）：通用解析 22 套文字模板 ZIP（Central Directory）与 40 首 BGM/40 音效库，拷贝暂存并重写含嵌套转义 JSON 在内的草稿路径；
+  - [`packaging-cover.mjs`](../packages/daocut/studio/server/packaging/packaging-cover.mjs)（`217L`）+ [`packaging-jianying.mjs`](../packages/daocut/studio/server/packaging/packaging-jianying.mjs)（`395L`）+ [`index.mjs`](../packages/daocut/studio/server/packaging/index.mjs)（`131L`）：FFmpeg 抽真实帧 + Playwright 渲染量宽缩字封面 + 8 轨与剪映原生封面（`cover`/`drafts`/`draft_cover.jpg`/发布图）装配，接入 [`structure-export-snapshot.mjs`](../packages/daocut/studio/server/structure-export-snapshot.mjs)、`structure-batch-exports.mjs` 与 `exports.mjs`（`exportNle` 主轨校准后）。
+- **本阶段实测结果（全部在 `.tmp/` 隔离目录，未碰生产目录与 `.feat-packaging`）**：
+  - 3 个新增领域单测（`packaging-facts` / `packaging-timeline` / `packaging-jianying`）+ 5 个剪映/批量/0.2.107 零间隔导出套件：**51/51 通过**；
+  - 隔离双实片导出（`兰花油_02107自动包装` 9 刀 1.3× 零间隔 `37,800,000 µs` `¥89.9`，`臻萃御龄精华露_02107自动包装` 10 刀 1.3× 零间隔 `33,799,999 µs` `¥199/两瓶` 长品名）：8 轨齐全、三处封面 JPG 字节一致、24/20 项引用素材全在盘、无跨品串味，已核对两张「右侧价签」封面视觉图；
+  - `npx pnpm@9.15.9 test:fast`（**361 文件 0 失败**）、`typecheck`（3/3 通过）、`check:arch`（0 违规）、`audit:public --no-secrets`（1314 文件 0 告警）。
 
 ### 2026-12-08 阶段 F（方案 A）：Top 9 巨石文件拆解蓝图与架构地图纠偏
 
