@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T08:32:05.191Z",
+  "generatedAt": "2026-12-09T16:12:21.451Z",
   "limits": {
     "source": 400,
     "test": 800
@@ -75,14 +75,14 @@
     "packages/daocut/studio/server/subtitle-segments.mjs": 602,
     "packages/daocut/studio/server/text-structure.mjs": 1221,
     "packages/daocut/studio/server/transcripts.mjs": 490,
-    "packages/daocut/studio/server/upgrade-02100.test.mjs": 1203,
+    "packages/daocut/studio/server/upgrade-02100.test.mjs": 1202,
     "packages/daocut/studio/server/upgrade-02106-p1.test.mjs": 1256,
     "packages/daocut/studio/server/upgrade-0294.test.mjs": 3086,
     "packages/daocut/studio/server/whiteboard-ocr.mjs": 558,
     "packages/daocut/studio/server/whole-live-pipeline.mjs": 630,
     "packages/daocut/studio/ui/src/api.ts": 506,
     "packages/daocut/studio/ui/src/components/ContextMenu.tsx": 422,
-    "packages/daocut/studio/ui/src/components/export/ExportCenter.tsx": 1648,
+    "packages/daocut/studio/ui/src/components/export/ExportCenter.tsx": 1120,
     "packages/daocut/studio/ui/src/components/FilmInspector.tsx": 2310,
     "packages/daocut/studio/ui/src/components/FilmStageSelect.tsx": 3296,
     "packages/daocut/studio/ui/src/components/inspector-fields.tsx": 864,
