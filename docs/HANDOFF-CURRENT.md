@@ -6,19 +6,30 @@
 - **NAS 共享缓存状态**：
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1（`8aaa8b1`、`a5d4c25`、`585411e`）以及本次 **v2 导演升级提交**，**均尚未推送 `origin`（按纪律待用户授权再推）**；`main` 与标签 `v0.2.107` 保持与远端同步。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。本地已完成阶段 E（5 个提交）、阶段 F（1 个提交）、自动包装 Phase 1（`8aaa8b1`、`a5d4c25`、`585411e`）、v2 导演升级（`c0e607f`、`706354d`）以及本次 **技能级双风格自动包装提交**，**均尚未推送 `origin`（按纪律待用户授权再推）**；工作区内另留有外部并行的 12 项非包装未提交改动（含 `live-analysis.mjs`、`text-structure.mjs`、`StructureWorkspace.tsx` 等），本次未予触碰或混提。
 - **架构门禁与测试状态**：
-  - 架构门禁 `npx pnpm@9.15.9 check:arch`（`--strict`）全绿（0 违规、0 冗余白名单；基线：`exports.mjs: 2127`、`structure-batch-exports.mjs: 418`）；`npx pnpm@9.15.9 audit:public --no-secrets`（0 告警）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）。
-  - 定向包装与 `0.2.107` 零间隔导出套件：**51/51 通过**；全仓快测 `npx pnpm@9.15.9 test:fast` 实测 **361 个文件全部通过（88.7s，0 失败）**。
-  - 自动包装 v2 导演升级隔离双实片导出实测通过（`兰花油_导演升级版` 与 `光颜御肌精华露_导演升级版`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
+  - 所有包装模块全部控制在 `<= 391` 行（0 违规）；工作区 `npx pnpm@9.15.9 check:arch` 唯一报红为外部并行改动导致 [`StructureWorkspace.tsx`](../packages/daocut/studio/ui/src/components/StructureWorkspace.tsx) 超基线 +2 行（`842 > 840`）。`npx pnpm@9.15.9 audit:public --no-secrets`（0 告警）；`npx pnpm@9.15.9 typecheck`（3/3 工程通过）。
+  - 定向包装与 `0.2.107` 零间隔导出套件：**55/55 通过**；全仓快测 `npx pnpm@9.15.9 test:fast` 实测 **363 个文件全部通过（105.5s，0 失败）**。
+  - 自动包装技能双风格展示导出实测通过（`兰花油_技能高燃炸场版` 与 `光颜御肌精华露_技能测评种草版`，保留于 `.tmp/packaging-verify/out/` 待用户在剪映实机打开验片）。
 - **审计与未验证项**：
   1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 已 0 告警，完整密钥扫描由 GitHub CI 的 gitleaks 负责）；
   2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.107` 不兼容，待拍板放宽或升级**；
-  3. 自动包装 v2 双草稿尚待用户在剪映打开核对听感与花字效果，且**当前环境未挂载只读 Codex MCP**（本次由 Antigravity 完成全量 diff 自审：零防屎山/巨石违规、零契约破坏、零未隔离路径）。
+  3. 自动包装双草稿尚待用户在剪映打开核对听感与花字/卡片效果，且**当前环境未挂载只读 Codex MCP**；另需等工作区外部并行改动收口 [`StructureWorkspace.tsx`](../packages/daocut/studio/ui/src/components/StructureWorkspace.tsx) `<= 840` 行后恢复 `check:arch` 全绿。
 - **下一步路线**：
-  - 用户剪映打开 `兰花油_导演升级版` 与 `光颜御肌精华露_导演升级版` 验收通过后，推进 **自动包装 Phase 2**：解锁全库 22 套文字模板 / 40 首 BGM / 40 个音效 / 11.23 全部 5 款封面自动轮换与避脸选帧，并按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 先拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 后再挂「自动包装」UI 开关。
+  - 用户剪映验片后按实测反馈微调参数，并按 [`docs/MONOLITH-SPLIT-BLUEPRINT.md`](MONOLITH-SPLIT-BLUEPRINT.md) 先拆分 [`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 再挂「自动包装」UI 预设开关。
 
 ## 最近阶段记录
+
+### 2026-12-09 自动包装技能级双风格扩展（`skill-viral` & `skill-editorial`）
+
+- **新增模块与能力升级（全部包装模块 `<= 391L`，`default` 预设完全向后兼容）**：
+  - [`packaging-director.mjs`](../packages/daocut/studio/server/packaging/packaging-director.mjs)（`334L`）：定义 `default` / `skill-viral` / `skill-editorial` 三套导演预设、Unicode 码点切分字幕重点词局部着色（`buildSubtitleKeywordSpans`）、主轨推拉运镜（`applyDirectorCameraMotion`，不改零间隔与变速）、BGM 报价格前 `KFTypeVolume` 自动压低留白、3 张限时顶部视觉卡片排期（`buildVisualCardPlan`）与 `三标签` 封面标签提炼；
+  - [`packaging-overlays.mjs`](../packages/daocut/studio/server/packaging/packaging-overlays.mjs)（`125L`）：Playwright 渲染 840×232 高清透明 PNG 浮窗卡片（`viral` 珊瑚橙黑金 / `editorial` 祖母绿磨砂金）；
+  - 同步升级 [`packaging-jianying-schema.mjs`](../packages/daocut/studio/server/packaging/packaging-jianying-schema.mjs)（`270L`，富文本多段字幕 + 3 点弹性 `buildElasticPopKeyframes` + `buildAudioVolumeKeyframes`）、[`packaging-assets.mjs`](../packages/daocut/studio/server/packaging/packaging-assets.mjs)（`363L`，单槽模板优先 + 5 类分场景音效）、[`packaging-timeline.mjs`](../packages/daocut/studio/server/packaging/packaging-timeline.mjs)（`275L`）、[`packaging-cover.mjs`](../packages/daocut/studio/server/packaging/packaging-cover.mjs)（`294L`，完整渲染「左上价签」「三标签」「双短词」等 5 款封面）、[`packaging-jianying.mjs`](../packages/daocut/studio/server/packaging/packaging-jianying.mjs)（`391L`）、[`index.mjs`](../packages/daocut/studio/server/packaging/index.mjs)（`185L`）及新增 [`packaging-director.test.mjs`](../packages/daocut/studio/server/packaging-director.test.mjs)。
+- **实测与目视验看结果（`.tmp/` 隔离运行）**：
+  - `兰花油_技能高燃炸场版`（`skill-viral`、`12-超级给力`、`左上价签`）：9 轨（13 条局部高亮字幕、3 张视觉卡片、10 条 5 类音效、BGM `KFTypeVolume` 压低躲闪 + 弹性关键帧）；
+  - `光颜御肌精华露_技能测评种草版`（`skill-editorial`、`22-好物测评`、`三标签`）：9 轨（16 条局部高亮字幕、3 张视觉卡片、9 条 5 类音效、BGM `KFTypeVolume` 压低躲闪）；已用 `read_file` 目视核对两张新封面与两张透明卡片 PNG；
+  - 定向单测与导出套件 **55/55 通过**，`typecheck` **3/3 通过**，`audit:public --no-secrets` **0 告警**，`test:fast` **363 文件（105.5s，0 失败）**。
 
 ### 2026-12-09 自动包装 Phase 1 + v2 导演升级（0.2.107 主干后端闭环与双实片导出）
 
