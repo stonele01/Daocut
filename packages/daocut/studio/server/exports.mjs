@@ -57,14 +57,16 @@
  */
 import { execFile, fork, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, createReadStream, createWriteStream, existsSync, readFileSync, statSync } from 'node:fs';
-import { copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, stat, utimes, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { homedir, setPriority, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { ExportError, LEFT, folderOf, freeFile, partialOf, projectFiles, projectSizes, renameSafely, safeName, sweep, tidy, writableFolder } from './exports/export-fs.mjs';
+import { ExportError, LEFT, diskFull, folderOf, freeFile, partialOf, projectFiles, projectSizes, renameSafely, safeName, sweep, tidy, writableFolder } from './exports/export-fs.mjs';
+import { __nleCutStats, cutCacheKey, pruneNleCutCache, resolveOrEncodeCut } from './exports/cut-cache.mjs';
+import { planDirectVideoExport, runDirectVideoExport } from './exports/direct-video-export.mjs';
 import { applyExportPackaging, isValidPackagingOption } from './packaging/index.mjs';
 import { createProjectBackup } from './project-backup.mjs';
 import { FilmPage, launch } from '../../src/host.mjs';
@@ -89,70 +91,7 @@ import { recordProblem } from '../../src/problems.mjs';
 import { assertExportSources } from './export-source-guard.mjs';
 import { mediaContentHash, SAMPLED_MEDIA_IDENTITY } from '../../src/shared-media-reference.mjs';
 
-export const __nleCutStats = {
-  hits: 0,
-  misses: 0,
-  reset() { this.hits = 0; this.misses = 0; },
-};
-
-const NLE_CUT_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
-const nleCutCacheMaxBytes = () => {
-  const raw = Number(process.env.DAOCUT_NLE_CUT_CACHE_MAX_BYTES);
-  return Number.isFinite(raw) && raw > 0 ? raw : 20 * 1024 ** 3;
-};
-const shaOf = (/** @type {unknown} */ value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const hashCutFile = async (/** @type {string} */ file) => {
-  const h = createHash('sha256');
-  for await (const bytes of createReadStream(file)) h.update(bytes);
-  return h.digest('hex');
-};
-const activeNleCutKeys = new Set();
-/** @type {Map<string, Promise<void>>} */
-const nlePruneLocks = new Map();
-function runPruneSerialized(/** @type {string} */ dir, /** @type {() => Promise<void>} */ work) {
-  const prev = nlePruneLocks.get(dir) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(work).finally(() => { if (nlePruneLocks.get(dir) === next) nlePruneLocks.delete(dir); });
-  nlePruneLocks.set(dir, next);
-  return next;
-}
-async function pruneNleCutCache(/** @type {string} */ dir) {
-  return runPruneSerialized(dir, async () => {
-    const names = await readdir(dir).catch(() => /** @type {string[]} */ ([]));
-    if (!names.length) return;
-    const now = Date.now();
-    /** @type {{ media: string, receipt: string, size: number, stamp: number }[]} */
-    const entries = [];
-    let total = 0;
-    for (const name of names) {
-      if (name.includes('.part')) {
-        const info = await stat(join(dir, name)).catch(() => null);
-        if (info && now - info.mtimeMs > 60 * 60 * 1000) await rm(join(dir, name), { force: true }).catch(() => {});
-        continue;
-      }
-      if (!/\.(mp4|m4a)$/i.test(name)) continue;
-      const stem = name.slice(0, -4);
-      if (activeNleCutKeys.has(stem)) continue;
-      const media = join(dir, name), receipt = `${media}.json`;
-      const info = await stat(media).catch(() => null);
-      if (!info || !info.isFile()) continue;
-      const stamp = Math.max(info.atimeMs || 0, info.mtimeMs || 0);
-      if (now - stamp > NLE_CUT_CACHE_MAX_AGE_MS) {
-        await Promise.all([rm(media, { force: true }).catch(() => {}), rm(receipt, { force: true }).catch(() => {})]);
-        continue;
-      }
-      entries.push({ media, receipt, size: info.size, stamp });
-      total += info.size;
-    }
-    const budget = nleCutCacheMaxBytes();
-    if (total <= budget) return;
-    entries.sort((a, b) => a.stamp - b.stamp);
-    for (const entry of entries) {
-      if (total <= budget) break;
-      await Promise.all([rm(entry.media, { force: true }).catch(() => {}), rm(entry.receipt, { force: true }).catch(() => {})]);
-      total -= entry.size;
-    }
-  });
-}
+export { __nleCutStats };
 
 /** The exports folder: the one chosen in Settings, else the Desktop, where a file just made is found (src/locations.mjs). */
 export { exportsRoot };
@@ -186,11 +125,7 @@ export { exportsRoot };
  *   at: number, startedAt: number | null, finishedAt: number | null, draftsRefused?: string, diskFull?: boolean }} ExportJob
  */
 
-/** Whether an error is the disk being full, in ffmpeg's words or the system's (a Mac, Linux, Windows). @param {unknown} e */
-export const diskFull = (e) => /** @type {{ code?: unknown }} */ (e)?.code === 'ENOSPC'
-  || /no space left on device|not enough space on the disk|\bENOSPC\b/i.test(e instanceof Error ? e.message : String(e));
-
-export { ExportError, projectFiles, projectSizes, renameSafely, sweep, writableFolder };
+export { ExportError, diskFull, projectFiles, projectSizes, renameSafely, sweep, writableFolder };
 
 /* ── what this machine can encode ───────────────────────────────────────── */
 
@@ -790,8 +725,12 @@ const STOP_WAIT_MS = 8000;
 export function createExports({ onChange = () => {}, captions = subtitlesForExport, drafts = defaultDrafts } = {}) {
   /** @type {ExportJob[]} */
   const jobs = [];
-  /** @type {Map<string, { root: string, folder: string, abort: AbortController, twin?: string, draftsFolder?: string, cues?: Cue[], receipt?: { batchId: string, itemId: string, revision: string }, activePaths?: Set<string> }>} */
+  /** @type {Map<string, { root: string, folder: string, abort: AbortController, twin?: string, draftsFolder?: string, cues?: Cue[], facts?: Record<string, import('./nle.mjs').SourceFacts>, receipt?: { batchId: string, itemId: string, revision: string }, activePaths?: Set<string> }>} */
   const work = new Map();
+  /** @type {Map<string, Set<() => void>>} */
+  const waiters = new Map();
+  /** @type {Map<string, number>} */
+  const internalDirCheckedAt = new Map();
   const runningLanes = { batch: false, interactive: false };
   let activeCount = 0;
   /* Studio is closing: nothing new starts (stopAll) */
@@ -819,11 +758,15 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
     Object.assign(job, change);
     if (job.status !== 'waiting') delete job.queuedBehind;
     onChange(snapshotOf(job));
+    const listeners = waiters.get(job.id);
+    if (listeners) for (const fn of [...listeners]) fn();
   };
 
-  /** The cues as the person's style shows them (the language picked, or both), and the style. @param {string} root */
-  const subtitlesOf = async (root) => {
-    const { cues, style } = await captions(root);
+  /** The cues as the person's style shows them (the language picked, or both), and the style. @param {string} root @param {(src: string) => Promise<number | undefined>} [durationOf] */
+  const subtitlesOf = async (root, durationOf) => {
+    const { cues, style } = await (captions === subtitlesForExport && durationOf
+      ? subtitlesForExport(root, { duration: durationOf })
+      : captions(root));
     return { cues: filmSubtitleShown(cues, style).filter((c) => c.durMs > 0 && c.text.trim()), style };
   };
   /**
@@ -876,7 +819,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
     const alpha = ALPHA_CODECS.has(codec);
     const clip = ask.clip ? await clipFilm(root, ask.clip) : null;
     const burn = clip ? null : await burned(root, ask, alpha);
-    const scratch = codec === 'png' || codec === 'hevc_alpha' ? await mkdtemp(join(tmpdir(), 'daocut-export-')) : null;
+    let scratch = codec === 'png' || codec === 'hevc_alpha' ? await mkdtemp(join(tmpdir(), 'daocut-export-')) : null;
     try {
       const stage = clip?.stage ?? await stageOf(root);
       let size, place;
@@ -893,6 +836,8 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
         size = dimsForShortEdge(box, ask.shortEdge ?? Math.min(box.w, box.h));
         place = framing(stage, ask.frame ?? 'native', ask.fill ?? 'contain', size, alpha);
       }
+      const directPlan = await planDirectVideoExport(root, ask, { clip, burn, stage, size, place, signal });
+      if (directPlan) scratch ??= await mkdtemp(join(tmpdir(), 'daocut-export-'));
       /* no fps asked: render's own (30) */
       const fps = ask.fps;
       const quality = ask.quality ?? 'high';
@@ -912,6 +857,13 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
       if (codec !== 'png') {
         const part = partialOf(out, job.id);
         update(job, { out: part, outputs: [part] });
+        const runVideo = async (/** @type {string} */ curEncoder, /** @type {any} */ curOpts) => {
+          if (directPlan && scratch) {
+            await runDirectVideoExport({ plan: directPlan, fps, encoder: curEncoder, format: curOpts.format, part, scratch, signal, onProgress: frames(job, 0.96) });
+          } else {
+            await renderTo(job, target, part, curOpts, signal);
+          }
+        };
         try {
           if (codec === 'hevc_alpha') {
             /* HEVC with alpha is encoded once, straight into its file: ffmpeg copying it (as render does, joining its
@@ -922,7 +874,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
             update(job, { phase: 'encoding', progress: 0.86, rate: 0, etaMs: null });
             const { format } = encoding(codec, quality, size, fps ?? 30, have);
             await run(['-i', frames, '-map', '0:v:0', '-map', '0:a?', '-vf', /** @type {{ pix: string }} */ (format).pix, ...format.video, '-c:a', 'copy', part], signal);
-          } else await renderTo(job, target, part, opts, signal);
+          } else await runVideo(encoder, opts);
         } catch (e) {
           /* the graphics chip's encoder gave up partway (a driver, a size it does not take, sessions or memory it ran out
              of): the rest of this launch encodes without it, starting with this export again */
@@ -930,7 +882,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
           broken(hw);
           ({ encoder, opts } = how(null));
           update(job, { encoder, framesDone: 0, progress: 0, etaMs: null });
-          await renderTo(job, target, part, opts, signal);
+          await runVideo(encoder, opts);
         }
         await renameSafely(part, out);
         update(job, { out, outputs: [out] });
@@ -1184,9 +1136,14 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
     /* a draft goes where its app lists its drafts, when the app is on this computer; a drafts folder that refuses the
        write (security software, or the app's own permissions on it) leaves the draft in the exports folder, said so */
     const draftsDir = draftsFolder ?? (app ? drafts(app) : null);
-    const dir = draftsDir && await writableFolder(draftsDir) ? draftsDir : out;
+    const now = Date.now();
+    const skipDirCheck = Boolean(job.internal && draftsDir && (now - (internalDirCheckedAt.get(draftsDir) ?? 0)) < 10_000);
+    const dir = draftsDir && (skipDirCheck || await writableFolder(draftsDir)) ? draftsDir : out;
     if (draftsDir && dir !== draftsDir) update(job, { draftsRefused: draftsDir });
-    if (dir !== out) await sweep(dir, LEFT.output);
+    if (dir !== out && !skipDirCheck) {
+      await sweep(dir, LEFT.output);
+      if (job.internal && draftsDir) internalDirCheckedAt.set(draftsDir, now);
+    }
     const fps = nleFps(ask.fps ?? 30);
     const mode = ask.audio ?? 'clips';
     const title = safeName(job.name);
@@ -1205,20 +1162,26 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
     update(job, { encoder: prores && !app ? (await hardwareEncoder('prores', have)) ?? 'prores_ks' : 'png' });
     /* a source out of the project fails the export before anything is drawn */
     for (const track of doc.tracks) for (const row of track.clips) clipPath(root, row.src);
+    /** @type {Map<string, import('./nle.mjs').SourceFacts>} */
+    const facts = new Map();
+    const preloadedFacts = work.get(job.id)?.facts;
+    if (preloadedFacts) {
+      for (const [rel, f] of Object.entries(preloadedFacts)) {
+        try { facts.set(clipPath(root, rel), f); } catch { /* ignore unknown rel path */ }
+      }
+    }
+    const factsOf = async (/** @type {string} */ path) => {
+      if (!facts.has(path)) facts.set(path, existsSync(path) ? await probeSource(path, true, { signal }) : {});
+      return /** @type {import('./nle.mjs').SourceFacts} */ (facts.get(path));
+    };
     const frozenCues = work.get(job.id)?.cues;
-    const { cues } = ask.subtitles === false ? { cues: [] } : frozenCues ? { cues: frozenCues } : await subtitlesOf(root).catch((error) => {
+    const { cues } = ask.subtitles === false ? { cues: [] } : frozenCues ? { cues: frozenCues } : await subtitlesOf(root, (src) => factsOf(clipPath(root, src)).then((f) => f.duration)).catch((error) => {
       if (fcp) throw error;
       return { cues: [] };
     });
     const scratch = join(root, '.film', 'cache', 'export', `nle-${process.pid}-${randomBytes(4).toString('hex')}`);
     const final = freeFile(dir, baseName(job.name, ask), '');
     const staging = join(dir, `.${basename(final)}.partial-${process.pid}-${job.id}`);
-    /** @type {Map<string, import('./nle.mjs').SourceFacts>} */
-    const facts = new Map();
-    const factsOf = async (/** @type {string} */ path) => {
-      if (!facts.has(path)) facts.set(path, existsSync(path) ? await probeSource(path, true, { signal }) : {});
-      return /** @type {import('./nle.mjs').SourceFacts} */ (facts.get(path));
-    };
     try {
       await mkdir(scratch, { recursive: true });
       /** @type {{ id: string, at: number, end: number, from: number, to: number, speed: number, native: number | null, w: number | null, h: number | null }[]} */
@@ -1314,7 +1277,6 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
         if (f?.w && f.h && f.h > f.w) doc.stage = { w: f.w, h: f.h };
       }
 
-      await mkdir(join(staging, 'media'), { recursive: true });
       /* stems: each role's sound mixed (what is heard: muted tracks and silenced clips out) */
       /** @type {Map<import('./nle.mjs').SoundRole, string>} */
       const stems = new Map();
@@ -1455,71 +1417,34 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
             const cutAsset = `assets/${stem}-cut-${index + 1}${ext}`;
             const cutFile = join(cutDir, `${stem}-cut-${index + 1}${ext}`);
             const meta = await metaFor(cut);
-            const cacheKey = shaOf([
-              'nle-cut-v1', meta.realPath, meta.size, meta.mtimeMs, meta.sampled,
-              cut.from.toFixed(6), cut.to.toFixed(6), meta.encoderProfile, cut.facts.fps ?? 30,
-            ]);
-            activeNleCutKeys.add(cacheKey);
-            try {
-              let workCut = inflightCuts.get(cacheKey);
-              if (!workCut) {
-                workCut = (async () => {
-                  const cachedFile = join(cacheDir, `${cacheKey}${ext}`);
-                  const receiptFile = `${cachedFile}.json`;
-                  const receiptRaw = await readFile(receiptFile, 'utf8').catch(() => null);
-                  if (receiptRaw) {
-                    try {
-                      const saved = JSON.parse(receiptRaw);
-                      const cachedInfo = await stat(cachedFile);
-                      if (saved?.key === cacheKey && cachedInfo.isFile() && cachedInfo.size === saved.size && saved.facts && await hashCutFile(cachedFile) === saved.sha256) {
-                        const now = new Date();
-                        void utimes(cachedFile, now, now).catch(() => {});
-                        __nleCutStats.hits++;
-                        return { cachedFile, facts: saved.facts };
-                      }
-                    } catch { /* cache miss or corrupt receipt -> re-encode */ }
-                  }
-                  __nleCutStats.misses++;
-                  const part = join(cacheDir, `${cacheKey}.${randomUUID()}.part${ext}`);
-                  const partReceipt = `${part}.json`;
-                  try {
-                    const cutFacts = await encodeVerifiedRange(
-                      { sourcePath: cut.path, assetPath: cut.src },
-                      { from: cut.from, to: cut.to },
-                      cut.facts,
-                      part,
-                      { signal, faststart: false, forcedIdr: true },
-                    );
-                    if (signal.aborted) throw new Error('cancelled');
-                    const partInfo = await stat(part);
-                    const partSha = await hashCutFile(part);
-                    const payload = { key: cacheKey, size: partInfo.size, sha256: partSha, facts: cutFacts };
-                    await writeFile(partReceipt, JSON.stringify(payload), 'utf8');
-                    await renameSafely(part, cachedFile);
-                    await renameSafely(partReceipt, receiptFile);
-                    return { cachedFile, facts: cutFacts };
-                  } finally {
-                    await rm(part, { force: true }).catch(() => {});
-                    await rm(partReceipt, { force: true }).catch(() => {});
-                  }
-                })();
-                inflightCuts.set(cacheKey, workCut);
-                void workCut.catch(() => { if (inflightCuts.get(cacheKey) === workCut) inflightCuts.delete(cacheKey); });
-              }
-              const { cachedFile, facts: cutFacts } = await workCut;
-              if (signal.aborted) throw new Error('cancelled');
-              try { await link(cachedFile, cutFile); }
-              catch (e) { if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(/** @type {NodeJS.ErrnoException} */ (e).code ?? '')) throw e; await copyFile(cachedFile, cutFile); }
-              const spanLen = cut.to - cut.from;
-              for (const item of cut.items) {
-                item.ref.src = cutAsset;
-                item.ref.path = cutFile;
-                item.ref.from = 0;
-                item.ref.facts = cutFacts;
-                if (item.kind === 'sound') item.ref.to = spanLen;
-              }
-            } finally {
-              activeNleCutKeys.delete(cacheKey);
+            const cacheKey = cutCacheKey({
+              realPath: meta.realPath, size: meta.size, mtimeMs: meta.mtimeMs, sampled: meta.sampled,
+              from: cut.from, to: cut.to, encoderProfile: meta.encoderProfile, fps: cut.facts.fps,
+            });
+            const { cachedFile, facts: cutFacts } = await resolveOrEncodeCut({
+              cacheDir,
+              cacheKey,
+              ext,
+              inflightCuts,
+              signal,
+              encodePart: (part) => encodeVerifiedRange(
+                { sourcePath: cut.path, assetPath: cut.src },
+                { from: cut.from, to: cut.to },
+                cut.facts,
+                part,
+                { signal, faststart: false, forcedIdr: true },
+              ),
+            });
+            if (signal.aborted) throw new Error('cancelled');
+            try { await link(cachedFile, cutFile); }
+            catch (e) { if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(/** @type {NodeJS.ErrnoException} */ (e).code ?? '')) throw e; await copyFile(cachedFile, cutFile); }
+            const spanLen = cut.to - cut.from;
+            for (const item of cut.items) {
+              item.ref.src = cutAsset;
+              item.ref.path = cutFile;
+              item.ref.from = 0;
+              item.ref.facts = cutFacts;
+              if (item.kind === 'sound') item.ref.to = spanLen;
             }
             cutDone++;
             update(job, { phase: 'encoding', progress: Math.min(0.85, Math.floor((0.05 + 0.8 * (cutDone / cutList.length)) * 100) / 100) });
@@ -1537,121 +1462,125 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
          defaultWorkers), shared by their frames (shareOf), kept from page to page in one process (drawer); a PNG page's
          pictures are thinned while the next ones draw. One that fails stops the others */
       const renders = timeline.files.filter((f) => f.job.kind === 'render').sort((a, b) => framesOf(b) - framesOf(a));
-      const totalFrames = renders.reduce((n, f) => n + framesOf(f), 0);
-      const tick = frames(job, 0.88);
-      /** @type {Map<string, number>} */
-      const drawnFrames = new Map();
-      const budget = machine();
-      let free = defaultWorkers(budget, totalFrames);
-      /* the chip's ProRes until one of the pages has to do without it: the rest do without it too */
-      let hardware = true;
-      const stop = new AbortController();
-      const quit = () => stop.abort();
-      signal.addEventListener('abort', quit, { once: true });
-      /* the pages' browsers, started once for all of them */
-      const pool = drawer();
-      /** @type {Set<Promise<void>>} */
-      const drawing = new Set();
-      /** @type {Promise<void>[]} */
-      const pages = [];
-      /** @type {unknown} */
-      let failed = null;
-      /**
-       * A draft's page written as it is drawn, as editors play it best: opaque in every frame, H.264 (the graphics
-       * chip's when it has one, else x264 at master quality, BT.709 like a video export) or ProRes 422 HQ; drawn again
-       * at the first pixel that shows through as quick PNG (its pictures thinned after) or ProRes 4444. The result
-       * says which (`clear`).
-       * @param {(how: Record<string, unknown>) => Promise<{ clear?: boolean }>} draw @param {'h264' | 'prores'} codec
-       */
-      const asEditorsPlay = async (draw, codec) => {
-        /** @param {string | null} encoder */
-        const formats = (encoder) => (codec === 'h264'
-          ? { format: { video: [...encoding('h264', 'master', doc.stage, timeline.rate.fps, have, encoder).format.video, ...H264_709], pix: YUV_709(hardwarePixelFormat(encoder)) }, clear: QUICK_PNG }
-          : { format: prores709(encoder ?? 'prores_ks', false), clear: prores709(encoder ?? 'prores_ks', true) });
-        const chip = await hardwareEncoder(codec, have);
-        try {
-          return await draw(formats(chip));
-        } catch (e) {
-          /* the chip's encoder gave up partway: the page again without it, and the rest of this launch does without it (a
-             full disk is no encoder's doing) */
-          if (!chip || stop.signal.aborted || diskFull(e) || !/^ffmpeg/.test(e instanceof Error ? e.message : '')) throw e;
-          broken(chip);
-          return draw(formats(null));
-        }
-      };
-      /** @param {import('./nle.mjs').NleFile} file @param {number} workers @param {() => void} drawn */
-      const page = async (file, workers, drawn) => {
-        const { clip: id, frames } = /** @type {Extract<import('./nle.mjs').NleMediaJob, { kind: 'render' }>} */ (file.job);
-        const p = /** @type {import('./nle.mjs').NlePicture} */ (pictures.find((x) => x.id === id));
-        const native = byId.get(id)?.native ?? Infinity;
-        /* as long as its frames on the sequence: a page holds its last frame, a still lasts as long as it is told */
-        const time = p.kind === 'video' ? [p.from, Math.min(native, p.from + (frames / timeline.rate.fps) * p.speed)] : [p.from, p.from + frames / timeline.rate.fps];
-        /* a draft's page with no clear pixel in any frame needs no alpha (each frame's alpha is read as it is drawn, so
-           it is what Studio shows): written opaque as it is drawn, nothing written twice. At the first pixel that shows
-           through it is drawn again with its alpha: as lossless PNG, or as ProRes 4444 (`prores`) */
-        let clear = true;
-        try {
-          const one = await clipFilm(root, id, { change: { time }, doc });
-          try {
-            /** @param {Record<string, unknown>} how */
-            const draw = async (how) => {
-              const result = await pool.render([one.dir], {
-                root, alpha: true, silent: true, fps: timeline.rate.fps, out: staged(file), signal: stop.signal, workers, ...how,
-                /* a page drawn again counts from where it was: it holds until the second drawing passes it */
-                onProgress: (/** @type {number} */ done) => {
-                  drawnFrames.set(file.id, Math.max(drawnFrames.get(file.id) ?? 0, done));
-                  tick([...drawnFrames.values()].reduce((n, d) => n + d, 0), totalFrames);
-                },
-              });
-              if (result.encoder !== job.encoder) update(job, { encoder: result.encoder });
-              return result;
-            };
-            if (app && alpha !== 'png') clear = (await asEditorsPlay(draw, alpha === 'prores' ? 'prores' : 'h264')).clear === true;
-            else if ((await draw(pngFormat ? { format: pngFormat } : { hardware })).encoder === 'prores_ks') hardware = false;
-          } finally {
-            await one.remove();
-          }
-        } finally {
-          drawn();
-        }
-        /* a source shorter than its place by a frame of rounding: the clip ends where its picture does */
-        const made = await countFrames(staged(file));
-        if (made > 0 && made !== frames) {
-          file.durationFrames = made;
-          for (const t of timeline.video) for (const c of t.clips) if (c.fileId === file.id) { c.out = made; c.end = c.start + made; }
-        }
-        /* a draft's PNG page keeps each picture once, for as long as it shows (剪映 plays a picture's own length): a
-           fraction of the frames, the same pixels */
-        if (app && clear && alpha !== 'prores') await keepChanges(staged(file), stop.signal);
-      };
-      try {
-        let left = totalFrames;
-        for (const file of renders) {
-          while (!free && !failed) await Promise.race(drawing);
-          if (failed) break;
-          const workers = shareOf(free, framesOf(file), left, defaultWorkers(budget, framesOf(file)));
-          left -= framesOf(file);
-          free -= workers;
-          /* its browsers back for the next page once it is drawn, while its pictures are thinned (a PNG page) */
-          /** @type {() => void} */
-          let drawn = () => {};
-          const slot = new Promise((r) => { drawn = () => r(undefined); }).then(() => { drawing.delete(slot); free += workers; });
-          drawing.add(slot);
-          pages.push(page(file, workers, drawn).catch((e) => {
-            failed ??= e;
-            stop.abort();
-          }));
-        }
-        await Promise.all(pages);
-      } finally {
-        signal.removeEventListener('abort', quit);
-        await pool.close();
-      }
-      if (signal.aborted) throw new Error('cancelled');
-      if (failed) throw failed;
-
-      update(job, { phase: 'encoding', progress: 0.9, rate: 0, etaMs: null });
       const others = timeline.files.filter((f) => f.job.kind !== 'render' && f.job.kind !== 'link');
+      const needMediaDir = Boolean(renders.length || others.length || (app && ask.packaging));
+      await mkdir(needMediaDir ? join(staging, 'media') : staging, { recursive: true });
+      if (renders.length) {
+        const totalFrames = renders.reduce((n, f) => n + framesOf(f), 0);
+        const tick = frames(job, 0.88);
+        /** @type {Map<string, number>} */
+        const drawnFrames = new Map();
+        const budget = machine();
+        let free = defaultWorkers(budget, totalFrames);
+        /* the chip's ProRes until one of the pages has to do without it: the rest do without it too */
+        let hardware = true;
+        const stop = new AbortController();
+        const quit = () => stop.abort();
+        signal.addEventListener('abort', quit, { once: true });
+        /* the pages' browsers, started once for all of them */
+        const pool = drawer();
+        /** @type {Set<Promise<void>>} */
+        const drawing = new Set();
+        /** @type {Promise<void>[]} */
+        const pages = [];
+        /** @type {unknown} */
+        let failed = null;
+        /**
+         * A draft's page written as it is drawn, as editors play it best: opaque in every frame, H.264 (the graphics
+         * chip's when it has one, else x264 at master quality, BT.709 like a video export) or ProRes 422 HQ; drawn again
+         * at the first pixel that shows through as quick PNG (its pictures thinned after) or ProRes 4444. The result
+         * says which (`clear`).
+         * @param {(how: Record<string, unknown>) => Promise<{ clear?: boolean }>} draw @param {'h264' | 'prores'} codec
+         */
+        const asEditorsPlay = async (draw, codec) => {
+          /** @param {string | null} encoder */
+          const formats = (encoder) => (codec === 'h264'
+            ? { format: { video: [...encoding('h264', 'master', doc.stage, timeline.rate.fps, have, encoder).format.video, ...H264_709], pix: YUV_709(hardwarePixelFormat(encoder)) }, clear: QUICK_PNG }
+            : { format: prores709(encoder ?? 'prores_ks', false), clear: prores709(encoder ?? 'prores_ks', true) });
+          const chip = await hardwareEncoder(codec, have);
+          try {
+            return await draw(formats(chip));
+          } catch (e) {
+            /* the chip's encoder gave up partway: the page again without it, and the rest of this launch does without it (a
+               full disk is no encoder's doing) */
+            if (!chip || stop.signal.aborted || diskFull(e) || !/^ffmpeg/.test(e instanceof Error ? e.message : '')) throw e;
+            broken(chip);
+            return draw(formats(null));
+          }
+        };
+        /** @param {import('./nle.mjs').NleFile} file @param {number} workers @param {() => void} drawn */
+        const page = async (file, workers, drawn) => {
+          const { clip: id, frames } = /** @type {Extract<import('./nle.mjs').NleMediaJob, { kind: 'render' }>} */ (file.job);
+          const p = /** @type {import('./nle.mjs').NlePicture} */ (pictures.find((x) => x.id === id));
+          const native = byId.get(id)?.native ?? Infinity;
+          /* as long as its frames on the sequence: a page holds its last frame, a still lasts as long as it is told */
+          const time = p.kind === 'video' ? [p.from, Math.min(native, p.from + (frames / timeline.rate.fps) * p.speed)] : [p.from, p.from + frames / timeline.rate.fps];
+          /* a draft's page with no clear pixel in any frame needs no alpha (each frame's alpha is read as it is drawn, so
+             it is what Studio shows): written opaque as it is drawn, nothing written twice. At the first pixel that shows
+             through it is drawn again with its alpha: as lossless PNG, or as ProRes 4444 (`prores`) */
+          let clear = true;
+          try {
+            const one = await clipFilm(root, id, { change: { time }, doc });
+            try {
+              /** @param {Record<string, unknown>} how */
+              const draw = async (how) => {
+                const result = await pool.render([one.dir], {
+                  root, alpha: true, silent: true, fps: timeline.rate.fps, out: staged(file), signal: stop.signal, workers, ...how,
+                  /* a page drawn again counts from where it was: it holds until the second drawing passes it */
+                  onProgress: (/** @type {number} */ done) => {
+                    drawnFrames.set(file.id, Math.max(drawnFrames.get(file.id) ?? 0, done));
+                    tick([...drawnFrames.values()].reduce((n, d) => n + d, 0), totalFrames);
+                  },
+                });
+                if (result.encoder !== job.encoder) update(job, { encoder: result.encoder });
+                return result;
+              };
+              if (app && alpha !== 'png') clear = (await asEditorsPlay(draw, alpha === 'prores' ? 'prores' : 'h264')).clear === true;
+              else if ((await draw(pngFormat ? { format: pngFormat } : { hardware })).encoder === 'prores_ks') hardware = false;
+            } finally {
+              await one.remove();
+            }
+          } finally {
+            drawn();
+          }
+          /* a source shorter than its place by a frame of rounding: the clip ends where its picture does */
+          const made = await countFrames(staged(file));
+          if (made > 0 && made !== frames) {
+            file.durationFrames = made;
+            for (const t of timeline.video) for (const c of t.clips) if (c.fileId === file.id) { c.out = made; c.end = c.start + made; }
+          }
+          /* a draft's PNG page keeps each picture once, for as long as it shows (剪映 plays a picture's own length): a
+             fraction of the frames, the same pixels */
+          if (app && clear && alpha !== 'prores') await keepChanges(staged(file), stop.signal);
+        };
+        try {
+          let left = totalFrames;
+          for (const file of renders) {
+            while (!free && !failed) await Promise.race(drawing);
+            if (failed) break;
+            const workers = shareOf(free, framesOf(file), left, defaultWorkers(budget, framesOf(file)));
+            left -= framesOf(file);
+            free -= workers;
+            /* its browsers back for the next page once it is drawn, while its pictures are thinned (a PNG page) */
+            /** @type {() => void} */
+            let drawn = () => {};
+            const slot = new Promise((r) => { drawn = () => r(undefined); }).then(() => { drawing.delete(slot); free += workers; });
+            drawing.add(slot);
+            pages.push(page(file, workers, drawn).catch((e) => {
+              failed ??= e;
+              stop.abort();
+            }));
+          }
+          await Promise.all(pages);
+        } finally {
+          signal.removeEventListener('abort', quit);
+          await pool.close();
+        }
+        if (signal.aborted) throw new Error('cancelled');
+        if (failed) throw failed;
+      }
+
+      if (others.length) update(job, { phase: 'encoding', progress: 0.9, rate: 0, etaMs: null });
       /** @type {import('playwright-core').Browser | null} */
       let browser = null;
       try {
@@ -1697,15 +1626,21 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
           await applyExportPackaging({ draft, timeline, projectRoot: root, stagingDir: staging, finalDir: final, ask, signal, launchBrowser: launch });
         }
         const info = JSON.stringify(draft.info);
-        await writeFile(join(staging, 'draft_info.json'), info, 'utf8');
-        await writeFile(join(staging, 'draft_content.json'), info, 'utf8');
-        await writeFile(join(staging, 'draft_meta_info.json'), JSON.stringify(draft.meta), 'utf8');
+        const metaJson = JSON.stringify(draft.meta);
+        await Promise.all([
+          writeFile(join(staging, 'draft_info.json'), info, 'utf8'),
+          writeFile(join(staging, 'draft_content.json'), info, 'utf8'),
+          writeFile(join(staging, 'draft_meta_info.json'), metaJson, 'utf8'),
+        ]);
         // Batch-only receipt travels in the same atomic rename as the finished draft.
         // A crash after publishing the directory can then be reconciled without exporting again.
         if (receipt) {
-          const files = Object.fromEntries(await Promise.all(['draft_info.json', 'draft_content.json', 'draft_meta_info.json'].map(async name =>
-            [name, createHash('sha256').update(await readFile(join(staging, name))).digest('hex')])));
-          await writeFile(join(staging, '.daocut-structure-export.json'), JSON.stringify({ version: 1, ...receipt, files }), 'utf8');
+          const infoSha = createHash('sha256').update(info, 'utf8').digest('hex');
+          const metaSha = createHash('sha256').update(metaJson, 'utf8').digest('hex');
+          await writeFile(join(staging, '.daocut-structure-export.json'), JSON.stringify({
+            version: 1, ...receipt,
+            files: { 'draft_info.json': infoSha, 'draft_content.json': infoSha, 'draft_meta_info.json': metaSha },
+          }), 'utf8');
         }
       } else {
         const srt = filmSubtitleSrt(cues);
@@ -1714,7 +1649,7 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
         await writeFile(join(staging, `${title}.${fcp ? 'fcpxml' : 'xml'}`), xml, 'utf8');
       }
       if (signal.aborted) throw new Error('cancelled');
-      if (!(await readdir(join(staging, 'media'))).length) await rmdir(join(staging, 'media'));
+      if (needMediaDir && existsSync(join(staging, 'media')) && !(await readdir(join(staging, 'media'))).length) await rmdir(join(staging, 'media'));
       await renameSafely(staging, final);
       const media = existsSync(join(final, 'media')) ? (await readdir(join(final, 'media'))).sort().map((n) => join(final, 'media', n)) : [];
       const first = app ? 'draft_info.json' : fcp ? '.fcpxml' : '.xml';
@@ -1832,8 +1767,10 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
       await mkdir(folder, { recursive: true });
       const activeNames = new Set(jobs.filter((j) => j.status === 'running').map((j) => j.id));
       /* what an export Studio could not finish left behind, gone before this one starts */
-      await Promise.all([sweep(folder, LEFT.output, activeNames), sweep(join(root, '.film', 'cache', 'export'), LEFT.scratch, activeNames),
-        sweep(join(root, '.film', 'cache', 'render'), LEFT.parts, activeNames), sweep(join(root, '.film', 'cache', 'seek'), LEFT.copy, activeNames)]);
+      if (!job.internal) {
+        await Promise.all([sweep(folder, LEFT.output, activeNames), sweep(join(root, '.film', 'cache', 'export'), LEFT.scratch, activeNames),
+          sweep(join(root, '.film', 'cache', 'render'), LEFT.parts, activeNames), sweep(join(root, '.film', 'cache', 'seek'), LEFT.copy, activeNames)]);
+      }
       const kind = job.ask.kind;
       /* the same export as one made just before it (asked together), but for its name: that one's files, cloned */
       const made = twin ? jobs.find((j) => j.id === twin && j.status === 'done' && j.outputs.length) : undefined;
@@ -1899,15 +1836,39 @@ export function createExports({ onChange = () => {}, captions = subtitlesForExpo
   return {
     /** Internal entry for a captured batch item. It never uses the installed app's drafts directory.
      * @param {{ id: string, name: string, path: string }} project
-     * @param {NleAsk & { folder?: string, cues?: Cue[], receipt?: { batchId: string, itemId: string, revision: string } }} input
+     * @param {NleAsk & { folder?: string, cues?: Cue[], facts?: Record<string, import('./nle.mjs').SourceFacts>, receipt?: { batchId: string, itemId: string, revision: string } }} input
      */
     startSnapshot(project, input) {
       if (input?.kind !== 'nle' || input.format !== 'jianying' || input.media !== 'link' || !input.folder) throw new ExportError('批量快照只支持指定目录的剪映草稿导出');
-      const { folder: destination, receipt, cues, ...ask } = input;
+      const { folder: destination, receipt, cues, facts, ...ask } = input;
       if (receipt && (!/^[a-f0-9]{24}$/.test(receipt.batchId) || !/^\d+$/.test(receipt.itemId) || !/^[a-f0-9]{64}$/.test(receipt.revision))) throw new ExportError('批量导出身份无效');
       const folder = folderOf(destination), job = queue(project, checked(ask), folder, undefined, true);
-      const item = work.get(job.id); if (item) { item.draftsFolder = folder; if (receipt) item.receipt = { ...receipt }; if (cues) item.cues = structuredClone(cues); }
+      const item = work.get(job.id); if (item) { item.draftsFolder = folder; if (receipt) item.receipt = { ...receipt }; if (cues) item.cues = structuredClone(cues); if (facts) item.facts = facts; }
       next(); return snapshotOf(job);
+    },
+    /** Resolve when `id` reaches a terminal status (or `signal` aborts), forwarding intermediate updates.
+     * @param {string} id @param {AbortSignal} [signal] @param {(job: ExportJob) => void} [onUpdate]
+     */
+    waitFor(id, signal, onUpdate) {
+      return new Promise((done) => {
+        const current = jobs.find((j) => j.id === id);
+        if (!current || ['done', 'failed', 'cancelled'].includes(current.status) || signal?.aborted) { done(current ? snapshotOf(current) : null); return; }
+        let set = waiters.get(id);
+        if (!set) { set = new Set(); waiters.set(id, set); }
+        const cleanup = () => {
+          set.delete(wake);
+          if (!set.size) waiters.delete(id);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const wake = () => {
+          const latest = jobs.find((j) => j.id === id);
+          if (!latest || ['done', 'failed', 'cancelled'].includes(latest.status)) { cleanup(); done(latest ? snapshotOf(latest) : null); }
+          else onUpdate?.(snapshotOf(latest));
+        };
+        const onAbort = () => { cleanup(); done(null); };
+        set.add(wake);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
     },
     /** Queue an export of the project at `root`. @param {{ id: string, name: string, path: string }} project @param {ExportAsk} ask @param {{ folder?: string }} [where] */
     start(project, ask, where = {}) {

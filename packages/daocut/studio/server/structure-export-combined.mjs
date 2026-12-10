@@ -62,6 +62,8 @@ export async function materializeCombinedExport(snapshot, { materialize, signal,
   // Reuse range extraction, verification and the same media cache across parts with bounded concurrency.
   const factsCache = options.factsCache ?? new Map();
   const verifiedSources = options.verifiedSources ?? new Map();
+  const transcriptCache = options.transcriptCache ?? new Map();
+  const sourceHints = options.sourceHints ?? new Map();
   const limiter = options.limiter ?? createLimiter();
   const localController = new AbortController();
   const onExternalAbort = () => localController.abort();
@@ -72,7 +74,7 @@ export async function materializeCombinedExport(snapshot, { materialize, signal,
   const partProgress = new Array(snapshot.parts.length).fill(0);
   try {
     let cursor = 0;
-    const partConcurrency = Math.min(2, snapshot.parts.length);
+    const partConcurrency = Math.min(4, snapshot.parts.length);
     const worker = async () => {
       while (cursor < snapshot.parts.length) {
         const partIndex = cursor++;
@@ -83,6 +85,8 @@ export async function materializeCombinedExport(snapshot, { materialize, signal,
             ...options,
             factsCache,
             verifiedSources,
+            transcriptCache,
+            sourceHints,
             limiter,
             signal: localController.signal,
             onProgress: p => {
@@ -109,7 +113,7 @@ export async function materializeCombinedExport(snapshot, { materialize, signal,
   const stage = `${exportRoot}.preparing-${randomUUID()}`;
   await fs.mkdir(join(stage, 'assets'), { recursive: true });
   try {
-    const tracks = [], cues = [], sources = new Map();
+    const tracks = [], cues = [], sources = new Map(), factsByAsset = {};
     let canvas, offset = 0, serial = 0;
     for (const [index, part] of prepared.entries()) {
       checkAborted(signal);
@@ -136,6 +140,7 @@ export async function materializeCombinedExport(snapshot, { materialize, signal,
             try { await fs.link(source, join(stage, asset)); }
             catch (e) { if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(e.code)) throw e; await copyFileAbortable(source, join(stage, asset), signal); }
             sources.set(source, asset);
+            if (part.factsByAsset?.[original.src]) factsByAsset[asset] = part.factsByAsset[original.src];
           }
           clip.id = `plan-${index + 1}-${clip.id}`; clip.src = asset;
           clip.at = Math.round(((clip.at ?? 0) + planStartSec) * 1e6) / 1e6;
@@ -150,7 +155,7 @@ export async function materializeCombinedExport(snapshot, { materialize, signal,
       }
       if (!(duration > 0)) throw Error('所选方案为空，未导出不完整的合并工程');
       const planEndSec = planStartSec + duration;
-      const captions = await subtitlesForExport(root);
+      const captions = await subtitlesForExport(root, part.factsByAsset ? { duration: async (src) => part.factsByAsset[src]?.duration } : undefined);
       for (const cue of filmSubtitleShown(captions.cues, captions.style)) {
         const localStartSec = Math.max(0, cue.startMs / 1000);
         const localEndSec = Math.min(duration, (cue.startMs + cue.durMs) / 1000);
@@ -192,6 +197,6 @@ export async function materializeCombinedExport(snapshot, { materialize, signal,
         if (await hashFile(join(exportRoot, asset), signal) !== await hashFile(source, signal)) throw Error('已保存的合并素材发生变化，请重新建立导出批次');
       }
     }
-    return { ...snapshot, exportRoot, cues };
+    return { ...snapshot, exportRoot, cues, ...(Object.keys(factsByAsset).length ? { factsByAsset } : {}) };
   } finally { await fs.rm(stage, { recursive: true, force: true }); }
 }

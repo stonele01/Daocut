@@ -2,6 +2,7 @@
 export interface MixFade { in: number; out: number; length: number; skip: number }
 export interface MixClip { file: string; at: number; from: number; to?: number; volume: number; speed?: number; fade?: MixFade; channels?: number }
 export declare function audioClips(root: string, entry: string, clips: Array<{ src: string; at?: number; from?: number; to?: number; volume?: number; speed?: number; fade?: readonly [number, number] }> | undefined, from?: number): MixClip[];
+export declare function tempo(speed: number): string;
 export declare function fadeFilter(fade: MixFade | undefined): string;
 export declare function mix(clips: MixClip[], duration: number, file: string, codec?: string[], opts?: { signal?: AbortSignal }): Promise<void>;
 /** A mix's inputs and filter graph: a file used by several clips is one input, split. */

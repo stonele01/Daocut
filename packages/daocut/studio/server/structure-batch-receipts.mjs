@@ -1,7 +1,7 @@
 // @ts-check
 import { createHash } from 'node:crypto';
 import { readdir, readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { HttpError } from './http.mjs';
 
 export const batchHash = (/** @type {unknown} */ value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -81,4 +81,48 @@ export function view(batch) {
     items: batch.items.map((/** @type {any} */ { id, planId, label, exportName, origin, revision, sourceProjectId, status, progress, error, outputs, retryable, jobId }) =>
       ({ id, planId, label, exportName, origin, revision, sourceProjectId, status, progress, error, outputs, retryable, jobId })),
   });
+}
+
+/** @param {any} batch @param {string} id @param {string} projectId */
+export function validLoadedBatch(batch, id, projectId) {
+  return batch.version === 1 && batch.id === id && batch.projectId === projectId && Array.isArray(batch.items)
+    && ['folder', 'jianying'].includes(batch.destination ?? 'folder')
+    && ['separate', 'combined'].includes(batch.mode ?? 'separate')
+    && typeof batch.outputBase === 'string' && batch.folder === storageFolderOf(batch.outputBase, id, batch.destination)
+    && (batch.destination === 'jianying' ? batch.draftsFolder === batch.outputBase : (!batch.draftsFolder || batch.draftsFolder === batch.folder))
+    && !batch.items.some((/** @type {any} */ item) => typeof item.id !== 'string' || !/^\d+$/.test(item.id) || (item.snapshot && resolve(item.snapshot.root) !== resolve(batch.folder, '_snapshots', item.id)));
+}
+
+/** @param {any} item @param {any} current */
+export function applyBatchJobState(item, current) {
+  if (!current) throw new Error('导出任务已中断，已固定版本仍然保留');
+  if (current.status === 'done') { item.status = 'done'; item.progress = 1; item.outputs = [...(current.outputs ?? [])]; item.retryable = false; return 'done'; }
+  if (current.status === 'failed') throw new Error(current.error || '剪映草稿导出失败');
+  if (current.status === 'cancelled') { item.status = 'cancelled'; item.error = '已取消'; item.retryable = false; return 'cancelled'; }
+  const rawProgress = Math.max(0, Math.min(1, current.progress || 0));
+  const progress = Math.min(0.99, Math.round((0.85 + 0.15 * rawProgress) * 100) / 100);
+  if (Math.abs(progress - item.progress) >= 0.02 || item.status !== current.status) {
+    const statusChanged = item.status !== current.status;
+    item.status = current.status === 'waiting' ? 'waiting' : 'running'; item.progress = Math.max(item.progress, progress);
+    return statusChanged ? 'statusChanged' : 'pending';
+  }
+  return 'pending';
+}
+
+/** @param {any} item @param {any} job @param {any} receipts */
+export function reconcileBatchItem(item, job, receipts) {
+  if (job?.status === 'done') { Object.assign(item, { status: 'done', progress: 1, outputs: [...(job.outputs ?? [])], retryable: false }); delete item.error; return; }
+  if (job && ['waiting', 'running'].includes(job.status)) { item.status = 'interrupted'; item.error = '原任务仍在导出，正在等待已有结果；未重复加入队列'; item.retryable = true; return; }
+  if (receipts) {
+    const matches = receipts.filter((/** @type {any} */ record) => record.receipt.itemId === item.id);
+    if (matches.length === 1 && matches[0].valid && matches[0].receipt.revision === item.revision) { Object.assign(item, { status: 'done', progress: 1, outputs: matches[0].outputs, retryable: false }); delete item.error; return; }
+    if (matches.length || (item.attempted === true || (item.attempted === undefined && item.jobId)) && !['failed', 'cancelled'].includes(job?.status)) {
+      item.status = 'interrupted'; item.error = '上次导出结果尚不能确认，请核对本批导出目录；未自动重复导出'; item.retryable = false; return;
+    }
+  }
+  if (job && ['failed', 'cancelled'].includes(job.status)) item.attempted = false;
+  if (pending(item.status) || item.status === 'interrupted') {
+    item.status = 'interrupted'; item.error = item.snapshot ? '上次导出已中断，可继续使用已固定版本' : '上次尚未完成版本保存，请重新勾选导出';
+    item.retryable = Boolean(item.snapshot);
+  }
 }

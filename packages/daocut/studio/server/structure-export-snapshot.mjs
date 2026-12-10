@@ -106,13 +106,21 @@ export async function captureStructureExport(project, { plan, itemRoot, captureC
   const filmBytes = await small(sourceRoot, 'film.html', true), parsed = readFilmFile(filmBytes.toString('utf8'));
   if (!parsed.doc || !parsed.value) fail('成片文件无法读取，未创建导出快照');
   let film = filmBytes, analysis;
+  const loadAnalysis = async (required) => {
+    const bytes = await small(parent, '.film/product-analysis.json', required);
+    if (!bytes) return null;
+    const key = `${join(parent, '.film/product-analysis.json')}:${guards.get(join(parent, '.film/product-analysis.json'))?.hash}`;
+    const hit = captureCache?.parsedAnalysis?.get(key);
+    if (hit) return hit;
+    const parsedJson = JSON.parse(bytes.toString('utf8'));
+    if (captureCache) (captureCache.parsedAnalysis ??= new Map()).set(key, parsedJson);
+    return parsedJson;
+  };
   if (!draft) {
-    const analysisBytes = await small(parent, '.film/product-analysis.json', true);
-    analysis = JSON.parse(analysisBytes.toString('utf8'));
+    analysis = await loadAnalysis(true);
     film = Buffer.from(publicFilm(plan, analysis, parsed.value));
   } else if (packaging) {
-    const analysisBytes = await small(parent, '.film/product-analysis.json', false);
-    analysis = analysisBytes ? JSON.parse(analysisBytes.toString('utf8')) : null;
+    analysis = await loadAnalysis(false);
   }
   if (packaging && plan) {
     const prodId = plan?.scope?.productId;
@@ -188,7 +196,7 @@ export async function captureStructureExport(project, { plan, itemRoot, captureC
   const stage = `${output}.capturing-${randomUUID()}`;
   await fs.mkdir(stage);
   try {
-    for (const [rel, bytes] of files) { const path = join(stage, rel); await fs.mkdir(dirname(path), { recursive: true }); await fs.writeFile(path, bytes, { flag: 'wx' }); }
+    await Promise.all([...files].map(async ([rel, bytes]) => { const path = join(stage, rel); await fs.mkdir(dirname(path), { recursive: true }); await fs.writeFile(path, bytes, { flag: 'wx' }); }));
     await fs.writeFile(join(stage, SNAPSHOT), JSON.stringify(snapshot), { flag: 'wx' });
     for (const [path, expected] of guards) {
       const current = await optional(path);
@@ -211,10 +219,10 @@ async function validateSnapshot(snapshot, signal) {
   const stored = JSON.parse(await fs.readFile(join(snapshot.root, SNAPSHOT), 'utf8'));
   const captured = { ...snapshot }; delete captured.frozenMedia;
   if (JSON.stringify(stored) !== JSON.stringify(captured)) fail('导出快照记录已变化');
-  for (const file of snapshot.files) {
+  await Promise.all(snapshot.files.map(async (file) => {
     checkAborted(signal);
     if (!inside(snapshot.root, join(snapshot.root, file.path)) || hash(await fs.readFile(join(snapshot.root, file.path))) !== file.sha256) fail('导出快照内容已变化，未使用新的修改');
-  }
+  }));
 }
 
 async function frozenMedia(source, mediaRoot, signal) {
@@ -260,10 +268,10 @@ async function frozenMedia(source, mediaRoot, signal) {
 }
 
 /** Materialize persistent media once per batch; hard links always point at our copy, never an original. */
-export async function materializeStructureExport(snapshot, { mediaRoot, mediaCache = new Map(), factsCache = new Map(), verifiedSources = new Map(), limiter, concurrency, signal, onProgress, encodeTimeoutMs }) {
+export async function materializeStructureExport(snapshot, { mediaRoot, mediaCache = new Map(), factsCache = new Map(), verifiedSources = new Map(), transcriptCache, sourceHints, sharedCutCacheDir, limiter, concurrency, signal, onProgress, encodeTimeoutMs }) {
   checkAborted(signal);
   await validateSnapshot(snapshot, signal);
-  if (snapshot.version === 2) return materializeSelectedMedia(snapshot, { mediaRoot, mediaCache, factsCache, verifiedSources, limiter, concurrency, validateSnapshot, signal, onProgress, encodeTimeoutMs });
+  if (snapshot.version === 2) return materializeSelectedMedia(snapshot, { mediaRoot, mediaCache, factsCache, verifiedSources, transcriptCache, sourceHints, sharedCutCacheDir, limiter, concurrency, validateSnapshot, signal, onProgress, encodeTimeoutMs });
   const root = resolve(mediaRoot); await fs.mkdir(root, { recursive: true });
   const frozen = [];
   for (const source of snapshot.media) {

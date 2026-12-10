@@ -15,6 +15,10 @@ export class ExportError extends Error {
   }
 }
 
+/** Whether an error is the disk being full, in ffmpeg's words or the system's (a Mac, Linux, Windows). @param {unknown} e */
+export const diskFull = (e) => /** @type {{ code?: unknown }} */ (e)?.code === 'ENOSPC'
+  || /no space left on device|not enough space on the disk|\bENOSPC\b/i.test(e instanceof Error ? e.message : String(e));
+
 /** @param {string} text */
 export const safeName = (text) => {
   /* no dot or space at the end (Windows drops them, and the file is not found under the name it was made with) */

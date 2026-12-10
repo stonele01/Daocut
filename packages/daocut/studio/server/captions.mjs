@@ -222,7 +222,7 @@ export function transcriptOutlasts(lines, seconds) {
  *   untranscribed  the speech heard in the film that has no transcript yet
  * A film.html that cannot be read has no subtitles (its problems are shown elsewhere).
  * @param {string} root
- * @param {{ duration?: (src: string) => Promise<number | undefined> }} [options] the length of a source in seconds
+ * @param {{ duration?: (src: string) => Promise<number | undefined>, includeUntranscribed?: boolean }} [options] the length of a source in seconds
  *   when the clip's trim does not say it (ffprobe by default)
  */
 export async function filmCaptions(root, options = {}) {
@@ -230,7 +230,7 @@ export async function filmCaptions(root, options = {}) {
   const empty = { cues: /** @type {FilmSubtitleCue[]} */ ([]), sourceLanguage: null, languages: /** @type {string[]} */ ([]), untranscribed: /** @type {string[]} */ ([]) };
   const doc = /** @type {import('../../src/film-doc.d.mts').FilmDoc | null} */ (film.doc);
   if (!doc) return empty;
-  const duration = options.duration ?? ((/** @type {string} */ src) => probe(root, src).then((p) => p.duration, () => undefined));
+  const includeUntranscribed = options.includeUntranscribed !== false, duration = options.duration ?? ((/** @type {string} */ src) => probe(root, src).then((p) => p.duration, () => undefined));
   /** @type {Map<string, { lines: SpokenLine[], speaker?: string, alt: AltLines, cut?: boolean } | null>} */
   const known = new Map();
   const transcriptOf = async (/** @type {string} */ src) => {
@@ -258,11 +258,11 @@ export async function filmCaptions(root, options = {}) {
   const untranscribed = new Set();
   for (const clip of await heardClips(root, doc)) {
     const said = await transcriptOf(clip.src);
-    if (!said) { if (await wantsTranscript(root, clip.src)) untranscribed.add(clip.src); continue; }
+    if (!said) { if (includeUntranscribed && await wantsTranscript(root, clip.src)) untranscribed.add(clip.src); continue; }
     /* a transcript that runs on past the end of its file is not this file's any more (it was made again faster, or
        the transcript's times were moved): its lines would drift later and later and the last ones fall off. It is
        still shown, and made again with the rest (the CC button) */
-    if (await transcriptOutlasts(said.lines, await lengthOf(clip.src))) untranscribed.add(clip.src);
+    if (includeUntranscribed && await transcriptOutlasts(said.lines, await lengthOf(clip.src))) untranscribed.add(clip.src);
     const native = clip.time?.length === 2 ? undefined : await lengthOf(clip.src) ?? (said.lines.at(-1)?.endMs ?? 0) / 1000;
     let span;
     try { span = clipSpan(clip, native ?? NaN); } catch { continue; }
@@ -475,7 +475,7 @@ export async function captionRoutes(req, res, root, rest, { translate = async ()
 }
 
 /** For an export: the project's cues and style in one read (the style as the person left it, or the default). @param {string} root */
-export async function subtitlesForExport(root) {
-  const [{ cues }, style] = await Promise.all([filmCaptions(root), readSubtitleStyle(root)]);
+export async function subtitlesForExport(root, options = {}) {
+  const [{ cues }, style] = await Promise.all([filmCaptions(root, { includeUntranscribed: false, ...options }), readSubtitleStyle(root)]);
   return { cues, style: style ?? parseFilmSubtitleStyle(null) };
 }

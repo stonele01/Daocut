@@ -8,7 +8,8 @@ import { exportDirectory, exportBaseName } from './exports.mjs';
 import { captureCombinedExport, materializeCombinedExport } from './structure-export-combined.mjs';
 import { createLimiter } from './structure-export-media.mjs';
 import { recordPlanExports } from './structure-export-history.mjs';
-import { batchHash as hash, completionReceipts, draftsFolderOf, pending, readBatchJson as readJson, storageFolderOf, terminal, totals, validBatchId as validId, view, within } from './structure-batch-receipts.mjs';
+import { applyBatchJobState, batchHash as hash, completionReceipts, draftsFolderOf, pending, readBatchJson as readJson, reconcileBatchItem, storageFolderOf, terminal, totals, validBatchId as validId, validLoadedBatch, view, within } from './structure-batch-receipts.mjs';
+import { pruneNleCutCache } from './exports/cut-cache.mjs';
 import { isValidPackagingOption } from './packaging/index.mjs';
 
 const pause = ms => new Promise(done => setTimeout(done, ms));
@@ -89,32 +90,9 @@ export function createStructureBatchExports({
     try { await next; } finally { if (writes.get(key) === next) writes.delete(key); }
   }
 
-  function reconcile(project, batch, item, receipts) {
-    const job = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
-    if (job?.status === 'done') {
-      Object.assign(item, { status: 'done', progress: 1, outputs: [...(job.outputs ?? [])], retryable: false }); delete item.error;
-      return;
-    }
-    if (job && ['waiting', 'running'].includes(job.status)) {
-      item.status = 'interrupted'; item.error = '原任务仍在导出，正在等待已有结果；未重复加入队列'; item.retryable = true;
-      return;
-    }
-    if (receipts) {
-      const matches = receipts.filter(record => record.receipt.itemId === item.id);
-      if (matches.length === 1 && matches[0].valid && matches[0].receipt.revision === item.revision) {
-        Object.assign(item, { status: 'done', progress: 1, outputs: matches[0].outputs, retryable: false }); delete item.error;
-        return;
-      }
-      if (matches.length || (item.attempted === true || (item.attempted === undefined && item.jobId)) && !['failed', 'cancelled'].includes(job?.status)) {
-        item.status = 'interrupted'; item.error = '上次导出结果尚不能确认，请核对本批导出目录；未自动重复导出'; item.retryable = false;
-        return;
-      }
-    }
-    if (job && ['failed', 'cancelled'].includes(job.status)) item.attempted = false;
-    if (pending(item.status) || item.status === 'interrupted') {
-      item.status = 'interrupted'; item.error = item.snapshot ? '上次导出已中断，可继续使用已固定版本' : '上次尚未完成版本保存，请重新勾选导出';
-      item.retryable = Boolean(item.snapshot);
-    }
+  function reconcile(project, item, receipts) {
+    const job = item.jobId && exports.list(project.id).find(j => j.id === item.jobId);
+    reconcileBatchItem(item, job, receipts);
   }
 
   async function load(project, id) {
@@ -124,14 +102,7 @@ export function createStructureBatchExports({
     if (!batch) {
       batch = await readJson(pathOf(project, id));
       if (!batch) return null;
-      if (batch.version !== 1 || batch.id !== id || batch.projectId !== project.id || !Array.isArray(batch.items)
-        || !['folder', 'jianying'].includes(batch.destination ?? 'folder')
-        || !['separate', 'combined'].includes(batch.mode ?? 'separate')
-        || typeof batch.outputBase !== 'string' || batch.folder !== storageFolderOf(batch.outputBase, id, batch.destination)
-        || (batch.destination === 'jianying' ? batch.draftsFolder !== batch.outputBase : batch.draftsFolder && batch.draftsFolder !== batch.folder)
-        || batch.items.some(item => typeof item.id !== 'string' || !/^\d+$/.test(item.id) || (item.snapshot && resolve(item.snapshot.root) !== resolve(batch.folder, '_snapshots', item.id)))) {
-        throw new HttpError(409, '批量导出记录身份不匹配，未恢复导出');
-      }
+      if (!validLoadedBatch(batch, id, project.id)) throw new HttpError(409, '批量导出记录身份不匹配，未恢复导出');
       cached.set(key, batch);
     }
     if (!active.has(key) && !creating.has(key)) {
@@ -145,7 +116,7 @@ export function createStructureBatchExports({
             const job = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
             if (job?.status !== 'done') continue;
           }
-          reconcile(project, batch, item, receipts);
+          reconcile(project, item, receipts);
         }
         let recorded = false;
         for (const item of batch.items) {
@@ -172,7 +143,7 @@ export function createStructureBatchExports({
     for (const item of batch.items.filter(item => pending(item.status))) {
       const job = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
       if (job?.status === 'done') {
-        reconcile(project, batch, item);
+        reconcile(project, item);
         await recordItemExport(project, batch, item);
         continue;
       }
@@ -185,78 +156,84 @@ export function createStructureBatchExports({
   }
 
   async function run(project, batch, signal) {
-    const mediaCache = new Map();
-    const factsCache = new Map();
-    const verifiedSources = new Map();
+    const mediaCache = new Map(), factsCache = new Map(), verifiedSources = new Map();
+    const transcriptCache = new Map(), sourceHints = new Map(), prepPromises = new Map();
+    const sharedCutCacheDir = join(project.path, '.film/cache/nle-cuts');
+    await pruneNleCutCache(sharedCutCacheDir).catch(() => {});
     const limiter = createLimiter();
-    for (const item of batch.items) {
-      if (closed || batch.cancelRequested || signal?.aborted) { await interrupt(project, batch); return; }
-      if (item.status !== 'waiting' || !item.snapshot) continue;
-      item.status = 'running'; item.progress = 0; delete item.error;
-      await persist(project, batch);
-      try {
-        if (batch.destination === 'jianying') await existingDraftsFolder(batch.draftsFolder);
-        const options = {
-          mediaRoot: join(batch.folder, '_media'),
-          mediaCache,
-          factsCache,
-          verifiedSources,
-          limiter,
-          signal,
-          onProgress: ratio => {
-            if (item.status !== 'running' || batch.cancelRequested || signal?.aborted) return;
-            const scaled = Math.max(0, Math.min(0.85, Math.round(Math.max(0, Math.min(1, Number(ratio) || 0)) * 85) / 100));
-            if (scaled > item.progress) item.progress = scaled;
-          },
-        };
-        const prepared = item.snapshot.kind === 'combined'
-          ? await materializeCombinedExport(item.snapshot, { ...options, materialize })
-          : await materialize(item.snapshot, options);
+    const waitingItems = batch.items.filter(item => item.status === 'waiting' && item.snapshot);
+    const startPrep = item => {
+      if (prepPromises.has(item.id)) return prepPromises.get(item.id);
+      const options = {
+        mediaRoot: join(batch.folder, '_media'), mediaCache, factsCache, verifiedSources,
+        transcriptCache, sourceHints, sharedCutCacheDir, limiter, signal,
+        onProgress: ratio => {
+          if (item.status !== 'running' || batch.cancelRequested || signal?.aborted) return;
+          const scaled = Math.max(0, Math.min(0.85, Math.round(Math.max(0, Math.min(1, Number(ratio) || 0)) * 85) / 100));
+          if (scaled > item.progress) item.progress = scaled;
+        },
+      };
+      const p = (item.snapshot.kind === 'combined'
+        ? materializeCombinedExport(item.snapshot, { ...options, materialize })
+        : materialize(item.snapshot, options))
+        .then(prepared => ({ ok: true, prepared }), error => ({ ok: false, error }));
+      prepPromises.set(item.id, p);
+      return p;
+    };
+    try {
+      for (let i = 0; i < waitingItems.length; i++) {
+        const item = waitingItems[i];
         if (closed || batch.cancelRequested || signal?.aborted) { await interrupt(project, batch); return; }
-        item.progress = Math.max(item.progress, 0.85);
-        // Persist intent before dispatch: after a crash, a missing job/receipt is
-        // an unknown result, not evidence that submitting again is harmless.
-        item.attempted = true; await persist(project, batch);
-        const exportName = item.exportName ?? `${project.name} ${item.label}`;
-        const job = exports.startSnapshot({ id: project.id, name: exportName, path: prepared?.exportRoot ?? item.snapshot.root },
-          { kind: 'nle', format: 'jianying', media: 'link', ...(item.exportName ? { name: exportName } : {}), subtitles: true, fps: item.snapshot.fps ?? 30, folder: draftsFolderOf(batch),
-            ...(batch.packaging ? { packaging: batch.packaging } : {}),
-            ...(prepared?.cues ? { cues: prepared.cues } : {}), receipt: { batchId: batch.id, itemId: item.id, revision: item.revision } });
-        item.jobId = job.id;
-        await persist(project, batch);
-        for (;;) {
-          if (closed || batch.cancelRequested || signal?.aborted) {
-            exports.cancel(job.id);
+        item.status = 'running'; item.progress = 0; delete item.error;
+        try {
+          if (batch.destination === 'jianying') await existingDraftsFolder(batch.draftsFolder);
+          for (let j = i; j < Math.min(waitingItems.length, i + 4); j++) startPrep(waitingItems[j]);
+          const prep = await startPrep(item);
+          if (!prep.ok) throw prep.error;
+          const prepared = prep.prepared;
+          if (closed || batch.cancelRequested || signal?.aborted) { await interrupt(project, batch); return; }
+          item.progress = Math.max(item.progress, 0.85);
+          // Persist intent before dispatch: after a crash, a missing job/receipt is
+          // an unknown result, not evidence that submitting again is harmless.
+          item.attempted = true; await persist(project, batch);
+          const exportName = item.exportName ?? `${project.name} ${item.label}`;
+          const job = exports.startSnapshot({ id: project.id, name: exportName, path: prepared?.exportRoot ?? item.snapshot.root },
+            { kind: 'nle', format: 'jianying', media: 'link', ...(item.exportName ? { name: exportName } : {}), subtitles: true, fps: item.snapshot.fps ?? 30, folder: draftsFolderOf(batch),
+              ...(batch.packaging ? { packaging: batch.packaging } : {}),
+              ...(prepared?.factsByAsset ? { facts: prepared.factsByAsset } : {}),
+              ...(prepared?.cues ? { cues: prepared.cues } : {}), receipt: { batchId: batch.id, itemId: item.id, revision: item.revision } });
+          item.jobId = job.id;
+          if (typeof exports.waitFor === 'function') {
+            const terminalJob = await exports.waitFor(job.id, signal, current => { applyBatchJobState(item, current); });
+            if (closed || batch.cancelRequested || signal?.aborted) { exports.cancel(job.id); await interrupt(project, batch); return; }
+            const state = applyBatchJobState(item, terminalJob ?? exports.list(project.id).find(value => value.id === job.id));
+            if (state === 'done') await recordItemExport(project, batch, item);
+          } else {
+            await persist(project, batch);
+            for (;;) {
+              if (closed || batch.cancelRequested || signal?.aborted) { exports.cancel(job.id); await interrupt(project, batch); return; }
+              const state = applyBatchJobState(item, exports.list(project.id).find(value => value.id === job.id));
+              if (state === 'done') { await recordItemExport(project, batch, item); break; }
+              if (state === 'cancelled') break;
+              if (state === 'statusChanged') await persist(project, batch);
+              await pause(pollMs);
+            }
+          }
+        } catch (error) {
+          if (closed || batch.cancelRequested || signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
             await interrupt(project, batch); return;
           }
-          const current = exports.list(project.id).find(value => value.id === job.id);
-          if (!current) throw new Error('导出任务已中断，已固定版本仍然保留');
-          if (current.status === 'done') { item.status = 'done'; item.progress = 1; item.outputs = [...(current.outputs ?? [])]; item.retryable = false; await recordItemExport(project, batch, item); break; }
-          if (current.status === 'failed') throw new Error(current.error || '剪映草稿导出失败');
-          if (current.status === 'cancelled') { item.status = 'cancelled'; item.error = '已取消'; item.retryable = false; break; }
-          const rawProgress = Math.max(0, Math.min(1, current.progress || 0));
-          const progress = Math.min(0.99, Math.round((0.85 + 0.15 * rawProgress) * 100) / 100);
-          if (Math.abs(progress - item.progress) >= 0.02 || item.status !== current.status) {
-            const statusChanged = item.status !== current.status;
-            item.status = current.status === 'waiting' ? 'waiting' : 'running'; item.progress = Math.max(item.progress, progress);
-            // The UI reads live progress from memory. Persist lifecycle changes, not a full 256-item ledger per frame.
-            if (statusChanged) await persist(project, batch);
-          }
-          await pause(pollMs);
+          item.status = 'failed'; item.error = error instanceof Error ? error.message : String(error); item.outputs = [];
+          item.retryable = Boolean(item.snapshot);
+          const job = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
+          if (job && ['failed', 'cancelled'].includes(job.status)) item.attempted = false;
         }
-      } catch (error) {
-        if (closed || batch.cancelRequested || signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
-          await interrupt(project, batch);
-          return;
-        }
-        item.status = 'failed'; item.error = error instanceof Error ? error.message : String(error); item.outputs = [];
-        item.retryable = Boolean(item.snapshot);
-        const job = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
-        if (job && ['failed', 'cancelled'].includes(job.status)) item.attempted = false;
+        await persist(project, batch);
       }
       await persist(project, batch);
+    } finally {
+      await Promise.allSettled(prepPromises.values());
     }
-    await persist(project, batch);
   }
 
   function schedule(project, batch) {
@@ -343,8 +320,8 @@ export function createStructureBatchExports({
           if (resolve(snapshot.root) !== resolve(folder, '_snapshots', item.id) || !snapshot.revision) throw new Error('导出快照身份无效');
           Object.assign(item, { snapshot, revision: snapshot.revision, origin: snapshot.origin, sourceProjectId: snapshot.sourceProjectId, status: 'waiting', retryable: true });
         } catch (error) { item.status = 'failed'; item.error = error instanceof Error ? error.message : String(error); item.retryable = false; }
-        await persist(project, batch);
       }
+      await persist(project, batch);
       if (closed || batch.cancelRequested) await interrupt(project, batch);
       else schedule(project, batch);
       return view(batch);
@@ -360,7 +337,7 @@ export function createStructureBatchExports({
     if (!batch) throw new HttpError(404, '找不到这次批量导出');
     if (active.has(keyOf(project, id)) || creating.has(keyOf(project, id)) || batch.cancelRequested) return view(batch);
     const receipts = await completionReceipts(batch);
-    for (const item of batch.items.filter(item => ['failed', 'interrupted'].includes(item.status) && item.snapshot)) reconcile(project, batch, item, receipts);
+    for (const item of batch.items.filter(item => ['failed', 'interrupted'].includes(item.status) && item.snapshot)) reconcile(project, item, receipts);
     const items = [];
     for (const item of batch.items.filter(item => ['failed', 'interrupted'].includes(item.status) && item.retryable && item.snapshot)) {
       const previousJob = item.jobId && exports.list(project.id).find(job => job.id === item.jobId);
