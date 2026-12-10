@@ -297,8 +297,9 @@ export async function createCompanyService(options = {}) {
         const actor = await session(req);
         return json(res, 200, companyData.usageSummary(actor.user, requestUrl.searchParams));
       }
-      if (pathname.startsWith('/updates/') && ['GET', 'HEAD'].includes(method)) {
-        let requested; try { requested = decodeURIComponent(pathname.slice(9)); } catch { fail(400, 'INVALID_PATH', '文件名不正确'); }
+      // Legacy 0.2.107 builds were packaged with `/win/x64` instead of `/updates/win/x64`; serve the same validated Windows feed folder.
+      if ((pathname.startsWith('/updates/') || pathname.startsWith('/win/x64/')) && ['GET', 'HEAD'].includes(method)) {
+        let requested; try { requested = decodeURIComponent(pathname.startsWith('/updates/') ? pathname.slice(9) : pathname.slice(1)); } catch { fail(400, 'INVALID_PATH', '文件名不正确'); }
         const windowsFeed = requested.startsWith('win/x64/');
         const filename = windowsFeed ? requested.slice('win/x64/'.length) : requested;
         if (!filename || path.basename(filename) !== filename || /[\\/\x00-\x1f:]/.test(filename) || !/\.(exe|zip|blockmap|ya?ml|json)$/i.test(filename)) fail(404, 'NOT_FOUND', '文件不存在');

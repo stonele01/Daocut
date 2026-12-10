@@ -112,6 +112,28 @@ test('request boundaries, published update ranges, and static management page', 
   assert.equal((await request('/updates/..%5cserver-key.pem')).status, 404);
   assert.equal((await request('/updates/auth-secret')).status, 404);
   assert.equal((await request('/updates/')).status, 404);
+  const winDir = path.join(dataDir, 'updates', 'win', 'x64');
+  await mkdir(winDir, { recursive: true });
+  await writeFile(path.join(winDir, 'latest.yml'), 'version: 0.2.109\n');
+  await writeFile(path.join(winDir, 'Daocut-Win.exe'), Buffer.from('0123456789'));
+  const canonFeed = await request('/updates/win/x64/latest.yml');
+  const legacyFeed = await request('/win/x64/latest.yml');
+  assert.equal(canonFeed.status, 200);
+  assert.equal(legacyFeed.status, 200);
+  assert.equal(legacyFeed.data, canonFeed.data);
+  const legacyGet = await request('/win/x64/Daocut-Win.exe');
+  assert.equal(legacyGet.status, 200);
+  assert.equal(legacyGet.data, '0123456789');
+  const legacyHead = await request('/win/x64/Daocut-Win.exe', { method: 'HEAD' });
+  assert.equal(legacyHead.status, 200);
+  assert.equal(legacyHead.response.headers.get('content-length'), '10');
+  const legacyRange = await request('/win/x64/Daocut-Win.exe', { headers: { range: 'bytes=2-5' } });
+  assert.equal(legacyRange.status, 206);
+  assert.equal(legacyRange.data, '2345');
+  assert.equal((await request('/win/x64/%2e%2e%2fserver-key.pem')).status, 404);
+  assert.equal((await request('/win/x64/..%5cserver-key.pem')).status, 404);
+  assert.equal((await request('/win/x64/auth-secret')).status, 404);
+  assert.equal((await request('/win/x64/')).status, 404);
 });
 
 test('TLS profile trusts only its certificate and includes localhost plus selected IP', async (t) => {
