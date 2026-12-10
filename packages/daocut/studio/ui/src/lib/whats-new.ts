@@ -18,6 +18,34 @@ export interface ReleaseNotes { version: string; date: string; notes: Record<Lan
 
 export const RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.109', date: '2026-12-09', notes: {
+      en: [
+        { kind: 'improved', text: 'Added a direct FFmpeg fast-path for plain video exports, cutting 1080p MP4 export times dramatically while preserving BT.709 color tags and exact A/V sync.' },
+        { kind: 'improved', text: 'Accelerated Jianying batch exports with lookahead media pipelining, zero-poll completion wakeup, cached VTT parsing, and shared cut-cache reuse across batches and manual exports.' },
+        { kind: 'improved', text: 'Eliminated redundant media probing, unnecessary worker pool startups, and faststart rewrites during Jianying/NLE exports while keeping zero-gap timelines intact.' },
+      ],
+      'zh-CN': [
+        { kind: 'improved', text: '新增纯视频导出 FFmpeg 单趟直出快路径，大幅缩短 MP4 成片导出耗时，同时严格保持 BT.709 色彩标签与多段音画精确同步。' },
+        { kind: 'improved', text: '大幅提速剪映批量与单条导出：上线前瞻预准备流水线、零轮询完成唤醒、大字幕解析复用，并实现批量与手动剪映共用持久化切片缓存。' },
+        { kind: 'improved', text: '消除导出链路中重复的媒体探查、空跑渲染进程与冗余文件重写，同时完整保留剪映主轨零间隔与安全校验。' },
+      ],
+      ja: [
+        { kind: 'improved', text: 'プレーン動画書き出しに FFmpeg 直接パイプラインを追加し、BT.709 色情報と音画同期を保ったまま MP4 書き出しを大幅に高速化しました。' },
+        { kind: 'improved', text: '先読み並列準備、ポーリング不要の完了通知、字幕解析キャッシュ、バッチと手動書き出し間でのカットキャッシュ共有により 剪映 一括書き出しを高速化しました。' },
+        { kind: 'improved', text: '剪映/NLE 書き出し時の重複メディア調査や不要なプロセス起動・再書き込みを削減しつつ、メイン軌道ゼロギャップを維持しました。' },
+      ],
+      ko: [
+        { kind: 'improved', text: '일반 동영상 내보내기에 FFmpeg 직통 고속 경로를 추가해 BT.709 색상 태그와 오디오·비디오 동기화를 유지하면서 MP4 내보내기 속도를 크게 높였습니다.' },
+        { kind: 'improved', text: '사전 병렬 준비 파이프라인, 무폴링 완료 알림, 자막 파싱 캐시 및 배치·수동 내보내기 간 컷 캐시 공유로 剪映 일괄 내보내기를 가속했습니다.' },
+        { kind: 'improved', text: '剪映/NLE 내보내기 중 중복 미디어 프로브, 불필요한 워커 프로세스 실행 및 파일 재작성을 제거하고 메인 트랙 무간격 규칙을 그대로 유지했습니다.' },
+      ],
+      es: [
+        { kind: 'improved', text: 'Se añadió una vía rápida directa con FFmpeg para exportaciones de vídeo simple, reduciendo drásticamente el tiempo de MP4 manteniendo el color BT.709 y la sincronización A/V.' },
+        { kind: 'improved', text: 'Se aceleró la exportación por lotes a Jianying con preparación anticipada en paralelo, aviso sin sondeo, caché de subtítulos y reutilización de cortes entre lotes y exportaciones manuales.' },
+        { kind: 'improved', text: 'Se eliminaron sondeos repetidos, arranques innecesarios de procesos de renderizado y reescrituras redundantes, manteniendo intacta la pista principal sin huecos.' },
+      ],
+    } },
+  {
     version: '0.2.108', date: '2026-12-09', notes: {
       en: [
         { kind: 'improved', text: 'Sped up Step 01 product discovery using compact [index] transcript lines, 120 KB windows, and streamlined prompt rules while keeping legacy 24 KB cache reuse intact.' },
@@ -1116,52 +1144,6 @@ export const RELEASES: readonly ReleaseNotes[] = [
       ],
       es: [
         { kind: 'fixed', text: 'Se corrigió el fallo de inicio de sesión de empleados con un certificado válido de la empresa en la aplicación de escritorio, manteniendo activa la verificación del certificado.' },
-      ],
-    },
-  },
-  {
-    version: '0.2.6',
-    date: '2026-10-23',
-    notes: {
-      en: [
-        { kind: 'new', text: 'Company editions can import a connection profile and sign in with an employee account.' },
-        { kind: 'new', text: 'Send feedback from Settings and follow your own reports, their status and administrator replies.' },
-        { kind: 'improved', text: 'Model API keys are configured by each person on their computer; projects stay on that computer.' },
-        { kind: 'new', text: 'Company deployments can configure an HTTPS update source on the local network and show update status in About.' },
-        { kind: 'improved', text: 'A brief, simple opening animation respects the system setting for reduced motion.' },
-        { kind: 'improved', text: 'Advanced settings group playback performance information, AI change history and troubleshooting logs under clearer names.' },
-      ],
-      'zh-CN': [
-        { kind: 'new', text: '公司版支持导入连接配置并登录员工账号。' },
-        { kind: 'new', text: '可以在设置里提交问题反馈，查看自己的反馈、处理状态和管理员回复。' },
-        { kind: 'improved', text: '模型 API Key 由每个人在本机配置，项目继续保存在本机。' },
-        { kind: 'new', text: '公司部署可配置内网 HTTPS 更新源，并在“关于”中查看更新状态。' },
-        { kind: 'improved', text: '新增简约、短暂的开场动画，遵循系统减少动态效果的设置。' },
-        { kind: 'improved', text: '高级设置集中显示播放性能信息、AI 修改记录和故障排查日志，名称和说明更清楚。' },
-      ],
-      ja: [
-        { kind: 'new', text: '会社向け版で接続設定を読み込み、社員アカウントでログインできます。' },
-        { kind: 'new', text: '設定からフィードバックを送り、自分の報告、対応状況、管理者の返信を確認できます。' },
-        { kind: 'improved', text: 'モデルの API キーは各自のパソコンで設定し、プロジェクトもそのパソコンに保存します。' },
-        { kind: 'new', text: '会社での導入時に社内ネットワークの HTTPS 更新元を設定でき、「このアプリについて」で更新状況を確認できます。' },
-        { kind: 'improved', text: '短くシンプルな起動アニメーションを追加しました。動きを減らすシステム設定に従います。' },
-        { kind: 'improved', text: '詳細設定に再生パフォーマンス情報、AI の変更履歴、トラブル調査ログをまとめ、名称と説明をわかりやすくしました。' },
-      ],
-      ko: [
-        { kind: 'new', text: '회사 버전에서 연결 설정을 가져오고 직원 계정으로 로그인할 수 있습니다.' },
-        { kind: 'new', text: '설정에서 피드백을 보내고 내 보고 내용, 처리 상태와 관리자 답변을 확인할 수 있습니다.' },
-        { kind: 'improved', text: '모델 API 키는 각자 컴퓨터에서 설정하며 프로젝트도 해당 컴퓨터에 저장됩니다.' },
-        { kind: 'new', text: '회사 배포 시 사내 네트워크의 HTTPS 업데이트 소스를 설정하고 정보 화면에서 업데이트 상태를 확인할 수 있습니다.' },
-        { kind: 'improved', text: '짧고 간결한 시작 애니메이션을 추가했습니다. 시스템의 동작 줄이기 설정을 따릅니다.' },
-        { kind: 'improved', text: '고급 설정에 재생 성능 정보, AI 변경 기록과 문제 해결 로그를 모으고 이름과 설명을 명확히 했습니다.' },
-      ],
-      es: [
-        { kind: 'new', text: 'La edición de empresa permite importar la configuración de conexión e iniciar sesión con una cuenta de empleado.' },
-        { kind: 'new', text: 'Envía comentarios desde Ajustes y consulta tus propios informes, su estado y las respuestas del administrador.' },
-        { kind: 'improved', text: 'Cada persona configura sus claves API de modelos en su equipo; los proyectos permanecen en ese equipo.' },
-        { kind: 'new', text: 'Las instalaciones de empresa pueden configurar una fuente de actualizaciones HTTPS en la red local y mostrar su estado en Acerca de.' },
-        { kind: 'improved', text: 'Una animación de inicio breve y sencilla respeta la preferencia del sistema de reducir el movimiento.' },
-        { kind: 'improved', text: 'Los ajustes avanzados reúnen la información de rendimiento de reproducción, el historial de cambios de IA y los registros de diagnóstico con nombres más claros.' },
       ],
     },
   },

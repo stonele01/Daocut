@@ -2,6 +2,52 @@ import type { ReleaseNotes } from './whats-new.ts';
 
 export const LEGACY_RELEASES: readonly ReleaseNotes[] = [
   {
+    version: '0.2.6',
+    date: '2026-10-23',
+    notes: {
+      en: [
+        { kind: 'new', text: 'Company editions can import a connection profile and sign in with an employee account.' },
+        { kind: 'new', text: 'Send feedback from Settings and follow your own reports, their status and administrator replies.' },
+        { kind: 'improved', text: 'Model API keys are configured by each person on their computer; projects stay on that computer.' },
+        { kind: 'new', text: 'Company deployments can configure an HTTPS update source on the local network and show update status in About.' },
+        { kind: 'improved', text: 'A brief, simple opening animation respects the system setting for reduced motion.' },
+        { kind: 'improved', text: 'Advanced settings group playback performance information, AI change history and troubleshooting logs under clearer names.' },
+      ],
+      'zh-CN': [
+        { kind: 'new', text: '公司版支持导入连接配置并登录员工账号。' },
+        { kind: 'new', text: '可以在设置里提交问题反馈，查看自己的反馈、处理状态和管理员回复。' },
+        { kind: 'improved', text: '模型 API Key 由每个人在本机配置，项目继续保存在本机。' },
+        { kind: 'new', text: '公司部署可配置内网 HTTPS 更新源，并在“关于”中查看更新状态。' },
+        { kind: 'improved', text: '新增简约、短暂的开场动画，遵循系统减少动态效果的设置。' },
+        { kind: 'improved', text: '高级设置集中显示播放性能信息、AI 修改记录和故障排查日志，名称和说明更清楚。' },
+      ],
+      ja: [
+        { kind: 'new', text: '会社向け版で接続設定を読み込み、社員アカウントでログインできます。' },
+        { kind: 'new', text: '設定からフィードバックを送り、自分の報告、対応状況、管理者の返信を確認できます。' },
+        { kind: 'improved', text: 'モデルの API キーは各自のパソコンで設定し、プロジェクトもそのパソコンに保存します。' },
+        { kind: 'new', text: '会社での導入時に社内ネットワークの HTTPS 更新元を設定でき、「このアプリについて」で更新状況を確認できます。' },
+        { kind: 'improved', text: '短くシンプルな起動アニメーションを追加しました。動きを減らすシステム設定に従います。' },
+        { kind: 'improved', text: '詳細設定に再生パフォーマンス情報、AI の変更履歴、トラブル調査ログをまとめ、名称と説明をわかりやすくしました。' },
+      ],
+      ko: [
+        { kind: 'new', text: '회사 버전에서 연결 설정을 가져오고 직원 계정으로 로그인할 수 있습니다.' },
+        { kind: 'new', text: '설정에서 피드백을 보내고 내 보고 내용, 처리 상태와 관리자 답변을 확인할 수 있습니다.' },
+        { kind: 'improved', text: '모델 API 키는 각자 컴퓨터에서 설정하며 프로젝트도 해당 컴퓨터에 저장됩니다.' },
+        { kind: 'new', text: '회사 배포 시 사내 네트워크의 HTTPS 업데이트 소스를 설정하고 정보 화면에서 업데이트 상태를 확인할 수 있습니다.' },
+        { kind: 'improved', text: '짧고 간결한 시작 애니메이션을 추가했습니다. 시스템의 동작 줄이기 설정을 따릅니다.' },
+        { kind: 'improved', text: '고급 설정에 재생 성능 정보, AI 변경 기록과 문제 해결 로그를 모으고 이름과 설명을 명확히 했습니다.' },
+      ],
+      es: [
+        { kind: 'new', text: 'La edición de empresa permite importar la configuración de conexión e iniciar sesión con una cuenta de empleado.' },
+        { kind: 'new', text: 'Envía comentarios desde Ajustes y consulta tus propios informes, su estado y las respuestas del administrador.' },
+        { kind: 'improved', text: 'Cada persona configura sus claves API de modelos en su equipo; los proyectos permanecen en ese equipo.' },
+        { kind: 'new', text: 'Las instalaciones de empresa pueden configurar una fuente de actualizaciones HTTPS en la red local y mostrar su estado en Acerca de.' },
+        { kind: 'improved', text: 'Una animación de inicio breve y sencilla respeta la preferencia del sistema de reducir el movimiento.' },
+        { kind: 'improved', text: 'Los ajustes avanzados reúnen la información de rendimiento de reproducción, el historial de cambios de IA y los registros de diagnóstico con nombres más claros.' },
+      ],
+    },
+  },
+  {
     version: '0.2.5',
     date: '2026-10-21',
     notes: {
