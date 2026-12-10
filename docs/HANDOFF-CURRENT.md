@@ -2,23 +2,33 @@
 
 ## 当前状态（每阶段覆盖重写）
 
-- **线上已发布版本**：`0.2.108`（2026-12-09 推送公司局域网更新通道，对应 Git 提交 `2efd837` 与标签 `v0.2.108`）。
+- **线上已发布版本**：`0.2.109`（2026-12-10 推送公司局域网更新通道，对应 Git 提交 `877dbb6` 内核提速 + `00869b4` 发版，标签 `v0.2.109`）。
 - **NAS 共享缓存状态**：
   - `11.29` 场次（2026-12-09 修订 `6899d8fc1f481a65cafdc1c41fac29128c537513de16293bb7ab9e3d274579c4`）：`58` 品 / `72` 区间 / `807` 条方案（`p-47 积雪草的淡纹舒缓精华液` 重跑升级 `v14` `11` 条，其余 `57` 品零 API 保留原 `v12` `796` 条）/ `2,353` 候选；空白隔离 `0.2.108` 客户端实测 `requestCount: 0`、`warnings: []`。
   - `12.1` 场次（2026-12-07 零 API 修订）：`47` 品 / `61` 区间 / `900` 条方案 / `2,188` 候选（含 `p-32 精品羽绒服` 白板实拍 `¥299` 解锁 `81` 条），空白隔离端实测 `requestCount: 0`、`warnings: []`。
   - `12.3` 场次（2026-12-06 修订 `r5`）：`30` 品 / `40` 区间 / `338` 条方案 / `1,553` 候选（已零 API 回补 `排骨版羽绒服 第2段` 9 条 `¥199` 与 `老爹鞋` 8 条 `¥128`，出片商品 `20 -> 22`），空白隔离端与剪映导出主轨 `allGapsZero: true` 验通。
-- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。已提交并推送至 `origin`（含标签 `v0.2.108`）：导出弹窗精简（`51c11b2`、`405d2f3`）与 **`0.2.108` 发版提交 `2efd837`（[`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts) `1516L -> 1207L` CRLF + [`whats-new-legacy.ts`](../packages/daocut/studio/ui/src/lib/whats-new-legacy.ts) `348L`）**。
+- **Git 与工作区状态**：当前位于主工作树 `D:\CodexWork\Daocut\.feat-0291`（分支 `feat/whole-live-pipeline-0.2.91`）。已提交并推送至 `origin`（含标签 `v0.2.109`）：**导出视频与剪映/NLE 批量内核极限提速（`877dbb6`）** 与 **`0.2.109` 发版提交 `00869b4`（[`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts) `1207L -> 1189L` CRLF + [`whats-new-legacy.ts`](../packages/daocut/studio/ui/src/lib/whats-new-legacy.ts) `394L`）**。
 - **架构门禁与测试状态**：
-  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单；[`ExportCenter.tsx`](../packages/daocut/studio/ui/src/components/export/ExportCenter.tsx) 收紧至 `1120` 行，[`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts) 收紧至 `1207` 行）。
-  - `0.2.108` 发版前全仓实测：`whats-new.test.ts` **5/5**、`npx pnpm@9.15.9 typecheck`（3/3）、`npx pnpm@9.15.9 build`、`npx pnpm@9.15.9 audit:public --no-secrets`（1332 文件 0 告警）、`check-arch --strict`（0 违规）、`npx pnpm@9.15.9 test:fast` **365 文件（99.4s，packages/daocut 1991 pass / 0 fail）**，独立只读审查 **NO BLOCKING FINDINGS**。
-  - `0.2.108` 安装包构建与局域网验签：`out-1796833484301`（`ASAR integrity: verified`，解包 `0.2.108` 与 `03-compose-structure-v14.txt`）；`https://192.168.10.32:4715/updates/win/x64` 三文件 HTTPS `200` 且 SHA-512 逐字节一致。
+  - 架构门禁 `node scripts/check-arch.mjs --strict` 全绿（0 违规、0 冗余白名单、`largeFiles: 114`；[`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts) 收紧至 `1189` 行）。
+  - 提速与发版全仓实测：`877dbb6` 上 10 套结构/批量服务端回归 `73/73` 与 4 套导出 UI 浏览器回归 `4/4` 通过；`0.2.109` 发版门禁全过：`whats-new.test.ts` **5/5**、`npx pnpm@9.15.9 typecheck`（3/3）、`npx pnpm@9.15.9 build`、`npx pnpm@9.15.9 audit:public --no-secrets`（1337 文件 0 告警）、`check-arch --strict`（0 违规）、`npx pnpm@9.15.9 test:fast` **365 文件（89.0s，packages/daocut 1991 pass / 0 fail）**，独立只读审查 **NO BLOCKING FINDINGS**。
+  - 导出实测提速基线（`.tmp/export-perf-bench/` 1080×1920 30fps + 1.3x）：导出视频直通 FFmpeg `22,548 ms -> 2,534 ms`（**8.90x**）；12 条分别导出冷启 `22,327 ms -> 9,710 ms`（**2.30x**）；6 条重叠方案热批 `11,293 ms -> 2,303 ms`（**4.90x**，`encodes=0`）；12 条合集冷/热 `11,804 ms -> 8,987 ms / 4,244 ms`（**1.31x / 2.78x**）；单条剪映冷/热 `4,033 -> 3,316 ms` / `2,108 -> 1,786 ms`（**1.22x / 1.18x**）。
+  - `0.2.109` 安装包构建与局域网验签：`out-1796867281292`（`ASAR integrity: verified`，解包 `0.2.109` 含新内核 3 模块）；`https://192.168.10.32:4715/updates/win/x64` 三文件 HTTPS `200` 且 SHA-512 逐字节一致。
 - **审计与未验证项**：
   1. [`scripts/audit-public.mjs`](../scripts/audit-public.mjs) 默认不查中文（`--no-secrets` 0 告警）；
-  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.108` 不兼容，待拍板放宽或升级**。
+  2. [`scripts/daily-live/`](../scripts/daily-live/README.md) 仅通过 8/8 合成单测，本机 PATH 尚无 `yt-dlp`，真实回放页、NAS、正式 Studio 会话与 Windows 定时触发待接实机验证；**且 [`studio.mjs`](../scripts/daily-live/studio.mjs#L19) 硬编码要求 Studio 版本等于 `0.2.102`，与当前 `0.2.109` 不兼容，待拍板放宽或升级**。
 - **下一步路线**：
-  - 新开专项对话推进剪映批量导出内核提速（目标版本 `0.2.109`）。
+  - 员工端验证 `0.2.109` 局域网自动更新、导出视频与批量剪映导出实操表现；按需安排 `daily-live` 版本校验拍板与线上环境验证。
 
 ## 最近阶段记录
+
+### 2026-12-10 `0.2.109` 导出视频与剪映/NLE 批量内核提速及局域网发布
+
+- **内核提速改造（`877dbb6`，`perf(export): accelerate video and Jianying batch/NLE export kernel`）**：
+  - 拆分新增 [`cut-cache.mjs`](../packages/daocut/studio/server/exports/cut-cache.mjs)（`218L`，共享 `nle-cut-v1` 切片缓存 + `activeNleCutKeys` 并发去重）、[`media-cut-helpers.mjs`](../packages/daocut/studio/server/exports/media-cut-helpers.mjs)（`266L`，`isLateVideoStartOnly` VFR→CFR 快速路径与字幕缓存复用）与 [`direct-video-export.mjs`](../packages/daocut/studio/server/exports/direct-video-export.mjs)（`299L`，H.264/HEVC 纯视频时间线 FFmpeg 直通导出，按边量化帧精确 `trim=end_frame`、单声道上混立体声与 BT.709 色彩标签）；并协同优化 [`structure-export-media.mjs`](../packages/daocut/studio/server/structure-export-media.mjs)（并发提至最高 6 路 + `factsByAsset` 复用 + 并行 `.film/` 拷贝）、[`structure-export-snapshot.mjs`](../packages/daocut/studio/server/structure-export-snapshot.mjs)（`parsedAnalysis` 内存复用）、[`structure-batch-exports.mjs`](../packages/daocut/studio/server/structure-batch-exports.mjs)（4 路预取流水线 + `exports.waitFor` 零轮询）与 [`exports.mjs`](../packages/daocut/studio/server/exports.mjs)（无贴片跳过 Chromium 子进程），新增 [`direct-video-export.test.mjs`](../packages/daocut/studio/server/direct-video-export.test.mjs) 与 [`export-cut-cache.test.mjs`](../packages/daocut/studio/server/export-cut-cache.test.mjs) 守护不变量。
+  - **改造前后同批对比实测**（`.tmp/export-perf-bench/`，1080×1920 30fps + 1.3x 倍速，全部保留音画同步、BT.709 与剪映主轨零间隔 `maintrack_adsorb: true` / `allGapsZero: true`）：导出视频 `22,548 ms -> 2,534 ms`（**8.90x**，精确 `15.00s`）；12 条分别导出冷启 `22,327 ms -> 9,710 ms`（**2.30x**）；6 条重叠方案热批 `11,293 ms -> 2,303 ms`（**4.90x**，`encodes=0`）；12 条合集冷/热 `11,804 ms -> 8,987 ms / 4,244 ms`（**1.31x / 2.78x**）；单条剪映冷/热 `4,033 -> 3,316 ms` / `2,108 -> 1,786 ms`（**1.22x / 1.18x**）。
+- **发版打标、Windows NSIS 打包与 HTTPS SHA-512 验签（`00869b4`，标签 `v0.2.109`）**：
+  - 更新五语日志至 [`whats-new.ts`](../packages/daocut/studio/ui/src/lib/whats-new.ts)（`1189L` CRLF）并将 `0.2.6` 移入 [`whats-new-legacy.ts`](../packages/daocut/studio/ui/src/lib/whats-new-legacy.ts)（`394L`），跑通全门禁与全仓 `test:fast`（**365 文件，89.0s，0 失败**）后先提交打标 `v0.2.109` 并推送 `origin`。
+  - `build-daocut.mjs` 输出至 `apps/desktop/.release/win-x64-1796270135337/out-1796867281292`（`ASAR integrity: verified`，解包版本 `0.2.109`）；备份原 `latest.yml` 至 `.tmp/latest.before-2109.yml` 后经 `publish-lan-update.mjs` 推送公司局域网通道，实测 `https://192.168.10.32:4715/updates/win/x64` 三文件 HTTPS `200` 且 SHA-512 逐字节一致：`latest.yml`（`355 B`，`uoQ3NIgASu/vT2ami57l309nGzIezrsPV9KQG7PyjhjAxI2+olO529fVuSQFQJFVIEV91FI8ijmq1dvuvkAmhg==`）、`Daocut-Setup-0.2.109-x64.exe`（`281,329,860 B`，`nbNNr03gUJ40JZyl432KgMMwiuIX860hz7WEA5nyWtu3YhVPqGqGezyDsXpGW2j480Fv672L8sdIvvksL/JY6w==`）、`.blockmap`（`293,667 B`，`b862gHul6A3NCdRRTRsIfhyxKlJKkoHFiLsa8vHwFoMCEIdZv/Anf/53QEXH76f9GOQyu9QwoYXchU14t3NrcQ==`）。
 
 ### 2026-12-09 `11.29` `积雪草的淡纹舒缓精华液`（`p-47`）补全重跑与 NAS 修订发布
 
